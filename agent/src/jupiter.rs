@@ -117,7 +117,7 @@ impl Jupiter {
         if !status.is_success() {
             bail!("Jupiter quote answered {status}");
         }
-        Ok(response.json().await.map_err(|e| anyhow!("Jupiter quote: {}", e.without_url()))?)
+        response.json().await.map_err(|e| anyhow!("Jupiter quote: {}", e.without_url()))
     }
 
     /// `POST /swap-instructions` for `quote` with the mandate as the user.

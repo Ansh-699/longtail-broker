@@ -1,0 +1,416 @@
+//! The seller's loop: every 15 seconds, for each mandate that names this
+//! agent, read the chain, measure the market, ask [`seller::decide`] for the
+//! one next step, send it and log it.
+//!
+//! **Unverified**: the loop has never run against a cluster, CoinGecko's
+//! onchain endpoints, Jupiter or Privy. The decisions it executes and the
+//! instructions it sends are tested in `seller.rs`, `rules.rs` and
+//! `chain.rs`.
+
+use std::{sync::Arc, time::Duration};
+
+use anyhow::{anyhow, bail, Result};
+use broker::state::{Book, Listing, Mandate, RefBoard, REF_MAX_AGE};
+use feed_kit::{
+    cache::Cache,
+    client::Client,
+    now_s,
+    rpc::Rpc,
+    solana::{b58, set_compute_unit_limit, Instruction, Pubkey},
+};
+use rollup_kit::{account::Layout, magicblock::DELEGATION_PROGRAM_ID};
+use serde_json::{json, Value};
+
+use crate::{
+    chain::{self, listing_view, mandate_view, read, Chain},
+    depth::{self, Measurement},
+    jupiter::{self, Jupiter},
+    llm::{self, WorkersAi},
+    log::{Log, NewDecision},
+    net, privy::Wallet,
+    rules,
+    seller::{decide, Action, Market, View},
+};
+
+pub const TICK: Duration = Duration::from_secs(15);
+/// How long one measurement of a token's pools is used.
+const MARKET_TTL: Duration = Duration::from_secs(30);
+const COMPUTE_UNITS: u32 = 400_000;
+const SLIPPAGE_BPS: u16 = 100;
+
+pub struct Seller {
+    pub chain: Chain,
+    pub l1: Arc<Rpc>,
+    /// The rollup's RPC; the same as `l1` in local mode.
+    pub rollup: Arc<Rpc>,
+    pub wallet: Wallet,
+    /// Posts the reference board. `None`: another process does.
+    pub reporter: Option<Wallet>,
+    pub coingecko: Client,
+    /// CoinGecko's name for the chain, `solana`.
+    pub network: String,
+    pub jupiter: Option<Jupiter>,
+    pub model: Option<Arc<WorkersAi>>,
+    pub log: Arc<Log>,
+    pub swap_program: Pubkey,
+    pub reveal_secs: u32,
+    pub market: Cache<Pubkey, (Measurement, u64)>,
+    pub decimals: Cache<Pubkey, u32>,
+}
+
+/// What one step did, for the log.
+struct Outcome {
+    kind: &'static str,
+    rule: &'static str,
+    output: Value,
+    facts: Vec<(&'static str, String)>,
+    signature: Option<String>,
+}
+
+impl Seller {
+    pub fn new_caches() -> (Cache<Pubkey, (Measurement, u64)>, Cache<Pubkey, u32>) {
+        (Cache::new(MARKET_TTL), Cache::new(Duration::from_secs(24 * 3600)))
+    }
+
+    /// Runs until the process ends. One failing mandate does not stop the others.
+    pub async fn run(&self) -> ! {
+        loop {
+            if let Err(error) = self.tick().await {
+                tracing::warn!("seller tick: {error:#}");
+            }
+            tokio::time::sleep(TICK).await;
+        }
+    }
+
+    pub async fn tick(&self) -> Result<()> {
+        self.log.purge(now_s() as i64)?;
+        let agent = self.wallet.pubkey();
+        let offset = core::mem::offset_of!(Mandate, agent);
+        let mandates = net::scan(&self.l1, &self.chain.program, &Mandate::DISC, Mandate::LEN, Some((offset, &agent))).await?;
+        for (key, data) in mandates {
+            let step = async { self.step(&key, &read::<Mandate>(&data)?).await };
+            if let Err(error) = step.await {
+                tracing::warn!("mandate {}: {error:#}", b58(&key));
+            }
+        }
+        Ok(())
+    }
+
+    async fn token_decimals(&self, mint: &Pubkey) -> Result<u32> {
+        if let Some(decimals) = self.decimals.get(mint) {
+            return Ok(decimals);
+        }
+        let data = self.l1.account(mint).await?.ok_or_else(|| anyhow!("no such mint"))?;
+        let decimals = u32::from(*data.get(44).ok_or_else(|| anyhow!("not a mint"))?);
+        self.decimals.insert(*mint, decimals);
+        Ok(decimals)
+    }
+
+    /// The token's pools and its net buying, at most 30 seconds old.
+    async fn measure(&self, mint: &Pubkey) -> Result<(Measurement, u64)> {
+        if let Some(cached) = self.market.get(mint) {
+            return Ok(cached);
+        }
+        let (address, decimals) = (b58(mint), self.token_decimals(mint).await?);
+        let pools = self
+            .coingecko
+            .onchain_token_pools(&self.network, &address, 1, &[("include_composition", "true")])
+            .await?;
+        let measurement = depth::measure(&pools, &address, decimals).ok_or_else(|| anyhow!("no pool has both sides"))?;
+        // The flow of the deepest pool stands for the token's.
+        let deepest = pools
+            .iter()
+            .max_by(|a, b| a.reserve_usd.unwrap_or(0.0).total_cmp(&b.reserve_usd.unwrap_or(0.0)))
+            .ok_or_else(|| anyhow!("no pools"))?;
+        let path = format!("onchain/networks/{}/pools/{}/trades", self.network, deepest.address);
+        let trades: Value = self.coingecko.get(&path, &[]).await?;
+        let net_buy = depth::net_buy_qty(&trades, &address, decimals, now_s() as i64);
+        self.market.insert(*mint, (measurement, net_buy));
+        Ok((measurement, net_buy))
+    }
+
+    async fn submit(&self, rpc: &Rpc, wallet: &Wallet, instruction: Instruction) -> Result<String> {
+        let instructions = [set_compute_unit_limit(COMPUTE_UNITS), instruction];
+        let wire = wallet.sign(&self.chain.program, &instructions, &rpc.latest_blockhash().await?).await?;
+        net::send(rpc, &wire).await
+    }
+
+    /// Makes sure the board holds a reference for `mint` young enough to
+    /// open an auction on, and returns its slot.
+    async fn reference(&self, mint: &Pubkey, m: &Measurement) -> Result<u8> {
+        let now = now_s() as i64;
+        let board_key = self.chain.ref_board();
+        let board = match self.rollup.account(&board_key).await? {
+            Some(data) => Some(read::<RefBoard>(&data)?),
+            None => None,
+        };
+        if let Some((index, slot)) = board.as_ref().and_then(|b| chain::ref_slot(b, mint)) {
+            if slot.slot.is_fresh(now, REF_MAX_AGE / 2) {
+                return Ok(index);
+            }
+        }
+        let wallet = self.reporter.as_ref().ok_or_else(|| anyhow!("the reference is stale and this process has no reporter key"))?;
+        let reporter = wallet.pubkey();
+        if !m.postable() {
+            bail!("the pools disagree too much to post a reference");
+        }
+        let index = match &board {
+            None => {
+                self.submit(&self.rollup, wallet, self.chain.init_ref(&reporter)).await?;
+                0
+            }
+            Some(b) => chain::ref_slot(b, mint)
+                .map(|(index, _)| index)
+                .or_else(|| chain::free_slot(b))
+                .ok_or_else(|| anyhow!("the reference board is full"))?,
+        };
+        // ponytail: posts the measured price as it is. A move beyond the
+        // program's cap is refused and tried again next tick, when the cap
+        // is wider; feed-kit's `next_price` walks it in if that is too slow.
+        let post = self.chain.post_ref(
+            &reporter,
+            index,
+            mint,
+            m.mid_px,
+            m.confidence,
+            m.pool.r_token,
+            m.pool.r_usdc,
+            m.pool.fee_bps,
+            now,
+        );
+        self.submit(&self.rollup, wallet, post).await?;
+        Ok(index)
+    }
+
+    async fn step(&self, key: &Pubkey, m: &Mandate) -> Result<()> {
+        let now = now_s() as i64;
+        let id = b58(key);
+        let agent = self.wallet.pubkey();
+        let dlp = DELEGATION_PROGRAM_ID.to_bytes();
+
+        // The mandate's latest listing, read where it lives.
+        let mut listing: Option<(Pubkey, Listing, bool, Option<Pubkey>)> = None;
+        if m.listings > 0 {
+            let l_key = self.chain.listing(key, m.listings - 1);
+            if let Some((owner, data)) = net::info(&self.l1, &l_key).await? {
+                let on_mainnet = owner == self.chain.program;
+                let data = if on_mainnet { data } else { self.rollup.account(&l_key).await?.unwrap_or(data) };
+                let book_owner = net::info(&self.l1, &self.chain.book(&l_key)).await?.map(|(owner, _)| owner);
+                listing = Some((l_key, read::<Listing>(&data)?, on_mainnet, book_owner));
+            }
+        }
+        let listing_tag = |l_key: &Pubkey| json!({"action": "open", "listing": b58(l_key)});
+        let listing_view = match &listing {
+            Some((l_key, l, on_mainnet, book_owner)) => {
+                let opened = self.log.landed(&id, "open", &listing_tag(l_key))?;
+                Some(listing_view(l, *on_mainnet, opened, book_owner.is_some()))
+            }
+            None => None,
+        };
+        let market = match self.measure(&m.mint).await {
+            Ok(found) => Some(found),
+            Err(error) => {
+                tracing::warn!("mandate {id}: no market data: {error:#}");
+                None
+            }
+        };
+        let view = View {
+            now,
+            rollup: self.chain.validator.is_some(),
+            reveal_secs: self.reveal_secs,
+            mandate: mandate_view(m),
+            listing: listing_view,
+            market: market.map(|(measurement, net_buy_qty)| Market { pool: measurement.pool, net_buy_qty }),
+        };
+        let action = decide(&view);
+        let inputs = json!({
+            "view": view,
+            "mid_px": market.map(|(measurement, _)| measurement.mid_px),
+            "dump_px": market.and_then(|(measurement, _)| measurement.pool.dump_px(m.remaining())),
+        });
+
+        let outcome = match self.act(key, m, &listing, market, action, now, &agent, &dlp).await {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                tracing::warn!("mandate {id}: {action:?} failed: {error:#}");
+                Outcome {
+                    kind: "failed",
+                    rule: "The step could not be completed; it is tried again",
+                    output: json!({"attempted": action}),
+                    facts: vec![],
+                    signature: None,
+                }
+            }
+        };
+        let text = llm::reason(self.model.as_deref(), outcome.rule, &outcome.facts).await;
+        let decision = NewDecision {
+            mandate: &id,
+            ts: now,
+            kind: outcome.kind,
+            inputs: &inputs,
+            rule: outcome.rule,
+            output: &outcome.output,
+            text: &text,
+        };
+        // Steps that sent a transaction are always written; waiting for
+        // the same reason is written once.
+        match outcome.signature {
+            Some(signature) => self.log.set_signature(self.log.record(&decision)?, &signature)?,
+            None => {
+                self.log.record_change(&decision)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn act(
+        &self,
+        key: &Pubkey,
+        m: &Mandate,
+        listing: &Option<(Pubkey, Listing, bool, Option<Pubkey>)>,
+        market: Option<(Measurement, u64)>,
+        action: Action,
+        now: i64,
+        agent: &Pubkey,
+        dlp: &Pubkey,
+    ) -> Result<Outcome> {
+        let c = &self.chain;
+        let tokens = |atoms: u64| format!("{atoms} token atoms");
+        let on_listing = || listing.as_ref().ok_or_else(|| anyhow!("the mandate has no listing"));
+        // A listing the rollup holds is written there, anything else on mainnet.
+        let venue = |on_mainnet: bool| if on_mainnet { &self.l1 } else { &self.rollup };
+        let done = |kind, rule, output: Value, facts, signature: String| Outcome {
+            kind,
+            rule,
+            output,
+            facts,
+            signature: Some(signature),
+        };
+        Ok(match action {
+            Action::List { block_qty } => {
+                let (measurement, _) = market.ok_or_else(|| anyhow!("no market data"))?;
+                let dump = measurement.pool.dump_px(block_qty).unwrap_or(0);
+                let facts = vec![
+                    ("block", tokens(block_qty)),
+                    ("pool depth", tokens(measurement.pool.r_token)),
+                    ("estimated price if dumped at once", format!("{dump} USDC atoms per 1e9 token atoms")),
+                    ("auction lengths in minutes", "5, 15 or 60".to_string()),
+                ];
+                let pick = match &self.model {
+                    Some(model) => llm::pick_preset(model.as_ref(), &facts).await,
+                    None => None,
+                };
+                let minutes = rules::choose_preset(pick, now, m.expiry, self.reveal_secs).ok_or_else(|| anyhow!("no auction length fits before the mandate expires"))?;
+                let deadline = now + minutes * 60;
+                let signature = self.submit(&self.l1, &self.wallet, c.list_block(agent, key, m.listings, &m.mint, block_qty, deadline)).await?;
+                let mut facts = facts;
+                facts.push(("chosen auction length in minutes", minutes.to_string()));
+                done("list", "List the whole remainder as one block in a sealed-bid auction", json!({"action": "list", "block_qty": block_qty, "minutes": minutes, "deadline": deadline}), facts, signature)
+            }
+            Action::Delegate => {
+                let (l_key, ..) = on_listing()?;
+                let signature = self.submit(&self.l1, &self.wallet, c.delegate_listing(agent, key, l_key)).await?;
+                done("delegate", "Move the listing and its book into the rollup before bids are taken", json!({"action": "delegate", "listing": b58(l_key)}), vec![], signature)
+            }
+            Action::Open => {
+                let (l_key, l, on_mainnet, _) = on_listing()?;
+                let (measurement, _) = market.ok_or_else(|| anyhow!("no market data"))?;
+                let index = self.reference(&m.mint, &measurement).await?;
+                let signature = self.submit(venue(*on_mainnet), &self.wallet, c.open_auction(agent, key, l_key, index)).await?;
+                let facts = vec![("block", tokens(l.block_qty)), ("bids close at unix time", l.deadline.to_string())];
+                done("open", "Open the auction; the program sets the hidden reserve to the higher of the owner's minimum and the dump price", json!({"action": "open", "listing": b58(l_key)}), facts, signature)
+            }
+            Action::Clear => {
+                let (l_key, _, on_mainnet, _) = on_listing()?;
+                let signature = self.submit(venue(*on_mainnet), &self.wallet, c.clear(key, l_key)).await?;
+                done("clear", "Clear the auction: the highest bid at or above the reserve wins", json!({"action": "clear", "listing": b58(l_key)}), vec![], signature)
+            }
+            Action::Settle => {
+                let (l_key, l, on_mainnet, _) = on_listing()?;
+                let signature = self.submit(venue(*on_mainnet), &self.wallet, c.settle(key, l_key, &l.winner, &m.mint, l.delegated != 0)).await?;
+                done("settle", "Settle: tokens to the winner, payment to the listing, and the listing back to mainnet", json!({"action": "settle", "listing": b58(l_key)}), vec![], signature)
+            }
+            Action::Withdraw => {
+                let (l_key, l, ..) = on_listing()?;
+                let signature = self.submit(&self.l1, &self.wallet, c.withdraw_listing(key, l_key, &m.mint, agent)).await?;
+                let facts = vec![("sold in the auction", tokens(l.clear_qty)), ("received", format!("{} USDC atoms", l.proceeds))];
+                done("withdraw", "Return the unsold tokens and the proceeds to the mandate's vaults", json!({"action": "withdraw", "listing": b58(l_key), "qty": l.clear_qty, "usdc": l.proceeds}), facts, signature)
+            }
+            Action::CloseBook => {
+                let (l_key, _, _, book_owner) = on_listing()?;
+                // A book the delegation program holds is still in the rollup:
+                // the first call, there, schedules the commit that brings it back.
+                let in_rollup = book_owner.as_ref() == Some(dlp);
+                let sink = c.vault(key, &c.usdc_mint);
+                let rpc = venue(!in_rollup);
+                // Where the book can be read (anywhere but the private
+                // rollup) the losers are refunded first; refunds are paid
+                // to the bidder whoever sends them. A sealed book is closed
+                // once its bidders have claimed theirs.
+                for bidder in open_locks(rpc, c, l_key).await.unwrap_or_default() {
+                    self.submit(rpc, &self.wallet, c.claim_refund(l_key, &bidder)).await?;
+                }
+                let signature = self.submit(rpc, &self.wallet, c.close_book(key, l_key, &sink, agent, in_rollup)).await?;
+                done("close_book", "Close the empty book", json!({"action": "close_book", "listing": b58(l_key), "in_rollup": in_rollup}), vec![], signature)
+            }
+            Action::Slice { qty } => {
+                let (measurement, net_buy) = market.ok_or_else(|| anyhow!("no market data"))?;
+                let jupiter = self.jupiter.as_ref().ok_or_else(|| anyhow!("no swap route is configured"))?;
+                let quote = jupiter.quote(&m.mint, &c.usdc_mint, qty, SLIPPAGE_BPS).await?;
+                let min_out = jupiter::quote_min_out(&quote).ok_or_else(|| anyhow!("the quote has no amount"))?;
+                let mut facts = vec![
+                    ("slice", tokens(qty)),
+                    ("net buying in the last 5 minutes", tokens(net_buy)),
+                    ("share of net buying sold", "10%".to_string()),
+                    ("price impact in bps", rules::impact_bps(qty, measurement.pool.r_token).to_string()),
+                    ("impact limit in bps", rules::MAX_IMPACT_BPS.to_string()),
+                    ("quote after slippage", format!("{min_out} USDC atoms")),
+                ];
+                if let Err(skip) = rules::check_quote(qty, min_out, m.min_px) {
+                    return Ok(Outcome {
+                        kind: "wait",
+                        rule: "No slice: the route would pay less than the owner's minimum price",
+                        output: json!({"action": "wait", "why": skip}),
+                        facts,
+                        signature: None,
+                    });
+                }
+                let (vault_t, vault_usdc) = (c.vault(key, &m.mint), c.vault(key, &c.usdc_mint));
+                let swap = jupiter.swap_instruction(&quote, key).await?;
+                let route = jupiter::route(&swap, key, &m.mint, &c.usdc_mint, &vault_t, &vault_usdc)?;
+                if route.program != self.swap_program {
+                    bail!("the route goes through a program the config does not allow");
+                }
+                let before = net::token_balance(&self.l1, &vault_usdc).await?;
+                let signature = self.submit(&self.l1, &self.wallet, c.slice_swap(agent, key, &m.mint, qty, &route.program, route.accounts, &route.data)).await?;
+                let received = net::token_balance(&self.l1, &vault_usdc).await?.saturating_sub(before);
+                facts.push(("received", format!("{received} USDC atoms")));
+                done("slice", "Slice: a tenth of net buying, capped by the owner's maximum, only under 50 bps of impact and at or above the minimum price", json!({"action": "slice", "qty": qty, "usdc": received}), facts, signature)
+            }
+            Action::Wait(why) => Outcome {
+                kind: "wait",
+                rule: "Wait: no rule allows a step now",
+                output: json!({"action": "wait", "why": why}),
+                facts: vec![],
+                signature: None,
+            },
+            Action::Done(why) => Outcome {
+                kind: "done",
+                rule: "Done: nothing is left for the agent to do on this mandate",
+                output: json!({"action": "done", "why": why}),
+                facts: vec![("sold", tokens(m.qty_sold)), ("of", tokens(m.qty_total)), ("proceeds", format!("{} USDC atoms", m.proceeds))],
+                signature: None,
+            },
+        })
+    }
+}
+
+/// The book is readable outside the private rollup (local mode, commit and
+/// reveal): who still has a lock in it.
+pub async fn open_locks(rpc: &Rpc, chain: &Chain, listing: &Pubkey) -> Result<Vec<Pubkey>> {
+    Ok(match rpc.account(&chain.book(listing)).await? {
+        Some(data) => chain::bidders(&read::<Book>(&data)?),
+        None => vec![],
+    })
+}
