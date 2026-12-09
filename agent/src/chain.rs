@@ -1,0 +1,787 @@
+//! The program as the agent sees it: addresses, the instructions its roles
+//! send, and the accounts it reads. The instruction bytes are checked
+//! against the same fixture as the TypeScript client
+//! (`clients/broker/fixtures/broker.json`), which a LiteSVM run writes.
+
+use anyhow::{bail, Result};
+use broker::{
+    opcode,
+    state::{
+        Book, Config, Listing, Mandate, RefBoard, BLOCK_SEED, BOOK_SEED, CONFIG_SEED, ESCROW_SEED,
+        LISTING_SEED, MANDATE_SEED, PAYER_SEED, PROCEEDS_SEED, REF_SEED, VAULT_SEED,
+    },
+    token::ATA_PROGRAM_ID,
+};
+use feed_kit::solana::{find_program_address, AccountMeta, Instruction, Pubkey};
+use rollup_kit::{
+    account::Layout,
+    magicblock::{
+        fee_vault_address, DELEGATION_PROGRAM_ID, EPHEMERAL_VAULT_ID, MAGIC_CONTEXT_ID,
+        MAGIC_PROGRAM_ID,
+    },
+};
+
+use crate::seller::{ListingView, MandateView};
+
+pub const SYSTEM_PROGRAM: Pubkey = [0; 32];
+/// `TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA`.
+pub const TOKEN_PROGRAM: Pubkey = [
+    6, 221, 246, 225, 215, 101, 161, 147, 217, 203, 225, 70, 206, 235, 121, 172, 28, 180, 133, 237,
+    95, 91, 55, 145, 58, 140, 245, 133, 126, 255, 0, 169,
+];
+
+fn r(pubkey: Pubkey) -> AccountMeta {
+    AccountMeta {
+        pubkey,
+        is_signer: false,
+        is_writable: false,
+    }
+}
+fn w(pubkey: Pubkey) -> AccountMeta {
+    AccountMeta {
+        pubkey,
+        is_signer: false,
+        is_writable: true,
+    }
+}
+fn rs(pubkey: Pubkey) -> AccountMeta {
+    AccountMeta {
+        pubkey,
+        is_signer: true,
+        is_writable: false,
+    }
+}
+fn ws(pubkey: Pubkey) -> AccountMeta {
+    AccountMeta {
+        pubkey,
+        is_signer: true,
+        is_writable: true,
+    }
+}
+
+/// The owner's associated token account for `mint`.
+pub fn ata(owner: &Pubkey, mint: &Pubkey) -> Pubkey {
+    find_program_address(&[owner, &TOKEN_PROGRAM, mint], &ATA_PROGRAM_ID.to_bytes())
+}
+
+/// An account of the program, copied out of bytes an RPC returned.
+pub fn read<T: Layout + Copy>(data: &[u8]) -> Result<T> {
+    if data.len() < size_of::<T>() || data[..8] != T::DISC {
+        bail!(
+            "not a {} account",
+            String::from_utf8_lossy(&T::DISC).trim_end_matches('_')
+        );
+    }
+    // SAFETY: the length was checked, and every program account is a
+    // `repr(C)` struct of integers and byte arrays, valid for any bytes.
+    Ok(unsafe { std::ptr::read_unaligned(data.as_ptr().cast::<T>()) })
+}
+
+pub fn mandate_view(m: &Mandate) -> MandateView {
+    MandateView {
+        status: m.status,
+        qty_total: m.qty_total,
+        qty_sold: m.qty_sold,
+        min_px: m.min_px,
+        max_slice_qty: m.max_slice_qty,
+        min_gap: m.min_gap,
+        expiry: m.expiry,
+        last_slice_at: m.last_slice_at,
+        listings: m.listings,
+    }
+}
+
+/// `on_mainnet`, `opened` and `book_open` are not in the listing's bytes:
+/// the caller knows them from the account's owner, its own log and whether
+/// the book account exists.
+pub fn listing_view(l: &Listing, on_mainnet: bool, opened: bool, book_open: bool) -> ListingView {
+    ListingView {
+        status: l.status,
+        withdrawn: l.withdrawn != 0,
+        delegated: l.delegated != 0,
+        on_mainnet,
+        deadline: l.deadline,
+        reveal_until: l.reveal_until,
+        committed_at: l.committed_at,
+        opened,
+        book_open,
+    }
+}
+
+/// The deployed program and how it is configured.
+#[derive(Clone, Copy, Debug)]
+pub struct Chain {
+    pub program: Pubkey,
+    /// The MagicBlock validator, or `None` in local mode.
+    pub validator: Option<Pubkey>,
+    pub usdc_mint: Pubkey,
+}
+
+impl Chain {
+    /// From the program's config account.
+    pub fn from_config(program: Pubkey, config: &Config) -> Self {
+        Self {
+            program,
+            validator: config.rollup().then_some(config.validator),
+            usdc_mint: config.usdc_mint,
+        }
+    }
+
+    fn pda(&self, seeds: &[&[u8]]) -> Pubkey {
+        find_program_address(seeds, &self.program)
+    }
+    pub fn config(&self) -> Pubkey {
+        self.pda(&[CONFIG_SEED])
+    }
+    pub fn payer(&self) -> Pubkey {
+        self.pda(&[PAYER_SEED])
+    }
+    pub fn ref_board(&self) -> Pubkey {
+        self.pda(&[REF_SEED])
+    }
+    pub fn mandate(&self, owner: &Pubkey, id: u64) -> Pubkey {
+        self.pda(&[MANDATE_SEED, owner, &id.to_le_bytes()])
+    }
+    pub fn vault(&self, mandate: &Pubkey, mint: &Pubkey) -> Pubkey {
+        self.pda(&[VAULT_SEED, mandate, mint])
+    }
+    pub fn listing(&self, mandate: &Pubkey, n: u32) -> Pubkey {
+        self.pda(&[LISTING_SEED, mandate, &n.to_le_bytes()])
+    }
+    pub fn book(&self, listing: &Pubkey) -> Pubkey {
+        self.pda(&[BOOK_SEED, listing])
+    }
+    pub fn block_t(&self, listing: &Pubkey) -> Pubkey {
+        self.pda(&[BLOCK_SEED, listing])
+    }
+    pub fn proceeds(&self, listing: &Pubkey) -> Pubkey {
+        self.pda(&[PROCEEDS_SEED, listing])
+    }
+    pub fn escrow(&self, listing: &Pubkey) -> Pubkey {
+        self.pda(&[ESCROW_SEED, listing])
+    }
+
+    fn ix(&self, data: Vec<u8>, accounts: Vec<AccountMeta>) -> Instruction {
+        Instruction {
+            program_id: self.program,
+            accounts,
+            data,
+        }
+    }
+
+    /// `[buffer (w), record (w), metadata (w), delegation_program, program]`.
+    fn delegation_tail(&self, account: &Pubkey) -> [AccountMeta; 5] {
+        let dlp = DELEGATION_PROGRAM_ID.to_bytes();
+        [
+            w(self.pda(&[b"buffer", account])),
+            w(find_program_address(&[b"delegation", account], &dlp)),
+            w(find_program_address(&[b"delegation-metadata", account], &dlp)),
+            r(dlp),
+            r(self.program),
+        ]
+    }
+
+    /// `[magic_context (w), fee_vault (w), magic_program]`, or nothing in
+    /// local mode.
+    fn commit_tail(&self) -> Vec<AccountMeta> {
+        match &self.validator {
+            Some(validator) => vec![
+                w(MAGIC_CONTEXT_ID.to_bytes()),
+                w(fee_vault_address(validator).to_bytes()),
+                r(MAGIC_PROGRAM_ID.to_bytes()),
+            ],
+            None => vec![],
+        }
+    }
+
+    /// 2 `create_mandate`: the house selling what it bought.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_mandate(
+        &self,
+        owner: &Pubkey,
+        id: u64,
+        agent: &Pubkey,
+        mint: &Pubkey,
+        qty_total: u64,
+        min_px: u64,
+        max_slice_qty: u64,
+        min_gap: u32,
+        expiry: i64,
+    ) -> Instruction {
+        let mandate = self.mandate(owner, id);
+        let mut data = vec![opcode::CREATE_MANDATE];
+        data.extend_from_slice(&id.to_le_bytes());
+        data.extend_from_slice(agent);
+        data.extend_from_slice(&qty_total.to_le_bytes());
+        data.extend_from_slice(&min_px.to_le_bytes());
+        data.extend_from_slice(&max_slice_qty.to_le_bytes());
+        data.extend_from_slice(&min_gap.to_le_bytes());
+        data.extend_from_slice(&expiry.to_le_bytes());
+        self.ix(
+            data,
+            vec![
+                ws(*owner),
+                r(self.config()),
+                w(mandate),
+                r(*mint),
+                r(self.usdc_mint),
+                w(self.vault(&mandate, mint)),
+                w(self.vault(&mandate, &self.usdc_mint)),
+                w(ata(owner, mint)),
+                r(TOKEN_PROGRAM),
+                r(SYSTEM_PROGRAM),
+            ],
+        )
+    }
+
+    /// 5 `list_block`; `n` is the mandate's `listings`.
+    pub fn list_block(
+        &self,
+        agent: &Pubkey,
+        mandate: &Pubkey,
+        n: u32,
+        mint: &Pubkey,
+        block_qty: u64,
+        deadline: i64,
+    ) -> Instruction {
+        let listing = self.listing(mandate, n);
+        let mut data = vec![opcode::LIST_BLOCK];
+        data.extend_from_slice(&block_qty.to_le_bytes());
+        data.extend_from_slice(&deadline.to_le_bytes());
+        self.ix(
+            data,
+            vec![
+                ws(*agent),
+                r(self.config()),
+                w(*mandate),
+                w(listing),
+                w(self.book(&listing)),
+                w(self.vault(mandate, mint)),
+                w(self.block_t(&listing)),
+                w(self.proceeds(&listing)),
+                w(self.escrow(&listing)),
+                r(*mint),
+                r(self.usdc_mint),
+                r(TOKEN_PROGRAM),
+                r(SYSTEM_PROGRAM),
+            ],
+        )
+    }
+
+    /// 6 `delegate_listing`: with both delegation tails in rollup mode.
+    pub fn delegate_listing(&self, agent: &Pubkey, mandate: &Pubkey, listing: &Pubkey) -> Instruction {
+        let book = self.book(listing);
+        let mut accounts = vec![
+            ws(*agent),
+            r(self.config()),
+            r(*mandate),
+            w(*listing),
+            w(book),
+            r(SYSTEM_PROGRAM),
+        ];
+        if self.validator.is_some() {
+            accounts.extend(self.delegation_tail(listing));
+            accounts.extend(self.delegation_tail(&book));
+        }
+        self.ix(vec![opcode::DELEGATE_LISTING], accounts)
+    }
+
+    /// 7 `init_ref`.
+    pub fn init_ref(&self, reporter: &Pubkey) -> Instruction {
+        self.ix(
+            vec![opcode::INIT_REF],
+            vec![
+                ws(*reporter),
+                r(self.config()),
+                w(self.payer()),
+                w(self.ref_board()),
+                r(SYSTEM_PROGRAM),
+                w(EPHEMERAL_VAULT_ID.to_bytes()),
+                r(MAGIC_PROGRAM_ID.to_bytes()),
+            ],
+        )
+    }
+
+    /// 8 `post_ref`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn post_ref(
+        &self,
+        reporter: &Pubkey,
+        index: u8,
+        mint: &Pubkey,
+        mid_px: u64,
+        confidence: u64,
+        r_token: u64,
+        r_usdc: u64,
+        fee_bps: u16,
+        publish_time: i64,
+    ) -> Instruction {
+        let mut data = vec![opcode::POST_REF, index];
+        data.extend_from_slice(mint);
+        data.extend_from_slice(&mid_px.to_le_bytes());
+        data.extend_from_slice(&confidence.to_le_bytes());
+        data.extend_from_slice(&r_token.to_le_bytes());
+        data.extend_from_slice(&r_usdc.to_le_bytes());
+        data.extend_from_slice(&fee_bps.to_le_bytes());
+        data.extend_from_slice(&publish_time.to_le_bytes());
+        self.ix(
+            data,
+            vec![rs(*reporter), r(self.config()), w(self.ref_board())],
+        )
+    }
+
+    /// 9 `open_auction` on the reference in slot `index`.
+    pub fn open_auction(&self, agent: &Pubkey, mandate: &Pubkey, listing: &Pubkey, index: u8) -> Instruction {
+        self.ix(
+            vec![opcode::OPEN_AUCTION, index],
+            vec![
+                rs(*agent),
+                r(self.config()),
+                r(*mandate),
+                r(*listing),
+                w(self.book(listing)),
+                r(self.ref_board()),
+            ],
+        )
+    }
+
+    fn bid(&self, bidder: &Pubkey, listing: &Pubkey, data: Vec<u8>) -> Instruction {
+        self.ix(
+            data,
+            vec![
+                rs(*bidder),
+                r(self.config()),
+                r(*listing),
+                w(self.book(listing)),
+                w(ata(bidder, &self.usdc_mint)),
+                w(self.escrow(listing)),
+                r(TOKEN_PROGRAM),
+            ],
+        )
+    }
+
+    /// 10 `place_bid` on a direct listing.
+    pub fn place_bid(&self, bidder: &Pubkey, listing: &Pubkey, px: u64, qty: u64) -> Instruction {
+        let mut data = vec![opcode::PLACE_BID];
+        data.extend_from_slice(&px.to_le_bytes());
+        data.extend_from_slice(&qty.to_le_bytes());
+        self.bid(bidder, listing, data)
+    }
+
+    /// 10 `place_bid` on a commit-and-reveal listing.
+    pub fn place_sealed_bid(
+        &self,
+        bidder: &Pubkey,
+        listing: &Pubkey,
+        commitment: &[u8; 32],
+        locked: u64,
+    ) -> Instruction {
+        let mut data = vec![opcode::PLACE_BID];
+        data.extend_from_slice(commitment);
+        data.extend_from_slice(&locked.to_le_bytes());
+        self.bid(bidder, listing, data)
+    }
+
+    /// 17 `reveal_bid`.
+    pub fn reveal_bid(&self, listing: &Pubkey, bidder: &Pubkey, px: u64, qty: u64, salt: &[u8; 32]) -> Instruction {
+        let mut data = vec![opcode::REVEAL_BID];
+        data.extend_from_slice(bidder);
+        data.extend_from_slice(&px.to_le_bytes());
+        data.extend_from_slice(&qty.to_le_bytes());
+        data.extend_from_slice(salt);
+        self.ix(data, vec![r(*listing), w(self.book(listing))])
+    }
+
+    /// 11 `clear`.
+    pub fn clear(&self, mandate: &Pubkey, listing: &Pubkey) -> Instruction {
+        self.ix(
+            vec![opcode::CLEAR],
+            vec![r(*mandate), w(*listing), w(self.book(listing))],
+        )
+    }
+
+    /// 12 `settle`; `delegated` is the listing's flag and adds the commit
+    /// tail. `winner` is all zeros for an unsold listing.
+    pub fn settle(
+        &self,
+        mandate: &Pubkey,
+        listing: &Pubkey,
+        winner: &Pubkey,
+        mint: &Pubkey,
+        delegated: bool,
+    ) -> Instruction {
+        let mut accounts = vec![
+            r(self.config()),
+            w(self.payer()),
+            r(*mandate),
+            w(*listing),
+            w(self.book(listing)),
+            w(self.block_t(listing)),
+            w(self.proceeds(listing)),
+            w(self.escrow(listing)),
+            w(ata(winner, mint)),
+            w(ata(winner, &self.usdc_mint)),
+            r(TOKEN_PROGRAM),
+        ];
+        if delegated {
+            accounts.extend(self.commit_tail());
+        }
+        self.ix(vec![opcode::SETTLE], accounts)
+    }
+
+    /// 13 `claim_refund`, paid to the bidder whoever sends it.
+    pub fn claim_refund(&self, listing: &Pubkey, bidder: &Pubkey) -> Instruction {
+        let mut data = vec![opcode::CLAIM_REFUND];
+        data.extend_from_slice(bidder);
+        self.ix(
+            data,
+            vec![
+                w(self.book(listing)),
+                w(self.escrow(listing)),
+                w(ata(bidder, &self.usdc_mint)),
+                r(TOKEN_PROGRAM),
+            ],
+        )
+    }
+
+    /// 14 `withdraw_listing`.
+    pub fn withdraw_listing(&self, mandate: &Pubkey, listing: &Pubkey, mint: &Pubkey, agent: &Pubkey) -> Instruction {
+        self.ix(
+            vec![opcode::WITHDRAW_LISTING],
+            vec![
+                w(*mandate),
+                w(*listing),
+                w(self.vault(mandate, mint)),
+                w(self.vault(mandate, &self.usdc_mint)),
+                w(self.block_t(listing)),
+                w(self.proceeds(listing)),
+                w(*agent),
+                r(TOKEN_PROGRAM),
+            ],
+        )
+    }
+
+    /// 16 `close_book`; `in_rollup` is the first call on a delegated book
+    /// and adds the commit tail.
+    pub fn close_book(
+        &self,
+        mandate: &Pubkey,
+        listing: &Pubkey,
+        sink: &Pubkey,
+        agent: &Pubkey,
+        in_rollup: bool,
+    ) -> Instruction {
+        let mut accounts = vec![
+            r(self.config()),
+            w(self.payer()),
+            r(*mandate),
+            r(*listing),
+            w(self.book(listing)),
+            w(self.escrow(listing)),
+            w(*sink),
+            w(*agent),
+            r(TOKEN_PROGRAM),
+        ];
+        if in_rollup {
+            accounts.extend(self.commit_tail());
+        }
+        self.ix(vec![opcode::CLOSE_BOOK], accounts)
+    }
+
+    /// 15 `slice_swap` through `swap_program` with the route as given.
+    #[allow(clippy::too_many_arguments)]
+    pub fn slice_swap(
+        &self,
+        agent: &Pubkey,
+        mandate: &Pubkey,
+        mint: &Pubkey,
+        qty: u64,
+        swap_program: &Pubkey,
+        route: Vec<AccountMeta>,
+        route_data: &[u8],
+    ) -> Instruction {
+        let mut data = vec![opcode::SLICE_SWAP];
+        data.extend_from_slice(&qty.to_le_bytes());
+        data.extend_from_slice(route_data);
+        let mut accounts = vec![
+            rs(*agent),
+            r(self.config()),
+            w(*mandate),
+            w(self.vault(mandate, mint)),
+            w(self.vault(mandate, &self.usdc_mint)),
+            r(*swap_program),
+        ];
+        accounts.extend(route);
+        self.ix(data, accounts)
+    }
+}
+
+/// The reference the board holds for `mint`, with its slot index.
+pub fn ref_slot(board: &RefBoard, mint: &Pubkey) -> Option<(u8, broker::state::RefSlot)> {
+    board
+        .slots
+        .iter()
+        .position(|slot| slot.mint == *mint)
+        .map(|index| (index as u8, board.slots[index]))
+}
+
+/// The first free slot of the board, for a token it does not hold yet.
+pub fn free_slot(board: &RefBoard) -> Option<u8> {
+    board
+        .slots
+        .iter()
+        .position(|slot| slot.mint == [0; 32])
+        .map(|index| index as u8)
+}
+
+/// The live bids of a book the agent can read (commit and reveal, or local
+/// mode). In the private rollup the book is sealed and this is never called.
+pub fn bidders(book: &Book) -> Vec<Pubkey> {
+    book.entries
+        .iter()
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| entry.bidder)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use broker::state::{listing_status, mandate_status};
+    use feed_kit::solana::{b58, pubkey};
+    use serde_json::Value;
+
+    const FIXTURE: &str = include_str!("../../clients/broker/fixtures/broker.json");
+
+    fn fixture() -> Value {
+        serde_json::from_str(FIXTURE).unwrap()
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn unhex(text: &str) -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// Reads a recorded instruction's arguments.
+    struct Args<'a>(&'a Value);
+    impl Args<'_> {
+        fn key(&self, name: &str) -> Pubkey {
+            pubkey(self.0[name].as_str().unwrap_or_else(|| panic!("{name}"))).unwrap()
+        }
+        fn u64(&self, name: &str) -> u64 {
+            match &self.0[name] {
+                Value::String(text) => text.parse().unwrap(),
+                other => other.as_u64().unwrap_or_else(|| panic!("{name}")),
+            }
+        }
+        fn bytes32(&self, name: &str) -> [u8; 32] {
+            unhex(self.0[name].as_str().unwrap()).try_into().unwrap()
+        }
+    }
+
+    fn chain(f: &Value, rollup: bool) -> Chain {
+        Chain {
+            program: pubkey(f["programId"].as_str().unwrap()).unwrap(),
+            validator: rollup.then(|| pubkey(f["inputs"]["validator"].as_str().unwrap()).unwrap()),
+            usdc_mint: pubkey(f["inputs"]["usdcMint"].as_str().unwrap()).unwrap(),
+        }
+    }
+
+    /// The agent's builder for a recorded instruction, or `None` for the
+    /// ones only an admin or an owner sends.
+    fn build(f: &Value, name: &str, a: &Args) -> Option<Instruction> {
+        let (rollup, local) = (chain(f, true), chain(f, false));
+        Some(match name {
+            "createMandate" => rollup.create_mandate(
+                &a.key("owner"),
+                a.u64("id"),
+                &a.key("agent"),
+                &a.key("mint"),
+                a.u64("qtyTotal"),
+                a.u64("minPx"),
+                a.u64("maxSliceQty"),
+                a.u64("minGap") as u32,
+                a.u64("expiry") as i64,
+            ),
+            "listBlock" => rollup.list_block(
+                &a.key("agent"),
+                &a.key("mandate"),
+                a.u64("n") as u32,
+                &a.key("mint"),
+                a.u64("blockQty"),
+                a.u64("deadline") as i64,
+            ),
+            "delegateListing" => rollup.delegate_listing(&a.key("agent"), &a.key("mandate"), &a.key("listing")),
+            "delegateListingLocal" => local.delegate_listing(&a.key("agent"), &a.key("mandate"), &a.key("listing")),
+            "initRef" => rollup.init_ref(&a.key("reporter")),
+            "postRef" => rollup.post_ref(
+                &a.key("reporter"),
+                a.u64("index") as u8,
+                &a.key("mint"),
+                a.u64("midPx"),
+                a.u64("confidence"),
+                a.u64("rToken"),
+                a.u64("rUsdc"),
+                a.u64("feeBps") as u16,
+                a.u64("publishTime") as i64,
+            ),
+            "openAuction" => rollup.open_auction(&a.key("agent"), &a.key("mandate"), &a.key("listing"), a.u64("index") as u8),
+            "placeBid" => rollup.place_bid(&a.key("bidder"), &a.key("listing"), a.u64("px"), a.u64("qty")),
+            "placeSealedBid" => {
+                let (listing, bidder) = (a.key("listing"), a.key("bidder"));
+                let hash = broker::auction::commitment(&listing, &bidder, a.u64("px"), a.u64("qty"), &a.bytes32("salt"));
+                local.place_sealed_bid(&bidder, &listing, &hash, a.u64("locked"))
+            }
+            "revealBid" => local.reveal_bid(&a.key("listing"), &a.key("bidder"), a.u64("px"), a.u64("qty"), &a.bytes32("salt")),
+            "clear" => rollup.clear(&a.key("mandate"), &a.key("listing")),
+            "settle" => rollup.settle(&a.key("mandate"), &a.key("listing"), &a.key("winner"), &a.key("mint"), true),
+            "settleLocal" => local.settle(&a.key("mandate"), &a.key("listing"), &a.key("winner"), &a.key("mint"), false),
+            "claimRefund" => rollup.claim_refund(&a.key("listing"), &a.key("bidder")),
+            "withdrawListing" => rollup.withdraw_listing(&a.key("mandate"), &a.key("listing"), &a.key("mint"), &a.key("agent")),
+            "closeBookInRollup" => rollup.close_book(&a.key("mandate"), &a.key("listing"), &a.key("sink"), &a.key("agent"), true),
+            "closeBook" => rollup.close_book(&a.key("mandate"), &a.key("listing"), &a.key("sink"), &a.key("agent"), false),
+            "sliceSwap" => {
+                // The mock swap venue's own account list (`tests/mock_swap`).
+                let (mandate, mint, pool) = (a.key("mandate"), a.key("mint"), a.key("pool"));
+                let pool_usdc = ata(&pool, &rollup.usdc_mint);
+                let route = vec![
+                    r(mandate),
+                    w(rollup.vault(&mandate, &mint)),
+                    w(rollup.vault(&mandate, &rollup.usdc_mint)),
+                    w(ata(&pool, &mint)),
+                    w(pool_usdc),
+                    r(pool),
+                    r(TOKEN_PROGRAM),
+                    w(pool_usdc),
+                ];
+                rollup.slice_swap(
+                    &a.key("agent"),
+                    &mandate,
+                    &mint,
+                    a.u64("qty"),
+                    &a.key("swapProgram"),
+                    route,
+                    &unhex(a.0["routeData"].as_str().unwrap()),
+                )
+            }
+            _ => return None,
+        })
+    }
+
+    #[test]
+    fn every_instruction_the_agent_sends_matches_what_the_program_accepted() {
+        let f = fixture();
+        let mut built = vec![];
+        for recorded in f["instructions"].as_array().unwrap() {
+            let name = recorded["name"].as_str().unwrap();
+            let Some(ix) = build(&f, name, &Args(&recorded["args"])) else {
+                continue;
+            };
+            assert_eq!(hex(&ix.data), recorded["data"].as_str().unwrap(), "{name}: data");
+            let accounts: Vec<Value> = ix
+                .accounts
+                .iter()
+                .map(|m| serde_json::json!([b58(&m.pubkey), m.is_signer, m.is_writable]))
+                .collect();
+            assert_eq!(Value::Array(accounts), recorded["accounts"], "{name}: accounts");
+            built.push(name.to_string());
+        }
+        // Everything but what only the admin or the owner sends.
+        let skipped: Vec<&str> = f["instructions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|ix| ix["name"].as_str().unwrap())
+            .filter(|name| !built.iter().any(|b| b == name))
+            .collect();
+        assert_eq!(skipped, ["initConfig", "setConfig", "cancelMandate", "closeMandate"]);
+        assert_eq!(built.len(), 18);
+    }
+
+    #[test]
+    fn the_agent_derives_the_program_addresses() {
+        let f = fixture();
+        let c = chain(&f, true);
+        let key = |name: &str| pubkey(f["pdas"][name].as_str().unwrap()).unwrap();
+        let owner = pubkey(f["inputs"]["owner"].as_str().unwrap()).unwrap();
+        let mint = pubkey(f["inputs"]["mint"].as_str().unwrap()).unwrap();
+        let mandate = c.mandate(&owner, 0);
+        let listing = c.listing(&mandate, 0);
+        assert_eq!(c.config(), key("config"));
+        assert_eq!(c.payer(), key("payer"));
+        assert_eq!(c.ref_board(), key("ref"));
+        assert_eq!(mandate, key("mandate"));
+        assert_eq!(c.vault(&mandate, &mint), key("vaultT"));
+        assert_eq!(c.vault(&mandate, &c.usdc_mint), key("vaultUsdc"));
+        assert_eq!(listing, key("listing"));
+        assert_eq!(c.book(&listing), key("book"));
+        assert_eq!(c.block_t(&listing), key("blockT"));
+        assert_eq!(c.proceeds(&listing), key("proceeds"));
+        assert_eq!(c.escrow(&listing), key("escrow"));
+        assert_eq!(ata(&owner, &mint), key("ownerToken"));
+        assert_eq!(b58(&TOKEN_PROGRAM), "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+    }
+
+    #[test]
+    fn the_agent_reads_live_accounts() {
+        let f = fixture();
+        let sample = |name: &str| unhex(f["samples"][name]["hex"].as_str().unwrap());
+        let values = |name: &str| f["samples"][name]["values"].clone();
+        let num = |v: &Value| v.as_str().unwrap().parse::<u64>().unwrap();
+
+        let config: Config = read(&sample("config")).unwrap();
+        let c = Chain::from_config(chain(&f, true).program, &config);
+        assert_eq!(c.validator, chain(&f, true).validator);
+        assert_eq!(c.usdc_mint, chain(&f, true).usdc_mint);
+
+        let m = mandate_view(&read::<Mandate>(&sample("mandate")).unwrap());
+        let v = values("mandate");
+        assert_eq!(m.status, mandate_status::WORKING);
+        assert_eq!((m.qty_total, m.qty_sold), (num(&v["qtyTotal"]), num(&v["qtySold"])));
+        assert_eq!((m.min_px, m.max_slice_qty), (num(&v["minPx"]), num(&v["maxSliceQty"])));
+        assert_eq!(m.expiry as u64, num(&v["expiry"]));
+        assert_eq!(m.last_slice_at as u64, num(&v["lastSliceAt"]));
+        assert_eq!(m.remaining(), num(&v["qtyTotal"]) - num(&v["qtySold"]));
+
+        let listing: Listing = read(&sample("listingSettled")).unwrap();
+        let l = listing_view(&listing, false, true, true);
+        assert_eq!(l.status, listing_status::SETTLED);
+        assert!(l.delegated && !l.withdrawn);
+        assert_eq!(l.committed_at as u64, num(&values("listingSettled")["committedAt"]));
+
+        let book: Book = read(&sample("book")).unwrap();
+        let listed: Vec<String> = values("book")["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["bidder"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(bidders(&book).iter().map(|b| b58(b)).collect::<Vec<_>>(), listed);
+
+        let board: RefBoard = read(&sample("refBoard")).unwrap();
+        let mint = pubkey(f["inputs"]["mint"].as_str().unwrap()).unwrap();
+        let (index, slot) = ref_slot(&board, &mint).unwrap();
+        let recorded = &values("refBoard")["slots"][0];
+        assert_eq!(u64::from(index), recorded["index"].as_u64().unwrap());
+        assert_eq!(slot.slot.value as u64, num(&recorded["midPx"]));
+        assert_eq!((slot.r_token, slot.r_usdc), (num(&recorded["rToken"]), num(&recorded["rUsdc"])));
+        assert_eq!(free_slot(&board), Some(1));
+        assert!(ref_slot(&board, &[9; 32]).is_none());
+    }
+
+    #[test]
+    fn an_account_of_another_type_is_refused() {
+        let f = fixture();
+        let config = unhex(f["samples"]["config"]["hex"].as_str().unwrap());
+        let refused = read::<Mandate>(&config).err().expect("a config is not a mandate");
+        assert!(refused.to_string().contains("BRKMANDT"));
+        assert!(read::<Config>(&config[..100]).is_err());
+        assert!(read::<Book>(&[]).is_err());
+    }
+}

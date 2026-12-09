@@ -2,5 +2,6 @@
 //! language model reads the owner's sentence and writes reasons ([`llm`])
 //! and never holds a key.
 
+pub mod chain;
 pub mod rules;
 pub mod seller;
