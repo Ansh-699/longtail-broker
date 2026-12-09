@@ -1,0 +1,103 @@
+name: broker
+
+on:
+  workflow_dispatch:
+  push:
+  pull_request:
+
+# Written for the pinned toolchain in toolchain/runtime.env. This workflow
+# has never run: the repository has no remote. It also expects rollup-kit
+# checked out beside this repository, which is how the path dependencies
+# point until they become a pinned git revision.
+jobs:
+  program:
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: broker
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/rollup-kit
+          path: rollup-kit
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+
+      - name: Install the pinned Agave toolchain
+        working-directory: broker
+        run: |
+          source toolchain/runtime.env
+          sh -c "$(curl --fail --location --proto '=https' --tlsv1.2 "https://release.anza.xyz/v${AGAVE_VERSION}/install")"
+          echo "$HOME/.local/share/solana/install/active_release/bin" >> "$GITHUB_PATH"
+
+      - name: Build the program and the mock swap venue for SBF
+        working-directory: broker
+        run: |
+          cargo build-sbf --manifest-path programs/broker/Cargo.toml --features bpf-entrypoint --sbf-out-dir target/deploy
+          cargo build-sbf --manifest-path programs/broker/tests/mock_swap/Cargo.toml --sbf-out-dir target/deploy
+
+      # The real delegation program is not fetched here, so the three tests
+      # that need it print a notice and pass; the mock runs the same checks.
+      - name: Unit, encoding and LiteSVM tests; the client fixture must be current
+        working-directory: broker
+        run: cargo test -p broker --features runtime-tests
+
+      - name: The private-rollup build compiles and the local suites pass against it
+        working-directory: broker
+        run: |
+          cargo build-sbf --manifest-path programs/broker/Cargo.toml --features bpf-entrypoint,per --sbf-out-dir target/deploy-per
+          cp target/deploy/mock_swap.so target/deploy-per/
+          SBF_OUT_DIR=$PWD/target/deploy-per cargo test -p broker --features runtime-tests,per
+
+  agent:
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: broker
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/rollup-kit
+          path: rollup-kit
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          components: clippy
+      - run: sudo apt-get install --yes libsqlite3-dev
+      - name: Lint and test
+        working-directory: broker/agent
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+
+  typescript:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: broker
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/rollup-kit
+          path: rollup-kit
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: broker/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: pnpm install --frozen-lockfile
+        working-directory: rollup-kit
+      - name: Client, Worker and web view-model
+        working-directory: broker
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm typecheck
+          pnpm test
+      - name: Web app type check
+        working-directory: broker/web
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm typecheck

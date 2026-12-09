@@ -171,7 +171,17 @@ impl Bidder {
             }
             (status, Some(p)) if status != listing_status::OPEN && !p.finished => {
                 if l.winner != me {
-                    self.submit(&self.rollup, c.claim_refund(key, &me)).await?;
+                    // Anyone may have sent the refund already (the seller does
+                    // before it closes a book it can read). Where the book is
+                    // readable, claim only a lock that is still there; where
+                    // it is sealed, just claim.
+                    let still_locked = match crate::runner::open_locks(&self.rollup, c, key).await {
+                        Ok(bidders) => bidders.contains(&me),
+                        Err(_) => true,
+                    };
+                    if still_locked {
+                        self.submit(&self.rollup, c.claim_refund(key, &me)).await?;
+                    }
                 } else if let (Kind::House { agent, .. }, listing_status::SETTLED) = (&self.kind, status) {
                     // Sell what was won, never below what it cost.
                     let m: Mandate = read(&self.l1.account(&l.mandate).await?.ok_or_else(|| anyhow!("no mandate"))?)?;
