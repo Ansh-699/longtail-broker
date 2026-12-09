@@ -33,7 +33,9 @@ pub fn quote_min_out(quote: &Value) -> Option<u64> {
 /// Jupiter builds the instruction for a wallet's associated token accounts;
 /// the mandate's tokens sit in its vaults, so those two accounts are swapped
 /// for the vaults. The program signs the route as the mandate and passes no
-/// other signature on, so a route that needs one is refused here.
+/// other signature on, so a route that needs one is refused here. In the
+/// route returned no account is marked as a signer: the transaction that
+/// carries it is signed by the agent alone.
 pub fn route(
     swap_instruction: &Value,
     mandate: &Pubkey,
@@ -66,7 +68,10 @@ pub fn route(
                 key if key == wallet_usdc => *vault_usdc,
                 key => key,
             },
-            is_signer,
+            // Never a signer in the agent's own transaction: the mandate is a
+            // program address with no key. The program signs for it when it
+            // calls the swap program, and for nobody else.
+            is_signer: false,
             is_writable: account["isWritable"].as_bool().unwrap_or(false),
         });
     }
@@ -180,8 +185,28 @@ mod tests {
         assert_eq!(r.data, [0xE5, 1, 2, 3]);
         let keys: Vec<Pubkey> = r.accounts.iter().map(|a| a.pubkey).collect();
         assert_eq!(keys, [crate::chain::TOKEN_PROGRAM, MANDATE, VAULT_T, VAULT_USDC, POOL]);
-        assert!(r.accounts[1].is_signer && !r.accounts[1].is_writable);
         assert!(r.accounts[2].is_writable && r.accounts[4].is_writable && !r.accounts[0].is_writable);
+    }
+
+    /// Found by running the agent against a local validator: Jupiter marks
+    /// the user as a signer, and a slice that kept that flag asked for a
+    /// signature from the mandate, which has no key. The validator refused
+    /// the transaction outright ("failed to sanitize accounts offsets").
+    #[test]
+    fn a_slice_transaction_is_signed_by_the_agent_alone() {
+        use crate::chain::Chain;
+        use feed_kit::solana::{compile_message, sign_transaction, Keypair};
+
+        let r = convert(&usual()).unwrap();
+        assert!(r.accounts.iter().all(|account| !account.is_signer));
+
+        let chain = Chain { program: [7; 32], validator: None, usdc_mint: USDC };
+        let agent = Keypair::from_seed(&[5; 32]);
+        let slice = chain.slice_swap(&agent.pubkey(), &MANDATE, &MINT, 30, &r.program, r.accounts, &r.data);
+        let message = compile_message(&agent.pubkey(), std::slice::from_ref(&slice), &[9; 32]).unwrap();
+        assert_eq!(message[0], 1, "one required signature: the agent's");
+        // And it signs and fits a packet.
+        assert!(sign_transaction(&agent, &[slice], &[9; 32]).is_ok());
     }
 
     #[test]
