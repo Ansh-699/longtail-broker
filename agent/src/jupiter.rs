@@ -1,0 +1,233 @@
+//! Slices go through Jupiter: a quote, then the swap instruction, turned
+//! into the route `slice_swap` passes on.
+//!
+//! **Unverified.** Jupiter runs on mainnet only, and the conversion below
+//! was written from the documented response shape. The program does not
+//! trust any of it: whatever the route does, `slice_swap` checks the vaults
+//! afterwards.
+
+use anyhow::{anyhow, bail, Context, Result};
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use broker::state::MAX_ROUTE_ACCOUNTS;
+use feed_kit::solana::{b58, pubkey, AccountMeta, Pubkey};
+use serde_json::{json, Value};
+
+use crate::chain::ata;
+
+/// What `slice_swap` is given: the swap program, its accounts and its data.
+#[derive(Clone, Debug)]
+pub struct Route {
+    pub program: Pubkey,
+    pub accounts: Vec<AccountMeta>,
+    pub data: Vec<u8>,
+}
+
+/// The least the quote promises after slippage (`otherAmountThreshold`),
+/// which is what the minimum-price rule is checked against.
+pub fn quote_min_out(quote: &Value) -> Option<u64> {
+    quote["otherAmountThreshold"].as_str()?.parse().ok()
+}
+
+/// Jupiter's `swapInstruction` for the mandate as the route of a slice.
+///
+/// Jupiter builds the instruction for a wallet's associated token accounts;
+/// the mandate's tokens sit in its vaults, so those two accounts are swapped
+/// for the vaults. The program signs the route as the mandate and passes no
+/// other signature on, so a route that needs one is refused here.
+pub fn route(
+    swap_instruction: &Value,
+    mandate: &Pubkey,
+    mint: &Pubkey,
+    usdc_mint: &Pubkey,
+    vault_t: &Pubkey,
+    vault_usdc: &Pubkey,
+) -> Result<Route> {
+    let program = pubkey(swap_instruction["programId"].as_str().ok_or_else(|| anyhow!("no programId"))?)?;
+    let data = B64
+        .decode(swap_instruction["data"].as_str().ok_or_else(|| anyhow!("no data"))?)
+        .context("the swap data is not base64")?;
+    let listed = swap_instruction["accounts"].as_array().ok_or_else(|| anyhow!("no accounts"))?;
+    if listed.len() > MAX_ROUTE_ACCOUNTS {
+        bail!("the route has {} accounts; the program passes at most {MAX_ROUTE_ACCOUNTS}", listed.len());
+    }
+    let (wallet_t, wallet_usdc) = (ata(mandate, mint), ata(mandate, usdc_mint));
+    let mut signs = false;
+    let mut accounts = Vec::with_capacity(listed.len());
+    for account in listed {
+        let key = pubkey(account["pubkey"].as_str().ok_or_else(|| anyhow!("an account has no pubkey"))?)?;
+        let is_signer = account["isSigner"].as_bool().unwrap_or(false);
+        if is_signer && key != *mandate {
+            bail!("the route needs a signature from {}, which the program does not pass on", b58(&key));
+        }
+        signs |= is_signer;
+        accounts.push(AccountMeta {
+            pubkey: match key {
+                key if key == wallet_t => *vault_t,
+                key if key == wallet_usdc => *vault_usdc,
+                key => key,
+            },
+            is_signer,
+            is_writable: account["isWritable"].as_bool().unwrap_or(false),
+        });
+    }
+    if !signs {
+        bail!("the route does not have the mandate sign, so it cannot move the vault");
+    }
+    if !accounts.iter().any(|a| a.pubkey == *vault_t) || !accounts.iter().any(|a| a.pubkey == *vault_usdc) {
+        bail!("the route does not touch both vaults");
+    }
+    Ok(Route {
+        program,
+        accounts,
+        data,
+    })
+}
+
+/// The Jupiter swap API at `JUPITER_API_URL`.
+pub struct Jupiter {
+    http: reqwest::Client,
+    base: String,
+}
+
+impl Jupiter {
+    pub fn new(base: &str) -> Result<Self> {
+        Ok(Self {
+            http: reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build()?,
+            base: base.trim_end_matches('/').to_string(),
+        })
+    }
+
+    /// `GET /quote` for selling `amount` atoms of `mint` for USDC, direct
+    /// routes only (one swap program call, no intermediate accounts).
+    pub async fn quote(&self, mint: &Pubkey, usdc_mint: &Pubkey, amount: u64, slippage_bps: u16) -> Result<Value> {
+        let response = self
+            .http
+            .get(format!("{}/quote", self.base))
+            .query(&[
+                ("inputMint", b58(mint)),
+                ("outputMint", b58(usdc_mint)),
+                ("amount", amount.to_string()),
+                ("slippageBps", slippage_bps.to_string()),
+                ("onlyDirectRoutes", "true".into()),
+            ])
+            .send()
+            .await
+            .map_err(|e| anyhow!("Jupiter quote: {}", e.without_url()))?;
+        let status = response.status();
+        if !status.is_success() {
+            bail!("Jupiter quote answered {status}");
+        }
+        Ok(response.json().await.map_err(|e| anyhow!("Jupiter quote: {}", e.without_url()))?)
+    }
+
+    /// `POST /swap-instructions` for `quote` with the mandate as the user.
+    pub async fn swap_instruction(&self, quote: &Value, mandate: &Pubkey) -> Result<Value> {
+        let response = self
+            .http
+            .post(format!("{}/swap-instructions", self.base))
+            .json(&json!({"quoteResponse": quote, "userPublicKey": b58(mandate), "wrapAndUnwrapSol": false}))
+            .send()
+            .await
+            .map_err(|e| anyhow!("Jupiter swap-instructions: {}", e.without_url()))?;
+        let status = response.status();
+        if !status.is_success() {
+            bail!("Jupiter swap-instructions answered {status}");
+        }
+        let body: Value = response.json().await.map_err(|e| anyhow!("Jupiter swap-instructions: {}", e.without_url()))?;
+        Ok(body["swapInstruction"].clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MANDATE: Pubkey = [11; 32];
+    const MINT: Pubkey = [2; 32];
+    const USDC: Pubkey = [3; 32];
+    const VAULT_T: Pubkey = [21; 32];
+    const VAULT_USDC: Pubkey = [22; 32];
+    const POOL: Pubkey = [30; 32];
+    const JUPITER: Pubkey = [40; 32];
+
+    /// Hand-written from the documented `swapInstruction` shape.
+    fn swap(accounts: &[(Pubkey, bool, bool)]) -> Value {
+        json!({
+            "programId": b58(&JUPITER),
+            "accounts": accounts.iter().map(|(key, signer, writable)| json!({"pubkey": b58(key), "isSigner": signer, "isWritable": writable})).collect::<Vec<_>>(),
+            "data": B64.encode([0xE5, 1, 2, 3]),
+        })
+    }
+
+    fn usual() -> Vec<(Pubkey, bool, bool)> {
+        vec![
+            (crate::chain::TOKEN_PROGRAM, false, false),
+            (MANDATE, true, false),
+            (ata(&MANDATE, &MINT), false, true),
+            (ata(&MANDATE, &USDC), false, true),
+            (POOL, false, true),
+        ]
+    }
+
+    fn convert(accounts: &[(Pubkey, bool, bool)]) -> Result<Route> {
+        route(&swap(accounts), &MANDATE, &MINT, &USDC, &VAULT_T, &VAULT_USDC)
+    }
+
+    #[test]
+    fn the_wallet_accounts_become_the_vaults_and_the_rest_is_passed_as_given() {
+        let r = convert(&usual()).unwrap();
+        assert_eq!(r.program, JUPITER);
+        assert_eq!(r.data, [0xE5, 1, 2, 3]);
+        let keys: Vec<Pubkey> = r.accounts.iter().map(|a| a.pubkey).collect();
+        assert_eq!(keys, [crate::chain::TOKEN_PROGRAM, MANDATE, VAULT_T, VAULT_USDC, POOL]);
+        assert!(r.accounts[1].is_signer && !r.accounts[1].is_writable);
+        assert!(r.accounts[2].is_writable && r.accounts[4].is_writable && !r.accounts[0].is_writable);
+    }
+
+    #[test]
+    fn a_route_that_needs_another_signature_or_none_is_refused() {
+        let mut other = usual();
+        other.push(([99; 32], true, false));
+        assert!(convert(&other).unwrap_err().to_string().contains("does not pass on"));
+        let mut unsigned = usual();
+        unsigned[1].1 = false;
+        assert!(convert(&unsigned).unwrap_err().to_string().contains("cannot move the vault"));
+    }
+
+    #[test]
+    fn a_route_that_leaves_a_vault_out_or_is_too_long_is_refused() {
+        let mut no_usdc = usual();
+        no_usdc.remove(3);
+        assert!(convert(&no_usdc).unwrap_err().to_string().contains("both vaults"));
+        let mut long = usual();
+        long.extend((0..28).map(|i| ([100 + i; 32], false, false)));
+        assert_eq!(long.len(), 33);
+        assert!(convert(&long).unwrap_err().to_string().contains("at most 32"));
+        long.pop();
+        assert!(convert(&long).is_ok());
+    }
+
+    #[test]
+    fn a_malformed_instruction_is_an_error_not_a_route() {
+        for bad in [
+            json!({}),
+            json!({"programId": "not base58!", "accounts": [], "data": ""}),
+            json!({"programId": b58(&JUPITER), "accounts": [], "data": "%%%"}),
+            json!({"programId": b58(&JUPITER), "data": ""}),
+            json!({"programId": b58(&JUPITER), "accounts": [{"isSigner": true}], "data": ""}),
+        ] {
+            assert!(route(&bad, &MANDATE, &MINT, &USDC, &VAULT_T, &VAULT_USDC).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_quote_is_judged_on_what_it_promises_after_slippage() {
+        let quote = json!({"inAmount": "30000000000", "outAmount": "24500000", "otherAmountThreshold": "24255000", "slippageBps": 100});
+        assert_eq!(quote_min_out(&quote), Some(24_255_000));
+        assert_eq!(quote_min_out(&json!({"outAmount": "24500000"})), None);
+        assert_eq!(quote_min_out(&json!({"otherAmountThreshold": "lots"})), None);
+        // 30 tokens at a minimum of 0.80 need 24 dollars: the promise clears it, barely.
+        assert!(crate::rules::check_quote(30_000_000_000, 24_255_000, 800_000).is_ok());
+        assert!(crate::rules::check_quote(30_000_000_000, 23_999_999, 800_000).is_err());
+    }
+}
