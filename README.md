@@ -20,6 +20,7 @@ Nothing has touched devnet or mainnet: there were no keys. "Verified" below mean
 | The TypeScript client matches the program byte for byte | `pnpm test`: 9 tests reproduce errors, opcodes, limits, layouts, PDAs, live account bytes, the price maths and one accepted instruction of every opcode from a fixture a LiteSVM run writes. `abi_fixtures.rs` fails when the fixture is stale or an opcode is missing from it |
 | The agent's rules, form validation, log, report, pool measurement and instruction builders | `cargo test` in `agent/`: 66 tests. Its builders reproduce 18 recorded instructions from the same fixture |
 | The Worker's routes, proxy allowlist, caching and Privy token check | `pnpm test`: 18 tests on the handler with the outside world injected |
+| The web app's arithmetic, its form rules and what the owner signs | `pnpm test`: 18 tests. The create, cancel and close transactions the pages build equal the instructions the program accepted. `pnpm typecheck` in `web/` passes against Next 16.3.5 and Privy 3.42.0 |
 | The program's rules are tested, not just present | `python3 scripts/mutate.py`: 59 one-rule mutations of the program (drop a check, widen a comparison, round the other way), each built for SBF and run against the LiteSVM suites. All 59 make a test fail. The first run left one alive (USDC as the token to sell was refused only by accident of an address); a test was added for it |
 
 Not verified, because it needs devnet, a key or a mainnet venue:
@@ -28,7 +29,7 @@ Not verified, because it needs devnet, a key or a mainnet venue:
 * **The private rollup.** `programs/broker/src/sealed.rs` (cargo feature `per`: sealing the book, the Hydra crank that clears at the deadline, ephemeral token accounts) compiles for SBF and has never run. The local suites pass against a `per` build because local mode never enters it.
 * **Token custody in a rollup.** The rollup tests keep the listing's tokens in ordinary SPL token accounts, which one LiteSVM ledger lets every instruction write. A real rollup writes only delegated accounts. Until the sealed-swap spike passes, the working configuration is local mode (one ledger) with commit-and-reveal bids.
 * The agent's loops and every HTTP call it makes: Solana RPC, CoinGecko's onchain endpoints (their decoders have only seen hand-written samples), Jupiter, Privy, Workers AI.
-* The Worker deployed, and the web app in a browser.
+* The Worker deployed. The web app built, opened in a browser, or signed in through Privy: it is type-checked only.
 
 ## Setup
 
@@ -49,7 +50,8 @@ cargo build-sbf --manifest-path programs/broker/Cargo.toml --features bpf-entryp
 
 # Client and Worker
 (cd ../rollup-kit && pnpm install)    # builds rollup-kit-web's dist/
-pnpm install && pnpm test && pnpm typecheck    # 27 tests
+pnpm install && pnpm test && pnpm typecheck    # 45 tests: client 9, Worker 18, web 18
+(cd web && pnpm install && pnpm typecheck)     # about 1.1 GB of node_modules
 
 # Agent (its own workspace; links the system libsqlite3)
 (cd agent && cargo test && cargo check)        # 66 tests
