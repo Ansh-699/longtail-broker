@@ -1,0 +1,11 @@
+{
+  // Not deployed this round. Secrets (names only): COINGECKO_API_KEY,
+  // SERVICE_TOKEN, AGENT_ORIGIN, PRIVY_VERIFICATION_KEY, PRIVY_APP_ID.
+  // Set each with `wrangler secret put <NAME>`.
+  "name": "broker-worker",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "vars": {
+    "APP_ORIGIN": "https://broker.example"
+  }
+}
