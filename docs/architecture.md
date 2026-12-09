@@ -89,6 +89,19 @@ Bids likewise: `bid_mode::DIRECT` for a book only the program reads, `bid_mode::
 
 Slices need a swap venue that takes the mandate's vaults. `jupiter.rs` rewrites Jupiter's swap instruction (built for a wallet's associated token accounts) to use the vaults, and refuses a route that needs any signature other than the mandate's. Unproven until mainnet.
 
+## What has run where
+
+| | LiteSVM | local validator | devnet, rollup, mainnet |
+| --- | --- | --- | --- |
+| Program, local mode | every instruction, refusals, property test | a whole mandate, twice (client script; agent binary) | no |
+| Program, rollup mode | delegation against the real delegation program; commits against a mock Magic program | no | no |
+| Program, `per` build | compiles; local suites pass | no | no |
+| TypeScript client | byte-for-byte fixture | 26 transactions | no |
+| Agent: seller and buyers | pure rules and builders | unattended run with made-up market data | no |
+| Agent: house, rollup mode, real CoinGecko, Jupiter, Privy, Workers AI | pure parts only | no | no |
+| Worker | handler tests with the outside world injected | no | not deployed |
+| Web app | view-model and transaction tests; type check | no | no |
+
 ## Open
 
 1. Spike 2 (sealed account and tokens in the private rollup). Until it passes: local mode or an ordinary rollup, commit and reveal.

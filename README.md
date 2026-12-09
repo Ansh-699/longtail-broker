@@ -8,7 +8,7 @@ Long Tail hackathon, AI Agents track. Built from 9 Dec 2026 on [rollup-kit](../r
 
 ## Status
 
-Nothing has touched devnet or mainnet: there were no keys. "Verified" below means a command in this README ran and passed on 9 Dec 2026.
+Nothing has touched devnet or mainnet: there were no keys. "Verified" below means a command in this README ran and passed on 9 Dec 2026. The furthest it has gone is a local `solana-test-validator`, where the program, the client and the agent binary ran a whole mandate.
 
 | Claim | How it was checked |
 | --- | --- |
@@ -18,7 +18,10 @@ Nothing has touched devnet or mainnet: there were no keys. "Verified" below mean
 | Rollup mode is well formed | 15 `runtime_rollup` tests: delegation of the payer, the listing and the book against the **real** delegation program binary (3 tests; they pass silently without it, so run with `DLP_SO` set as below), commits and the follow-up action against rollup-kit's **mock** Magic program, byte-compared with the official crate |
 | The one MagicBlock call this repo encodes itself matches the official crate | `tests/encodings.rs`: 3 tests against `magicblock-magic-program-api` 0.10.1 |
 | The TypeScript client matches the program byte for byte | `pnpm test`: 9 tests reproduce errors, opcodes, limits, layouts, PDAs, live account bytes, the price maths and one accepted instruction of every opcode from a fixture a LiteSVM run writes. `abi_fixtures.rs` fails when the fixture is stale or an opcode is missing from it |
-| The agent's rules, form validation, log, report, pool measurement and instruction builders | `cargo test` in `agent/`: 66 tests. Its builders reproduce 18 recorded instructions from the same fixture |
+| The agent's rules, form validation, log, report, pool measurement and instruction builders | `cargo test` in `agent/`: 68 tests. Its builders reproduce 18 recorded instructions from the same fixture |
+| A whole mandate on a real validator, in local mode with commit-and-reveal bids | `node scripts/devnet-e2e.mjs ... --l1 localnet --send` on solana-test-validator 4.4.1 with the built `.so`: 26 transactions through the TypeScript client, 11 of 11 checks. Mints, mandate, listing, two sealed bids, reveals, clearing, settlement, refund, withdrawal, a slice through the mock venue, four refusals (clearing early, a slice under the minimum, a slice over the cap, a stranger closing), payout; every balance to the atom |
+| The agent binary runs a mandate unattended | `node scripts/agents-e2e.mjs`: the seller and two buyer processes against that validator, with CoinGecko and Jupiter replaced by an HTTP server in the script that serves **made-up** data. 13 of 13 checks: listed, reference posted, auction opened, sealed bids and reveals, cleared, settled, withdrawn, loser refunded, book closed, two slices 30 seconds apart, the decision log and the report through the agent's API. The first run found a real bug (a slice asked for a signature from the mandate and the validator refused the transaction); fixed, with a test |
+| The agent's RPC calls and local signer on a real ledger | `cargo test --test local_validator -- --ignored` after the script above: 1 test |
 | The Worker's routes, proxy allowlist, caching and Privy token check | `pnpm test`: 18 tests on the handler with the outside world injected |
 | The web app's arithmetic, its form rules and what the owner signs | `pnpm test`: 18 tests. The create, cancel and close transactions the pages build equal the instructions the program accepted. `pnpm typecheck` in `web/` passes against Next 16.3.5 and Privy 3.42.0 |
 | The program's rules are tested, not just present | `python3 scripts/mutate.py`: 59 one-rule mutations of the program (drop a check, widen a comparison, round the other way), each built for SBF and run against the LiteSVM suites. All 59 make a test fail. The first run left one alive (USDC as the token to sell was refused only by accident of an address); a test was added for it |
@@ -28,7 +31,7 @@ Not verified, because it needs devnet, a key or a mainnet venue:
 * Everything a real rollup does: that a commit lands, that the `withdraw_listing` action runs after the undelegation, its cost, what a failed action leaves behind (the program lets anyone replay it; that path is tested against the mock).
 * **The private rollup.** `programs/broker/src/sealed.rs` (cargo feature `per`: sealing the book, the Hydra crank that clears at the deadline, ephemeral token accounts) compiles for SBF and has never run. The local suites pass against a `per` build because local mode never enters it.
 * **Token custody in a rollup.** The rollup tests keep the listing's tokens in ordinary SPL token accounts, which one LiteSVM ledger lets every instruction write. A real rollup writes only delegated accounts. Until the sealed-swap spike passes, the working configuration is local mode (one ledger) with commit-and-reveal bids.
-* The agent's loops and every HTTP call it makes: Solana RPC, CoinGecko's onchain endpoints (their decoders have only seen hand-written samples), Jupiter, Privy, Workers AI.
+* The agent against the real services: CoinGecko's onchain endpoints (its decoders have only seen hand-written samples and the made-up server), Jupiter (a real route has intermediate accounts the mock does not), Privy, Workers AI. The house buyer's loop has not run at all, and neither has rollup mode in the agent.
 * The Worker deployed. The web app built, opened in a browser, or signed in through Privy: it is type-checked only.
 
 ## Setup
@@ -54,8 +57,21 @@ pnpm install && pnpm test && pnpm typecheck    # 45 tests: client 9, Worker 18, 
 (cd web && pnpm install && pnpm typecheck)     # about 1.1 GB of node_modules
 
 # Agent (its own workspace; links the system libsqlite3)
-(cd agent && cargo test && cargo check)        # 66 tests
+(cd agent && cargo test && cargo clippy --all-targets)        # 68 tests, 1 ignored
+
+# End to end on a local validator (throwaway keys, a ledger you delete afterwards)
+solana-test-validator --reset --ledger <dir> --rpc-port 18899 \
+  --bpf-program <broker id> target/deploy/broker.so --bpf-program <any address> target/deploy/mock_swap.so
+node scripts/devnet-e2e.mjs --program <broker id> --swap <that address> --l1 http://127.0.0.1:18899 --send
+(cd agent && BROKER_E2E_RPC=http://127.0.0.1:18899 BROKER_PROGRAM_ID=<broker id> cargo test --test local_validator -- --ignored)
+# on a fresh ledger, about eight minutes:
+(cd agent && cargo build)
+node scripts/agents-e2e.mjs --program <broker id> --swap <that address> --l1 http://127.0.0.1:18899 \
+  --agent-bin <target dir>/debug/broker-agent --data-dir <empty directory>
+pnpm check:secrets
 ```
+
+Without `BROKER_PROGRAM_ID` the program is built for the placeholder address `7dJANDkWDDN93tYiC5N7sfbWZEUWD1kGgky7vPfhjDaw`, which a local validator can load with `--bpf-program`. Both scripts are a dry run without `--send` (the agents script is local only and always sends).
 
 A deployable build needs a program id: `BROKER_PROGRAM_ID=<base58> pnpm build:program`. `.env.example` lists every variable by name. Without `DLP_SO` the three tests against the real delegation program print a notice and pass; rollup-kit's README says where to get the binary.
 
@@ -121,7 +137,7 @@ clients/broker/           src/{constants,pda,accounts,instructions,errors,math}.
 agent/src/                rules, seller, chain, llm, log, report, depth, jupiter, privy, api | net, runner, bidder, main
 worker/                   src/{index,coingecko,auth}.ts  test/  wrangler.jsonc
 web/                      the app (see web/README.md for its state)
-scripts/                  devnet scripts, dry run by default
+scripts/                  devnet-e2e.mjs, agents-e2e.mjs (local validator), mutate.py, secret-scan.sh
 docs/architecture.md
 ```
 

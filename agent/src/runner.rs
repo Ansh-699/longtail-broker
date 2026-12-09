@@ -329,7 +329,7 @@ impl Seller {
             Action::Settle => {
                 let (l_key, l, on_mainnet, _) = on_listing()?;
                 let signature = self.submit(venue(*on_mainnet), &self.wallet, c.settle(key, l_key, &l.winner, &m.mint, l.delegated != 0)).await?;
-                done("settle", "Settle: tokens to the winner, payment to the listing, and the listing back to mainnet", json!({"action": "settle", "listing": b58(l_key)}), vec![], signature)
+                done("settle", "Settle: tokens to the winner and its payment to the listing; a listing in the rollup is sent back to mainnet", json!({"action": "settle", "listing": b58(l_key)}), vec![], signature)
             }
             Action::Withdraw => {
                 let (l_key, l, ..) = on_listing()?;
