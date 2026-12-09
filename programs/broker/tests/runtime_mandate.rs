@@ -230,6 +230,18 @@ fn create_mandate_refuses_wrong_accounts_and_an_agent_of_zero() {
         bad.accounts[index] = wrong;
         assert_err(world.env.send(bad, &[&alice]), KitError::InvalidAccount);
     }
+    // USDC as the token with every account consistent with that (the two
+    // vaults are then one address): refused by the rule itself, not because
+    // an address happens not to match.
+    let carol = world.wallet(13, 0, terms.qty_total);
+    let c = carol.pubkey();
+    let mut usdc_sale = world.create_mandate_ix(&c, 0, terms);
+    usdc_sale.accounts[3] = r(USDC);
+    usdc_sale.accounts[5] = w(vault(&mandate(&c, 0), &USDC));
+    usdc_sale.accounts[7] = w(world.env.ata(&c, &USDC));
+    assert_err(world.env.send(usdc_sale, &[&carol]), KitError::InvalidAccount);
+    assert!(!world.env.exists(&mandate(&c, 0)));
+
     // The owner's balance does not cover the quantity: the token program
     // refuses the transfer and nothing is left behind.
     let mut too_much = good.clone();

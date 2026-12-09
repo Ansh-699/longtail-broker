@@ -20,6 +20,7 @@ Nothing has touched devnet or mainnet: there were no keys. "Verified" below mean
 | The TypeScript client matches the program byte for byte | `pnpm test`: 9 tests reproduce errors, opcodes, limits, layouts, PDAs, live account bytes, the price maths and one accepted instruction of every opcode from a fixture a LiteSVM run writes. `abi_fixtures.rs` fails when the fixture is stale or an opcode is missing from it |
 | The agent's rules, form validation, log, report, pool measurement and instruction builders | `cargo test` in `agent/`: 66 tests. Its builders reproduce 18 recorded instructions from the same fixture |
 | The Worker's routes, proxy allowlist, caching and Privy token check | `pnpm test`: 18 tests on the handler with the outside world injected |
+| The program's rules are tested, not just present | `python3 scripts/mutate.py`: 59 one-rule mutations of the program (drop a check, widen a comparison, round the other way), each built for SBF and run against the LiteSVM suites. All 59 make a test fail. The first run left one alive (USDC as the token to sell was refused only by accident of an address); a test was added for it |
 
 Not verified, because it needs devnet, a key or a mainnet venue:
 
@@ -41,6 +42,7 @@ pnpm build:program && pnpm build:mock-swap
 DLP_SO=<path to a delegation program dlp.so> cargo test -p broker --features runtime-tests   # 106 tests
 pnpm generate:fixtures      # after changing a layout, an error or an instruction
 pnpm check:fixtures
+python3 scripts/mutate.py   # about ten minutes; restores the source after every mutant
 
 # A private-rollup build, and the local suites against it
 cargo build-sbf --manifest-path programs/broker/Cargo.toml --features bpf-entrypoint,per --sbf-out-dir target/deploy-per
