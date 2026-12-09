@@ -1,0 +1,39 @@
+[package]
+name = "broker"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "Broker: a mandate vault, a sealed-bid block sale and bounded slices for selling a thin token"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[features]
+default = []
+# The SBF build: `cargo build-sbf --features bpf-entrypoint`.
+bpf-entrypoint = []
+# The LiteSVM tests, which need the built `.so`.
+runtime-tests = []
+# The private-rollup build: seals the Book, schedules the clearing crank and
+# holds tokens in ephemeral token accounts. Compiles; not run this round.
+per = ["rollup-kit/per"]
+
+[dependencies]
+rollup-kit = { path = "../../../rollup-kit/crates/rollup-kit" }
+pinocchio = { version = "=0.11.2", default-features = false, features = ["cpi"] }
+pinocchio-system = { version = "=0.6.1", default-features = false }
+pinocchio-token = { version = "=0.7.0", default-features = false }
+
+# The bid commitment is the sha256 syscall on chain and this crate on the
+# host, so services and tests compute the same hash from the same function.
+[target.'cfg(not(target_os = "solana"))'.dependencies]
+sha2 = { version = "0.10", default-features = false }
+
+[dev-dependencies]
+rollup-kit-test = { path = "../../../rollup-kit/crates/rollup-kit-test" }
+bincode = "=1.3.3"
+magicblock-magic-program-api = { version = "=0.10.1", default-features = false }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))', 'cfg(target_feature, values("static-syscalls"))'] }

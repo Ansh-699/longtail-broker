@@ -1,0 +1,17 @@
+[package]
+name = "mock-swap"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "Test stand-in for a swap venue: moves what its instruction data says, and can misbehave on request"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+pinocchio = { version = "=0.11.2", default-features = false, features = ["cpi"] }
+pinocchio-token = { version = "=0.7.0", default-features = false }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))', 'cfg(target_feature, values("static-syscalls"))'] }

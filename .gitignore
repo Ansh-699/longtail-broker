@@ -1,0 +1,16 @@
+target/
+node_modules/
+dist/
+.next/
+.vinext/
+.wrangler/
+*.tsbuildinfo
+.env
+.env.*
+!.env.example
+.dev.vars
+.keys/
+*keypair*.json
+id.json
+*.sqlite
+*.sqlite-*

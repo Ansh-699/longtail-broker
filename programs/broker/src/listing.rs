@@ -1,0 +1,395 @@
+//! Listings: a block leaves the token vault for an auction and comes back,
+//! with the proceeds, when the auction is over.
+//!
+//! Where the listing's tokens sit is decided once, in `list_block`, by
+//! [`custody`], and recorded in the listing and the book as the addresses of
+//! the three token accounts. Every later instruction only compares
+//! addresses and moves tokens between token accounts, so it does not care
+//! which kind of custody the listing has.
+
+use pinocchio::{cpi::Signer, error::ProgramError, AccountView, Address, ProgramResult};
+use rollup_kit::{
+    account::{bytes_mut, create_pda, init_header, now, Layout},
+    magicblock::{self, DelegationTail},
+    seeds, Error as KitError, Reader,
+};
+
+use crate::{auction, error::Error, state::*, token};
+
+/// The token accounts of a listing: the block (`block_t`) and the winner's
+/// payment (`proceeds`), both owned by the listing PDA, and the bidders'
+/// locks (`escrow`), owned by the book PDA.
+///
+/// Two implementations. Ordinary SPL token accounts at this program's PDAs
+/// are used in local mode, in every test, and whenever the program is built
+/// without the `per` feature. Ephemeral token accounts, which can enter the
+/// private rollup, are used by a `per` build in rollup mode; that path is in
+/// `sealed.rs`, compiles, and has not run anywhere.
+pub mod custody {
+    use super::*;
+
+    /// The accounts `list_block` hands to custody.
+    pub struct Open<'a> {
+        pub payer: &'a AccountView,
+        pub mandate: &'a AccountView,
+        pub listing: &'a AccountView,
+        pub book: &'a AccountView,
+        pub vault_t: &'a AccountView,
+        pub block_t: &'a AccountView,
+        pub proceeds: &'a AccountView,
+        pub escrow: &'a AccountView,
+        pub mint: &'a AccountView,
+        pub usdc_mint: &'a AccountView,
+        pub token_program: &'a AccountView,
+        pub system_program: &'a AccountView,
+        /// Whatever follows the fixed accounts of `list_block`.
+        pub rest: &'a [AccountView],
+    }
+
+    /// Which custody a new listing gets.
+    pub fn kind(config: &Config) -> u8 {
+        if cfg!(feature = "per") && config.rollup() {
+            custody_kind::EPHEMERAL
+        } else {
+            custody_kind::SPL
+        }
+    }
+
+    /// Creates the three token accounts and moves `block_qty` out of the
+    /// vault into `block_t`, signed by the mandate PDA.
+    pub fn open(
+        program_id: &Address,
+        kind: u8,
+        accounts: &Open,
+        block_qty: u64,
+        mandate_signer: &Signer,
+    ) -> ProgramResult {
+        #[cfg(feature = "per")]
+        if kind == custody_kind::EPHEMERAL {
+            return crate::sealed::open_custody(accounts, block_qty, mandate_signer);
+        }
+        let _ = kind;
+        open_spl(program_id, accounts, block_qty, mandate_signer)
+    }
+
+    fn open_spl(
+        program_id: &Address,
+        a: &Open,
+        block_qty: u64,
+        mandate_signer: &Signer,
+    ) -> ProgramResult {
+        let listing_key = a.listing.address().to_bytes();
+        for (seed, account, mint, authority) in [
+            (BLOCK_SEED, a.block_t, a.mint, a.listing),
+            (PROCEEDS_SEED, a.proceeds, a.usdc_mint, a.listing),
+            (ESCROW_SEED, a.escrow, a.usdc_mint, a.book),
+        ] {
+            let (address, bump) =
+                Address::find_program_address(&[seed, &listing_key], program_id);
+            if *account.address() != address {
+                return Err(KitError::InvalidAccount.into());
+            }
+            let b = [bump];
+            token::create(
+                a.payer,
+                account,
+                mint,
+                authority.address(),
+                &[Signer::from(&seeds!(seed, &listing_key, &b))],
+            )?;
+        }
+        token::transfer(
+            a.vault_t,
+            a.block_t,
+            a.mandate,
+            block_qty,
+            core::slice::from_ref(mandate_signer),
+        )
+    }
+}
+
+/// 5 `list_block` (mainnet; the agent): `[agent (s,w), config, mandate (w),
+/// listing (w), book (w), vault_t (w), block_t (w), proceeds (w), escrow
+/// (w), mint, usdc_mint, token_program, system_program]`, data `block_qty
+/// u64, deadline i64`.
+///
+/// Creates the listing, its book and its token accounts and moves the block
+/// out of the vault. One listing at a time; it must be able to clear before
+/// the mandate expires.
+pub fn list_block(
+    program_id: &Address,
+    accounts: &[AccountView],
+    data: &mut Reader,
+) -> ProgramResult {
+    let [agent, config, mandate, listing, book, vault_t, block_t, proceeds, escrow, mint, usdc_mint, token_program, system_program, rest @ ..] =
+        accounts
+    else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+    let block_qty = data.u64()?;
+    let deadline = data.i64()?;
+    let state = load_config(config, program_id)?;
+    if state.pause != 0 {
+        return Err(Error::Paused.into());
+    }
+    token::check_program(token_program)?;
+    let m = load_mandate_mut(mandate, program_id)?;
+    if !agent.is_signer() || agent.address().to_bytes() != m.agent {
+        return Err(Error::Unauthorized.into());
+    }
+    match m.status {
+        mandate_status::OPEN | mandate_status::WORKING => {}
+        mandate_status::LISTED => return Err(Error::ListingLive.into()),
+        mandate_status::CANCELLED => return Err(Error::MandateCancelled.into()),
+        _ => return Err(Error::WrongStatus.into()),
+    }
+    let now = now()?;
+    if now >= m.expiry {
+        return Err(Error::MandateExpired.into());
+    }
+    if block_qty == 0 {
+        return Err(Error::InvalidParameter.into());
+    }
+    if block_qty > m.remaining() {
+        return Err(Error::BlockTooLarge.into());
+    }
+    let mode = state.bid_mode;
+    let reveal = if mode == bid_mode::COMMIT_REVEAL {
+        i64::from(state.reveal_secs)
+    } else {
+        0
+    };
+    let reveal_until = deadline
+        .checked_add(reveal)
+        .ok_or(Error::InvalidParameter)?;
+    // Clearing after the mandate expired sells nothing, so the auction must
+    // be able to clear before that, and within a day.
+    if deadline <= now
+        || reveal_until >= m.expiry
+        || reveal_until.saturating_sub(now) > MAX_AUCTION_SECONDS
+    {
+        return Err(Error::InvalidParameter.into());
+    }
+    if vault_t.address().to_bytes() != m.vault_t
+        || mint.address().to_bytes() != m.mint
+        || usdc_mint.address().to_bytes() != state.usdc_mint
+    {
+        return Err(KitError::InvalidAccount.into());
+    }
+
+    let mandate_key = mandate.address().to_bytes();
+    let n = m.listings;
+    let n_bytes = n.to_le_bytes();
+    let (listing_address, listing_bump) =
+        Address::find_program_address(&[LISTING_SEED, &mandate_key, &n_bytes], program_id);
+    let listing_key = listing_address.to_bytes();
+    let (book_address, book_bump) =
+        Address::find_program_address(&[BOOK_SEED, &listing_key], program_id);
+    if *listing.address() != listing_address || *book.address() != book_address {
+        return Err(KitError::InvalidAccount.into());
+    }
+    let lb = [listing_bump];
+    create_pda(
+        agent,
+        listing,
+        Listing::LEN,
+        program_id,
+        &[Signer::from(&seeds!(
+            LISTING_SEED,
+            &mandate_key,
+            &n_bytes,
+            &lb
+        ))],
+    )?;
+    let bb = [book_bump];
+    create_pda(
+        agent,
+        book,
+        Book::LEN,
+        program_id,
+        &[Signer::from(&seeds!(BOOK_SEED, &listing_key, &bb))],
+    )?;
+
+    let kind = custody::kind(state);
+    let (owner_key, id, mb) = (m.owner, m.id.to_le_bytes(), [m.bump]);
+    let mandate_seeds = seeds!(MANDATE_SEED, &owner_key, &id, &mb);
+    custody::open(
+        program_id,
+        kind,
+        &custody::Open {
+            payer: agent,
+            mandate,
+            listing,
+            book,
+            vault_t,
+            block_t,
+            proceeds,
+            escrow,
+            mint,
+            usdc_mint,
+            token_program,
+            system_program,
+            rest,
+        },
+        block_qty,
+        &Signer::from(&mandate_seeds),
+    )?;
+
+    let l = init_header::<Listing>(bytes_mut(listing), listing_bump)?;
+    l.status = listing_status::OPEN;
+    l.mode = mode;
+    l.custody = kind;
+    l.mandate = mandate_key;
+    l.block_t = block_t.address().to_bytes();
+    l.proceeds_account = proceeds.address().to_bytes();
+    l.block_qty = block_qty;
+    l.min_px = m.min_px;
+    l.min_bid_qty = auction::min_bid_qty(block_qty);
+    l.deadline = deadline;
+    l.reveal_until = reveal_until;
+    l.n = n;
+    let b = init_header::<Book>(bytes_mut(book), book_bump)?;
+    b.listing = listing_key;
+    b.escrow = escrow.address().to_bytes();
+
+    m.status = mandate_status::LISTED;
+    m.live = 1;
+    m.listings = n.checked_add(1).ok_or(KitError::ArithmeticOverflow)?;
+    Ok(())
+}
+
+/// 6 `delegate_listing` (mainnet; the agent): `[agent (s,w), config,
+/// mandate, listing (w), book (w), system_program]`, then in rollup mode a
+/// delegation tail for the listing and one for the book.
+///
+/// Hands the listing and its book to the rollup, before the auction opens.
+/// Only a check in local mode. A listing that is never delegated can still
+/// be cleared (unsold) and withdrawn on mainnet.
+pub fn delegate_listing(program_id: &Address, accounts: &[AccountView]) -> ProgramResult {
+    let [agent, config, mandate, listing, book, system, tails @ ..] = accounts else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+    let state = load_config(config, program_id)?;
+    let m = load_mandate(mandate, program_id)?;
+    if !agent.is_signer() || agent.address().to_bytes() != m.agent {
+        return Err(Error::Unauthorized.into());
+    }
+    let mandate_key = mandate.address().to_bytes();
+    let listing_key = listing.address().to_bytes();
+    let l = load_listing_mut(listing, program_id)?;
+    let b = load_book_mut(book, program_id)?;
+    if l.mandate != mandate_key || b.listing != listing_key {
+        return Err(KitError::InvalidAccount.into());
+    }
+    if l.status != listing_status::OPEN || b.phase != 0 || b.reserve_px != 0 {
+        return Err(Error::AuctionClosed.into());
+    }
+    if !state.rollup() {
+        return Ok(());
+    }
+    // Written before the accounts are handed over, so the flags travel with
+    // them: an account that was delegated is the one that commits back.
+    l.delegated = 1;
+    b.delegated = 1;
+    let (n, lb, bb) = (l.n.to_le_bytes(), [l.bump], [b.bump]);
+    #[cfg(feature = "per")]
+    let tails = if l.custody == custody_kind::EPHEMERAL {
+        crate::sealed::delegate_custody(agent, system, &state.validator, tails)?
+    } else {
+        tails
+    };
+    let validator = Address::new_from_array(state.validator);
+    let listing_seeds = seeds!(LISTING_SEED, &mandate_key, &n, &lb);
+    magicblock::delegate(
+        program_id,
+        listing,
+        &[LISTING_SEED, &mandate_key, &n],
+        &Signer::from(&listing_seeds),
+        agent,
+        system,
+        &DelegationTail::parse(tails)?,
+        &validator,
+    )?;
+    let book_seeds = seeds!(BOOK_SEED, &listing_key, &bb);
+    magicblock::delegate(
+        program_id,
+        book,
+        &[BOOK_SEED, &listing_key],
+        &Signer::from(&book_seeds),
+        agent,
+        system,
+        &DelegationTail::parse(tails.get(DelegationTail::LEN..).unwrap_or(&[]))?,
+        &validator,
+    )
+}
+
+/// 14 `withdraw_listing` (mainnet; anyone; also the action `settle`
+/// schedules): `[mandate (w), listing (w), vault_t (w), vault_usdc (w),
+/// block_t (w), proceeds (w), agent (w), token_program]`; trailing accounts
+/// the delegation program appends to an action are ignored.
+///
+/// For a listing that is settled, or unsold and still on mainnet: returns
+/// what is left of the block and the winner's payment to the vaults, adds
+/// the sale to the mandate's totals and closes the two token accounts,
+/// whose rent goes back to the agent that paid it. It reads only committed
+/// state and does nothing the second time, so anyone can send it again when
+/// the action was dropped.
+pub fn withdraw_listing(program_id: &Address, accounts: &[AccountView]) -> ProgramResult {
+    let [mandate, listing, vault_t, vault_usdc, block_t, proceeds, agent, token_program, rest @ ..] =
+        accounts
+    else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+    token::check_program(token_program)?;
+    let mandate_key = mandate.address().to_bytes();
+    // Owned by this program again: a listing the rollup still holds fails here.
+    let l = load_listing_mut(listing, program_id)?;
+    if l.mandate != mandate_key {
+        return Err(KitError::InvalidAccount.into());
+    }
+    if l.withdrawn != 0 {
+        return Ok(());
+    }
+    if !matches!(l.status, listing_status::SETTLED | listing_status::UNSOLD) {
+        return Err(Error::NotCleared.into());
+    }
+    let m = load_mandate_mut(mandate, program_id)?;
+    if vault_t.address().to_bytes() != m.vault_t
+        || vault_usdc.address().to_bytes() != m.vault_usdc
+        || block_t.address().to_bytes() != l.block_t
+        || proceeds.address().to_bytes() != l.proceeds_account
+        || agent.address().to_bytes() != m.agent
+    {
+        return Err(KitError::InvalidAccount.into());
+    }
+    l.withdrawn = 1;
+    m.qty_sold = m
+        .qty_sold
+        .checked_add(l.clear_qty)
+        .ok_or(KitError::ArithmeticOverflow)?;
+    m.proceeds = m
+        .proceeds
+        .checked_add(l.proceeds)
+        .ok_or(KitError::ArithmeticOverflow)?;
+    m.live = 0;
+    if m.status == mandate_status::LISTED {
+        m.status = mandate_status::WORKING;
+    }
+
+    let (n, lb) = (l.n.to_le_bytes(), [l.bump]);
+    let listing_seeds = seeds!(LISTING_SEED, &mandate_key, &n, &lb);
+    let signer = [Signer::from(&listing_seeds)];
+    #[cfg(feature = "per")]
+    if l.custody == custody_kind::EPHEMERAL {
+        crate::sealed::exit_custody(listing, block_t, proceeds, token_program, &signer, rest)?;
+    }
+    let _ = rest;
+    // Whatever the accounts hold, so they can always be closed: a stranger's
+    // deposit ends up with the owner, not stuck.
+    let back = token::amount(block_t)?;
+    let paid = token::amount(proceeds)?;
+    token::transfer(block_t, vault_t, listing, back, &signer)?;
+    token::transfer(proceeds, vault_usdc, listing, paid, &signer)?;
+    token::close(block_t, agent, listing, &signer)?;
+    token::close(proceeds, agent, listing, &signer)
+}
