@@ -392,7 +392,7 @@ impl Seller {
                 kind: "wait",
                 rule: "Wait: no rule allows a step now",
                 output: json!({"action": "wait", "why": why}),
-                facts: vec![],
+                facts: vec![("because", why.describe())],
                 signature: None,
             },
             Action::Done(why) => Outcome {

@@ -106,6 +106,32 @@ pub enum Wait {
     NoSlice(Skip),
 }
 
+impl Wait {
+    /// Why, in words, for the decision card.
+    pub fn describe(&self) -> String {
+        match self {
+            Wait::NoMarketData => "there is no fresh measurement of the token's pools".into(),
+            Wait::AuctionRunning { until } => format!("the auction takes bids and reveals until unix time {until}"),
+            Wait::CommitPending { retry_in } => {
+                format!("the commit that returns the listing to mainnet may be sent again in {retry_in} seconds")
+            }
+            Wait::NoSlice(skip) => match skip {
+                Skip::NotWorking => "slices start once the auction is over".into(),
+                Skip::Expired => "the mandate has expired".into(),
+                Skip::NothingLeft => "there is nothing left to slice".into(),
+                Skip::TooSoon { wait_s } => format!("the owner's gap between slices has {wait_s} seconds to run"),
+                Skip::NoBuyFlow => "nobody is buying on balance, so there is nothing to sell into".into(),
+                Skip::ImpactTooHigh { bps } => {
+                    format!("the slice would move the price {bps} bps, over the limit of {} bps", rules::MAX_IMPACT_BPS)
+                }
+                Skip::QuoteBelowMinimum { out } => {
+                    format!("the route would pay {out} USDC atoms, under the owner's minimum price")
+                }
+            },
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "why", rename_all = "snake_case")]
 pub enum Done {
@@ -424,6 +450,24 @@ mod tests {
         m.qty_sold = m.qty_total;
         assert_eq!(decide(&view(m, None)), Action::Done(Done::Sold));
         assert_eq!(decide(&view(mandate(mandate_status::CLOSED), None)), Action::Done(Done::Closed));
+    }
+
+    #[test]
+    fn a_wait_says_why_in_words_with_the_figures_the_rule_used() {
+        assert_eq!(Wait::AuctionRunning { until: 99 }.describe(), "the auction takes bids and reveals until unix time 99");
+        assert_eq!(
+            Wait::NoSlice(Skip::TooSoon { wait_s: 5 }).describe(),
+            "the owner's gap between slices has 5 seconds to run"
+        );
+        assert_eq!(
+            Wait::NoSlice(Skip::ImpactTooHigh { bps: 60 }).describe(),
+            "the slice would move the price 60 bps, over the limit of 50 bps"
+        );
+        assert!(Wait::NoSlice(Skip::QuoteBelowMinimum { out: 7 }).describe().contains("7 USDC atoms"));
+        assert!(Wait::CommitPending { retry_in: 40 }.describe().contains("40 seconds"));
+        for quiet in [Wait::NoMarketData, Wait::NoSlice(Skip::NoBuyFlow), Wait::NoSlice(Skip::NothingLeft), Wait::NoSlice(Skip::Expired), Wait::NoSlice(Skip::NotWorking)] {
+            assert!(!quiet.describe().is_empty());
+        }
     }
 
     #[test]
