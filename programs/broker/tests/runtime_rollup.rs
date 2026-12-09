@@ -1,4 +1,4 @@
-#![cfg(feature = "runtime-tests")]
+#![cfg(all(feature = "runtime-tests", not(feature = "per")))]
 //! Rollup mode in LiteSVM: the payer, a listing and its book are delegated,
 //! the reference board is an ephemeral account, `settle` commits the listing
 //! back with `withdraw_listing` as the action that follows, and a book
