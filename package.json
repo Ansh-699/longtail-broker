@@ -16,7 +16,9 @@
     "generate:fixtures": "pnpm run build:program && pnpm run build:mock-swap && GENERATE_FIXTURES=1 cargo test -p broker --features runtime-tests --test abi_fixtures",
     "check:fixtures": "pnpm run build:program && pnpm run build:mock-swap && cargo test -p broker --features runtime-tests --test abi_fixtures",
     "test": "vitest run",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "check:secrets": "bash scripts/secret-scan.sh",
+    "mutate": "python3 scripts/mutate.py"
   },
   "dependencies": {
     "@solana/kit": "5.5.1",
