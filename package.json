@@ -1,0 +1,30 @@
+{
+  "name": "broker",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Broker: client, Worker and scripts for the sealed-bid block sale program",
+  "license": "Apache-2.0",
+  "type": "module",
+  "packageManager": "pnpm@10.34.9",
+  "engines": {
+    "node": ">=24.10.0"
+  },
+  "scripts": {
+    "build:program": "cargo build-sbf --manifest-path programs/broker/Cargo.toml --features bpf-entrypoint --sbf-out-dir target/deploy",
+    "build:mock-swap": "cargo build-sbf --manifest-path programs/broker/tests/mock_swap/Cargo.toml --sbf-out-dir target/deploy",
+    "test:program": "pnpm run build:program && pnpm run build:mock-swap && cargo test -p broker --features runtime-tests",
+    "generate:fixtures": "pnpm run build:program && pnpm run build:mock-swap && GENERATE_FIXTURES=1 cargo test -p broker --features runtime-tests --test abi_fixtures",
+    "check:fixtures": "pnpm run build:program && pnpm run build:mock-swap && cargo test -p broker --features runtime-tests --test abi_fixtures",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@solana/kit": "5.5.1",
+    "rollup-kit-web": "file:../rollup-kit"
+  },
+  "devDependencies": {
+    "@types/node": "24.10.1",
+    "typescript": "5.8.3",
+    "vitest": "5.0.1"
+  }
+}
