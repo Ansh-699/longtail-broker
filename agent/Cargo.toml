@@ -1,0 +1,41 @@
+[package]
+name = "broker-agent"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "Broker's agent: the seller, the demo buyers and the house buyer. Rules decide every number; the language model only reads and writes words"
+
+# Standalone: not part of the on-chain program workspace.
+[workspace]
+
+[profile.dev]
+debug = 0
+
+[profile.test]
+debug = 0
+
+[[bin]]
+name = "broker-agent"
+path = "src/main.rs"
+
+# Same versions and features as feed-kit, so one build of each is shared.
+[dependencies]
+# The on-chain program as a library: its price maths, layouts and opcodes.
+broker = { path = "../programs/broker" }
+rollup-kit = { path = "../../rollup-kit/crates/rollup-kit" }
+feed-kit = { path = "../../rollup-kit/crates/feed-kit" }
+anyhow = "1"
+axum = "0.8"
+base64 = "0.22"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2"] }
+# Links the system libsqlite3. Add the `bundled` feature to build it in.
+rusqlite = "0.32"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync", "signal", "net"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }

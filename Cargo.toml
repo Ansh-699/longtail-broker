@@ -1,6 +1,9 @@
 [workspace]
 resolver = "2"
 members = ["programs/broker", "programs/broker/tests/mock_swap"]
+# The agent is its own workspace (agent/Cargo.lock), as Equinox keeps its
+# services, so the program's lockfile stays the kit's.
+exclude = ["agent"]
 
 # Same release profile as Equinox and rollup-kit, so SBF artifacts of shared
 # dependencies are reused from a shared target directory.
