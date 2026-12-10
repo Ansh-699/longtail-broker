@@ -22,7 +22,7 @@
 //! listing's tokens in ordinary SPL token accounts, which one ledger lets
 //! every instruction write. A real rollup writes only delegated accounts,
 //! so there the tokens must be in the rollup too: the `per` build's
-//! ephemeral token accounts, which have not run anywhere.
+//! ephemeral token accounts (`runtime_sealed.rs`, against recorders).
 
 mod common;
 use common::*;

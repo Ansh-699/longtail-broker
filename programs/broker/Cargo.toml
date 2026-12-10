@@ -16,7 +16,8 @@ bpf-entrypoint = []
 # The LiteSVM tests, which need the built `.so`.
 runtime-tests = []
 # The private-rollup build: seals the Book, schedules the clearing crank and
-# holds tokens in ephemeral token accounts. Compiles; not run this round.
+# holds tokens in ephemeral token accounts. Runs in LiteSVM against recorders
+# (tests/runtime_sealed.rs); not yet on a rollup.
 per = ["rollup-kit/per"]
 
 [dependencies]

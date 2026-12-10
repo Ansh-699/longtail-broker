@@ -1,13 +1,15 @@
 //! The private-rollup build (cargo feature `per`): a sealed book, a crank
 //! that clears at the deadline, and tokens that enter the rollup.
 //!
-//! **Nothing in this file has run.** It compiles for the host and for SBF
-//! and its calls are the official crate's own builders
-//! (`ephemeral-rollups-pinocchio` 0.18.2 through rollup-kit's `per`
-//! feature), but no private rollup, permission program, Hydra or ephemeral
-//! token program was available to run it against. Every statement below
-//! about what those programs do is an assumption read from their builders'
-//! account lists and is what the devnet spike has to prove.
+//! **It has run only in LiteSVM, against recorders.** Its calls are the
+//! official crate's own builders (`ephemeral-rollups-pinocchio` 0.18.2
+//! through rollup-kit's `per` feature), and `tests/runtime_sealed.rs` runs
+//! every function here with a recorder at the permission program, Hydra and
+//! the ephemeral token program, comparing each call with the official
+//! encoding. What those programs do with the calls has not run anywhere:
+//! every statement below about it is an assumption read from their
+//! builders' account lists, and is what `scripts/local-e2e.mjs` (a local
+//! private rollup) and then the devnet TEE endpoint have to prove.
 //!
 //! A `per` build in local mode never comes here: it keeps ordinary SPL
 //! custody, so the whole local test suite runs against it unchanged.

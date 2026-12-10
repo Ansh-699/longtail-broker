@@ -21,10 +21,10 @@ use crate::{auction, error::Error, state::*, token};
 /// locks (`escrow`), owned by the book PDA.
 ///
 /// Two implementations. Ordinary SPL token accounts at this program's PDAs
-/// are used in local mode, in every test, and whenever the program is built
-/// without the `per` feature. Ephemeral token accounts, which can enter the
+/// are used in local mode, in every test but `runtime_sealed`, and whenever
+/// the program is built without the `per` feature. Ephemeral token accounts, which can enter the
 /// private rollup, are used by a `per` build in rollup mode; that path is in
-/// `sealed.rs`, compiles, and has not run anywhere.
+/// `sealed.rs` and has run only in LiteSVM, against recorders.
 pub mod custody {
     use super::*;
 

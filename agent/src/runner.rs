@@ -12,6 +12,7 @@ use std::{sync::Arc, time::Duration};
 use anyhow::{anyhow, bail, Result};
 use broker::state::{Book, Listing, Mandate, RefBoard, REF_MAX_AGE};
 use feed_kit::{
+    budget::Poll,
     cache::Cache,
     client::Client,
     now_s,
@@ -35,6 +36,19 @@ use crate::{
 pub const TICK: Duration = Duration::from_secs(15);
 /// How long one measurement of a token's pools is used.
 const MARKET_TTL: Duration = Duration::from_secs(30);
+/// How long a token's pool list (which pools exist) is used: it changes
+/// rarely, while their composition and trades are asked every 30 seconds.
+const POOL_LIST_TTL: Duration = Duration::from_secs(300);
+
+/// The CoinGecko calls the seller makes for `tokens` live tokens, which the
+/// call budget checks against the month and the minute before it starts.
+pub fn polls(tokens: u32) -> [Poll; 3] {
+    [
+        Poll::new("token pools", POOL_LIST_TTL, tokens),
+        Poll::new("pool composition", MARKET_TTL, tokens),
+        Poll::new("pool trades", MARKET_TTL, tokens),
+    ]
+}
 const COMPUTE_UNITS: u32 = 400_000;
 const SLIPPAGE_BPS: u16 = 100;
 
@@ -56,6 +70,8 @@ pub struct Seller {
     pub reveal_secs: u32,
     pub market: Cache<Pubkey, (Measurement, u64)>,
     pub decimals: Cache<Pubkey, u32>,
+    /// The pools to ask `pools/multi` for, per token.
+    pub pools: Cache<Pubkey, Vec<String>>,
 }
 
 /// What one step did, for the log.
@@ -68,8 +84,9 @@ struct Outcome {
 }
 
 impl Seller {
-    pub fn new_caches() -> (Cache<Pubkey, (Measurement, u64)>, Cache<Pubkey, u32>) {
-        (Cache::new(MARKET_TTL), Cache::new(Duration::from_secs(24 * 3600)))
+    #[allow(clippy::type_complexity)]
+    pub fn new_caches() -> (Cache<Pubkey, (Measurement, u64)>, Cache<Pubkey, u32>, Cache<Pubkey, Vec<String>>) {
+        (Cache::new(MARKET_TTL), Cache::new(Duration::from_secs(24 * 3600)), Cache::new(POOL_LIST_TTL))
     }
 
     /// Runs until the process ends. One failing mandate does not stop the others.
@@ -114,11 +131,19 @@ impl Seller {
             return Ok(cached);
         }
         let (address, decimals) = (b58(mint), self.token_decimals(mint).await?);
-        let listed = self.coingecko.onchain_token_pools(&self.network, &address, 1, &[]).await?;
-        let addresses = depth::candidates(&listed);
+        let addresses = match self.pools.get(mint) {
+            Some(addresses) => addresses,
+            None => {
+                let listed = self.coingecko.onchain_token_pools(&self.network, &address, 1, &[]).await?;
+                let addresses: Vec<String> = depth::candidates(&listed).into_iter().map(String::from).collect();
+                self.pools.insert(*mint, addresses.clone());
+                addresses
+            }
+        };
         if addresses.is_empty() {
             bail!("CoinGecko lists no pool of this token");
         }
+        let addresses: Vec<&str> = addresses.iter().map(String::as_str).collect();
         let pools = self
             .coingecko
             .onchain_pools_multi(&self.network, &addresses, &[("include_composition", "true")])
@@ -424,4 +449,18 @@ pub async fn open_locks(rpc: &Rpc, chain: &Chain, listing: &Pubkey) -> Result<Ve
         Some(data) => chain::bidders(&read::<Book>(&data)?),
         None => vec![],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use feed_kit::budget::Budget;
+
+    #[test]
+    fn the_polling_plan_fits_the_paid_plan_for_two_tokens_and_no_more() {
+        // CoinGecko's paid plan as feed-kit counts it: 500 calls a minute,
+        // 500,000 a month. Two live tokens use 362,880 calls a month.
+        assert!(Budget::new(500, 500_000).plan(&polls(2)).is_ok());
+        assert!(Budget::new(500, 500_000).plan(&polls(3)).is_err());
+    }
 }

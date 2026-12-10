@@ -35,7 +35,7 @@ use broker_agent::{
     runner::Seller,
 };
 use feed_kit::{
-    budget::{Budget, Poll},
+    budget::Budget,
     client::Client,
     plan::{Plan, PlanKind},
     rpc::Rpc,
@@ -118,11 +118,7 @@ async fn main() -> Result<()> {
             let budget = Arc::new(Budget::from_env(PlanKind::Pro)?);
             let tokens: u32 = env("BROKER_MAX_TOKENS").and_then(|v| v.parse().ok()).unwrap_or(2);
             // Refuses to start when polling this many tokens would outrun the month's quota.
-            budget.plan(&[
-                Poll::new("token pools", Duration::from_secs(30), tokens),
-                Poll::new("pool composition", Duration::from_secs(30), tokens),
-                Poll::new("pool trades", Duration::from_secs(30), tokens),
-            ])?;
+            budget.plan(&broker_agent::runner::polls(tokens))?;
             let model = match WorkersAi::from_env() {
                 Some(model) => Some(Arc::new(model?)),
                 None => {
@@ -146,7 +142,7 @@ async fn main() -> Result<()> {
                     tracing::error!("api: {error:#}");
                 }
             });
-            let (market, decimals) = Seller::new_caches();
+            let (market, decimals, pools) = Seller::new_caches();
             Seller {
                 chain,
                 l1,
@@ -162,6 +158,7 @@ async fn main() -> Result<()> {
                 reveal_secs,
                 market,
                 decimals,
+                pools,
             }
             .run()
             .await
