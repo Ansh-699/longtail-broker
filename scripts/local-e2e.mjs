@@ -295,7 +295,7 @@ if (o.send) {
   check("in the rollup bob has every dollar back", (await balance(er, await ataPda(bob.address, U))) === 1_000n * USD);
   const back = await until(async () => (await owner(l1, p.listing)) === program && (await listingState(l1))?.status === broker.ListingStatus.Settled);
   check("the listing is back on L1, settled (commit and undelegate)", back);
-  const eatas = await until(async () => (await owner(l1, p.proceedsEata)) === EPHEMERAL_SPL_PROGRAM_ID && (await accountBytes(l1, p.proceedsEata)).data.length === 72 && u64((await accountBytes(l1, p.proceedsEata)).data, 64) === 480n * USD);
+  const eatas = await until(async () => (await owner(l1, p.proceedsEata)) === EPHEMERAL_SPL_PROGRAM_ID && (await accountBytes(l1, p.proceedsEata)).data.length === 80 && u64((await accountBytes(l1, p.proceedsEata)).data, 64) === 480n * USD);
   check("the proceeds' eata holds 480 dollars on L1 (assumption 2)", eatas);
 }
 
@@ -337,7 +337,7 @@ for (const [who, b, mint, amount] of [["carol's tokens", carol, T, BLOCK], ["car
   await inRollup(`${who}: back to L1`, [await broker.undelegateEphemeralAta({ owner: b.address, mint })], b);
   const eata = await broker.eataPda(b.address, mint);
   if (o.send) await until(async () => (await owner(l1, eata)) === EPHEMERAL_SPL_PROGRAM_ID);
-  await onL1(`${who}: withdrawn to the wallet`, [await createAtaInstruction(b.address, b.address, mint), await broker.withdrawSplTokens({ payer: b.address, user: b.address, mint, amount })], b);
+  await onL1(`${who}: withdrawn to the wallet`, [await createAtaInstruction(b.address, b.address, mint), await broker.withdrawSplTokens({ owner: b.address, mint, amount })], b);
 }
 
 // --- 15. the owner closes and is paid --------------------------------------------------------------------------------------

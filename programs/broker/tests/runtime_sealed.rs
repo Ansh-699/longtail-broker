@@ -285,12 +285,15 @@ fn set_balance(world: &mut World, account: &Address, amount: u64) {
     world.env.set_data(*account, data);
 }
 
-/// An ephemeral token account as the ephemeral token program keeps it on
-/// mainnet: `owner [32], mint [32], amount u64`.
+/// An ephemeral token account as the deployed ephemeral token program keeps
+/// it on mainnet (80 bytes, read on the local rollup): `owner [32], mint
+/// [32], amount u64`, its bump, seven zero bytes.
 fn install_eata(world: &mut World, user: &Address, mint: &Address, amount: u64) {
     let mut data = user.to_bytes().to_vec();
     data.extend_from_slice(mint.as_ref());
     data.extend_from_slice(&amount.to_le_bytes());
+    data.push(spl::EphemeralAta::find_pda(user, mint).1);
+    data.extend_from_slice(&[0; 7]);
     world.env.install(eata(user, mint), data, ESPL);
 }
 
@@ -714,6 +717,11 @@ fn the_whole_private_sale_from_listing_to_closed_book() {
     world.env.set_owner(eata(&c.listing, &USDC), SWAP);
     assert_err(world.env.send_payer(good.clone()), KitError::InvalidAccount);
     world.env.set_owner(eata(&c.listing, &USDC), owner_before.unwrap());
+    // Too short to hold an amount.
+    let full = world.env.data(&eata(&c.listing, &USDC));
+    world.env.install(eata(&c.listing, &USDC), full[..64].to_vec(), ESPL);
+    assert_err(world.env.send_payer(good.clone()), KitError::InvalidAccount);
+    world.env.install(eata(&c.listing, &USDC), full, ESPL);
     assert_eq!(world.mandate_state(&m).qty_sold, 0, "a refused withdrawal changes nothing");
 
     let meta = world.env.send_payer(good).expect("withdraw_listing in ephemeral custody");
@@ -726,13 +734,14 @@ fn the_whole_private_sale_from_listing_to_closed_book() {
     assert_eq!(
         seen(&withdrawals[0]),
         [
+            // The listing signs with its seeds, first: the deployed
+            // program's order, not the official builder's.
+            (c.listing, true, false),
             (eata(&c.listing, &USDC), false, true),
             (gv, false, false),
             (USDC, false, false),
             (world.env.ata(&gv, &USDC), false, true),
             (c.proceeds, false, true),
-            // The listing signs with its seeds.
-            (c.listing, true, false),
             (TOKEN_PROGRAM, false, false),
         ]
     );
@@ -802,7 +811,7 @@ fn an_unsold_private_listing_comes_home_and_can_be_listed_again() {
     let meta = world.env.send_payer(withdraw_ix(&world, &m, &c)).unwrap();
     let withdrawals = recorded_calls(&meta, &ESPL);
     assert_eq!(withdrawals.len(), 1);
-    assert_eq!(withdrawals[0].accounts[0].address, eata(&c.listing, &MINT));
+    assert_eq!(withdrawals[0].accounts[1].address, eata(&c.listing, &MINT));
     assert_eq!(world.env.token_balance(&vault(&m, &MINT)), 1_000 * TOKEN);
     let state = world.mandate_state(&m);
     assert_eq!((state.status, state.qty_sold, state.listings), (mandate_status::WORKING, 0, 1));
@@ -962,9 +971,9 @@ fn espl_effects(meta: &TransactionMetadata) -> Vec<(Address, Address, Address, u
         .iter()
         .map(|call| match call.data[0] {
             d if d == spl::EphemeralSplDiscriminator::WithdrawSplTokens as u8 => (
-                call.accounts[5].address,
                 call.accounts[0].address,
-                call.accounts[4].address,
+                call.accounts[1].address,
+                call.accounts[5].address,
                 u64::from_le_bytes(call.data[1..9].try_into().unwrap()),
             ),
             d if d == spl::EphemeralSplDiscriminator::UndelegateEphemeralAta as u8 => {
@@ -1270,7 +1279,7 @@ fn record_private_sale() -> String {
     install_eata(&mut world, &c.listing, &USDC, 480 * USD);
     let meta = world.env.send_payer(withdraw_ix(&world, &m, &c)).unwrap();
     tape.ix(&world, "withdrawListingPrivate", &with(&[("mandate", q(m)), ("listing", q(c.listing)), ("agent", q(agent))]));
-    tape.espl(&meta, &[("withdrawSplTokens", vec![("payer", q(c.listing)), ("user", q(c.listing)), ("mint", q(USDC)), ("amount", q(480 * USD))])]);
+    tape.espl(&meta, &[("withdrawSplTokens", vec![("owner", q(c.listing)), ("mint", q(USDC)), ("amount", q(480 * USD))])]);
 
     let sink = vault(&m, &USDC);
     let close_args = |validator: Option<Address>| {

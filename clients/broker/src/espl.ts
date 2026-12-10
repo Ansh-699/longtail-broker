@@ -106,15 +106,18 @@ export async function undelegateEphemeralAta(a: { owner: Address; mint: Address 
   ]);
 }
 
-/** On mainnet, once the eata is back: pays `amount` from the vault to `user`'s associated account. `payer` is the eata's owner and signs. */
-export async function withdrawSplTokens(a: { payer: Address; user: Address; mint: Address; amount: Int }): Promise<Instruction> {
+/**
+ * On mainnet, once the eata is back: pays `amount` of it from the vault to `owner`'s associated account.
+ * The owner signs, first: the deployed program's order (the official Rust builder's, owner sixth, was refused on the local rollup).
+ */
+export async function withdrawSplTokens(a: { owner: Address; mint: Address; amount: Int }): Promise<Instruction> {
   return instruction(EPHEMERAL_SPL_PROGRAM_ID, new Data(Espl.WITHDRAW_SPL_TOKENS).u64(a.amount), [
-    w(await eataPda(a.user, a.mint)),
+    rs(a.owner),
+    w(await eataPda(a.owner, a.mint)),
     r(await globalVaultPda(a.mint)),
     r(a.mint),
     w(await globalVaultTokenPda(a.mint)),
-    w(await ataPda(a.user, a.mint)),
-    rs(a.payer),
+    w(await ataPda(a.owner, a.mint)),
     r(TOKEN_PROGRAM_ID),
   ]);
 }

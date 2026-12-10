@@ -159,6 +159,47 @@ pub mod deployed {
             &[],
         )
     }
+
+    /// `WithdrawSplTokens` in the deployed program's order, the eata's
+    /// owner first and signing: `[owner (s), eata (w), vault, mint,
+    /// vault_token (w), destination (w), token_program]`. The official
+    /// builder puts the owner sixth and the program refused it: "require!
+    /// (owner.is_signer()) failed, token_vault.rs:98". It pays `amount` of
+    /// the eata's balance from the program's vault into `destination`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn withdraw(
+        owner: &AccountView,
+        eata: &AccountView,
+        vault: &AccountView,
+        mint: &AccountView,
+        vault_token: &AccountView,
+        destination: &AccountView,
+        token_program: &AccountView,
+        amount: u64,
+        signers: &[Signer],
+    ) -> ProgramResult {
+        let metas = [
+            InstructionAccount::readonly_signer(owner.address()),
+            InstructionAccount::writable(eata.address()),
+            InstructionAccount::readonly(vault.address()),
+            InstructionAccount::readonly(mint.address()),
+            InstructionAccount::writable(vault_token.address()),
+            InstructionAccount::writable(destination.address()),
+            InstructionAccount::readonly(token_program.address()),
+        ];
+        let mut data = [0u8; 9];
+        data[0] = spl::EphemeralSplDiscriminator::WithdrawSplTokens as u8;
+        data[1..].copy_from_slice(&amount.to_le_bytes());
+        invoke_signed(
+            &InstructionView {
+                program_id: &spl::ESPL_TOKEN_PROGRAM_ID,
+                accounts: &metas,
+                data: &data,
+            },
+            &[owner, eata, vault, mint, vault_token, destination, token_program],
+            signers,
+        )
+    }
 }
 
 /// `list_block` with ephemeral custody (mainnet). After the fixed accounts:
@@ -432,11 +473,13 @@ pub fn exit_custody(
         if token::mint_of(account)? != mint.address().to_bytes() {
             return Err(KitError::InvalidAccount.into());
         }
-        let (expected, eata_bump) =
-            spl::EphemeralAta::find_pda(listing.address(), mint.address());
+        let expected = spl::EphemeralAta::find_pda(listing.address(), mint.address()).0;
+        // The deployed program's eata is 80 bytes (`owner, mint, amount`,
+        // then its bump and padding), not the crate's 72: the amount is
+        // what is read.
         if *eata.address() != expected
             || !eata.owned_by(&spl::ESPL_TOKEN_PROGRAM_ID)
-            || eata.data_len() != spl::EphemeralAta::LEN
+            || eata.data_len() < spl::EphemeralAta::LEN
         {
             return Err(KitError::InvalidAccount.into());
         }
@@ -446,18 +489,17 @@ pub fn exit_custody(
         if amount == 0 {
             continue;
         }
-        spl::WithdrawSplTokens {
-            payer: listing,
+        deployed::withdraw(
+            listing,
             eata,
             vault,
             mint,
-            vault_ata: vault_token,
-            user_ata: account,
+            vault_token,
+            account,
             token_program,
-            eata_bump,
             amount,
-        }
-        .invoke_signed(listing_signer)?;
+            listing_signer,
+        )?;
     }
     Ok(())
 }
