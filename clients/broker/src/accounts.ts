@@ -66,7 +66,7 @@ export const LAYOUTS = {
   Book: {
     size: 1664,
     disc: "BRKBOOK_",
-    fields: { count: 10, phase: 11, delegated: 12, released: 13, listing: 16, escrow: 48, winner: 80, reserve_px: 112, opened_at: 120, entries: 128 },
+    fields: { count: 10, phase: 11, delegated: 12, released: 13, sealed: 14, listing: 16, escrow: 48, winner: 80, reserve_px: 112, opened_at: 120, entries: 128 },
   },
   Entry: { size: 96, fields: { bidder: 0, px: 32, qty: 40, locked: 48, at: 56, commitment: 64 } },
   RefBoard: { size: 1424, disc: "BRKREFBD", fields: { slots: 16 } },
@@ -189,6 +189,8 @@ export function decodeBook(bytes: Uint8Array) {
     phase: v.u8(f.phase),
     delegated: v.u8(f.delegated),
     released: v.u8(f.released),
+    /** 1 once sealed in the private rollup; a listing in ephemeral custody takes no bid before. */
+    sealed: v.u8(f.sealed),
     listing: v.key(f.listing),
     escrow: v.key(f.escrow),
     winner: v.key(f.winner),

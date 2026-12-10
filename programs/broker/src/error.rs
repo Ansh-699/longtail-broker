@@ -49,6 +49,9 @@ pub enum Error {
     VaultTampered = 0x7017,
     /// The book still holds bids to refund.
     BookNotEmpty = 0x7018,
+    /// A listing in the private rollup takes no bid before its book is
+    /// sealed.
+    NotSealed = 0x7019,
 }
 
 impl From<Error> for ProgramError {

@@ -27,6 +27,7 @@ export const BROKER_ERRORS: ErrorTable = {
   0x7016: { name: "SliceMismatch", message: "The swap did not take exactly the slice." },
   0x7017: { name: "VaultTampered", message: "The swap tried to keep control of a vault." },
   0x7018: { name: "BookNotEmpty", message: "The auction still holds bids to refund." },
+  0x7019: { name: "NotSealed", message: "The auction's book is not sealed yet, so it takes no bid." },
 };
 
 export const ERRORS: ErrorTable = { ...KIT_ERRORS, ...BROKER_ERRORS };

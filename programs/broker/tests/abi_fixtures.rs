@@ -99,10 +99,11 @@ fn error_name(error: Error) -> &'static str {
         Error::SliceMismatch => "SliceMismatch",
         Error::VaultTampered => "VaultTampered",
         Error::BookNotEmpty => "BookNotEmpty",
+        Error::NotSealed => "NotSealed",
     }
 }
 
-const ERRORS: [Error; 25] = [
+const ERRORS: [Error; 26] = [
     Error::InvalidInstruction,
     Error::Unauthorized,
     Error::Paused,
@@ -128,6 +129,7 @@ const ERRORS: [Error; 25] = [
     Error::SliceMismatch,
     Error::VaultTampered,
     Error::BookNotEmpty,
+    Error::NotSealed,
 ];
 
 const OPCODES: [(&str, u8); 18] = [
@@ -235,6 +237,7 @@ fn book_values(b: &Book) -> String {
         ("phase", b.phase.to_string()),
         ("delegated", b.delegated.to_string()),
         ("released", b.released.to_string()),
+        ("sealed", b.sealed.to_string()),
         ("listing", key(&b.listing)),
         ("escrow", key(&b.escrow)),
         ("winner", key(&b.winner)),
@@ -770,7 +773,7 @@ fn build() -> String {
             "\"Book\": {}",
             layout!(
                 Book,
-                [count, phase, delegated, released, listing, escrow, winner, reserve_px, opened_at, entries]
+                [count, phase, delegated, released, sealed, listing, escrow, winner, reserve_px, opened_at, entries]
             )
         ),
         format!(

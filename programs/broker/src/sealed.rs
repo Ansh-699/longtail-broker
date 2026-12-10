@@ -197,12 +197,15 @@ pub fn delegate_custody<'a>(
 }
 
 /// `open_auction` in the private rollup. After the fixed accounts: `[payer
-/// (w), permission (w), magic_vault (w), magic_program, permission_program,
-/// crank (w), hydra_program]`.
+/// (w), permission (w), magic_vault (w), magic_program,
+/// permission_program]`, then optionally `[crank (w), hydra_program]`.
 ///
 /// Seals the book (a private permission with no members, so only this
-/// program reads it) and schedules `clear` from `clear_at`. Both are paid
-/// by the program's payer, which needs `AUCTION_RENT` lamports.
+/// program reads it), paid by the program's payer. With the two crank
+/// accounts it also schedules `clear` from `clear_at` on a Hydra crank,
+/// which the payer pays for too (`AUCTION_RENT` covers both). Without them
+/// nothing is scheduled: `clear` takes no signer, so the agent, or anyone,
+/// sends it after the deadline instead. The crank only saves that call.
 #[allow(clippy::too_many_arguments)]
 pub fn open_auction(
     program_id: &Address,
@@ -213,19 +216,31 @@ pub fn open_auction(
     clear_at: i64,
     rest: &[AccountView],
 ) -> ProgramResult {
-    let [payer, permission, magic_vault, magic_program, permission_program, crank_account, hydra_program, ..] =
-        rest
+    let [payer, permission, magic_vault, magic_program, permission_program, cranks @ ..] = rest
     else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
     let pb = [load_payer(payer, program_id)?.bump];
     let payer_seeds = seeds!(PAYER_SEED, &pb);
     let listing_key = listing.address().to_bytes();
-    let bb = [book_bump];
-    let book_seeds = seeds!(BOOK_SEED, &listing_key, &bb);
+    let crank_accounts = match cranks {
+        [crank_account, hydra_program, ..] => {
+            if *hydra_program.address() != crank::HYDRA_EPHEMERAL_PROGRAM_ID
+                || *crank_account.address() != crank::crank_address(payer.address(), &listing_key)
+            {
+                return Err(KitError::MagicBlockInvalidAccount.into());
+            }
+            Some(crank_account)
+        }
+        [_] => return Err(ProgramError::NotEnoughAccountKeys),
+        [] => None,
+    };
     if *permission.address() != acl::permission_pda_from_permissioned_account(book.address()) {
         return Err(KitError::InvalidAccount.into());
     }
+    let bb = [book_bump];
+    let book_seeds = seeds!(BOOK_SEED, &listing_key, &bb);
+    // `seal` checks the vault, the Magic program and the permission program.
     acl::seal(
         book,
         permission,
@@ -235,14 +250,9 @@ pub fn open_auction(
         permission_program,
         &[Signer::from(&payer_seeds), Signer::from(&book_seeds)],
     )?;
-
-    if *magic_vault.address() != magicblock::EPHEMERAL_VAULT_ID
-        || *magic_program.address() != magicblock::MAGIC_PROGRAM_ID
-        || *hydra_program.address() != crank::HYDRA_EPHEMERAL_PROGRAM_ID
-        || *crank_account.address() != crank::crank_address(payer.address(), &listing_key)
-    {
-        return Err(KitError::MagicBlockInvalidAccount.into());
-    }
+    let Some(crank_account) = crank_accounts else {
+        return Ok(());
+    };
     let clock = Clock::get()?;
     let wait = clear_at.saturating_sub(clock.unix_timestamp).max(0) as u64;
     // Exactly what Hydra will send: `clear` over the mandate, the listing

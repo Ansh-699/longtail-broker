@@ -236,6 +236,14 @@ pub struct Listing {
     pub committed_at: i64,
 }
 
+impl Listing {
+    /// The listing runs in the private rollup (ephemeral custody, a `per`
+    /// build): its book must be sealed before it takes a bid.
+    pub fn needs_seal(&self) -> bool {
+        self.custody == custody_kind::EPHEMERAL
+    }
+}
+
 /// One bid. `px` and `qty` are zero while a commit-and-reveal bid is not
 /// revealed.
 #[repr(C)]
@@ -284,7 +292,10 @@ pub struct Book {
     pub delegated: u8,
     /// 1 once `close_book` scheduled the commit that brings it back.
     pub released: u8,
-    pub _pad: [u8; 2],
+    /// 1 once `open_auction` sealed it in the private rollup. A listing in
+    /// ephemeral custody takes no bid before that (`Listing::needs_seal`).
+    pub sealed: u8,
+    pub _pad: [u8; 1],
     pub listing: [u8; 32],
     /// USDC token account holding every bid's lock, authority this PDA.
     pub escrow: [u8; 32],

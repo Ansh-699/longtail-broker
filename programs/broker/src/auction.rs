@@ -100,7 +100,9 @@ fn sha256(parts: &[&[u8]]) -> [u8; 32] {
 ///
 /// Sets the hidden reserve to `max(min_px, dump_px(block))` from a
 /// reference at most `REF_MAX_AGE` seconds old. Bids are taken from now to
-/// the deadline. In the private rollup this also seals the book.
+/// the deadline. In the private rollup the book is sealed first, in this
+/// same instruction, so nothing derived from the reference is ever in an
+/// unsealed book: see `sealed::open_auction` for the accounts it adds.
 pub fn open_auction(
     program_id: &Address,
     accounts: &[AccountView],
@@ -137,16 +139,16 @@ pub fn open_auction(
     }
     let dump = dump_px(l.block_qty, slot.r_token, slot.r_usdc, slot.fee_bps)
         .ok_or(KitError::ArithmeticOverflow)?;
+    #[cfg(feature = "per")]
+    if l.needs_seal() {
+        let (bump, clear_at) = (b.bump, l.reveal_until);
+        crate::sealed::open_auction(program_id, mandate, listing, book, bump, clear_at, rest)?;
+        b.sealed = 1;
+    }
+    #[cfg(not(feature = "per"))]
+    let _ = rest;
     b.reserve_px = l.min_px.max(dump);
     b.opened_at = now;
-    #[cfg(feature = "per")]
-    if l.custody == custody_kind::EPHEMERAL {
-        let (bump, clear_at) = (b.bump, l.reveal_until);
-        return crate::sealed::open_auction(
-            program_id, mandate, listing, book, bump, clear_at, rest,
-        );
-    }
-    let _ = rest;
     Ok(())
 }
 
@@ -156,9 +158,10 @@ pub fn open_auction(
 /// [32], locked u64`.
 ///
 /// Before the deadline, one bid per bidder, at or above the mandate's
-/// minimum price and the listing's minimum quantity. The bid's whole cost
-/// moves into the escrow now. The reserve is not checked here: a refusal
-/// would tell the bidder where it is.
+/// minimum price and the listing's minimum quantity, and in the private
+/// rollup only on a sealed book. The bid's whole cost moves into the escrow
+/// now. The reserve is not checked here: a refusal would tell the bidder
+/// where it is.
 pub fn place_bid(program_id: &Address, accounts: &[AccountView], data: &mut Reader) -> ProgramResult {
     let [bidder, config, listing, book, source, escrow, token_program, ..] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
@@ -174,6 +177,10 @@ pub fn place_bid(program_id: &Address, accounts: &[AccountView], data: &mut Read
     let b = load_book_mut(book, program_id)?;
     if b.listing != listing.address().to_bytes() || escrow.address().to_bytes() != b.escrow {
         return Err(KitError::InvalidAccount.into());
+    }
+    // An unsealed book is readable by anyone, the bid in it included.
+    if l.needs_seal() && b.sealed == 0 {
+        return Err(Error::NotSealed.into());
     }
     let now = now()?;
     if l.status != listing_status::OPEN || b.phase != 0 || b.reserve_px == 0 || now >= l.deadline {
