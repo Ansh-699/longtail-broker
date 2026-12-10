@@ -122,8 +122,7 @@ impl Seller {
             .iter()
             .max_by(|a, b| a.reserve_usd.unwrap_or(0.0).total_cmp(&b.reserve_usd.unwrap_or(0.0)))
             .ok_or_else(|| anyhow!("no pools"))?;
-        let path = format!("onchain/networks/{}/pools/{}/trades", self.network, deepest.address);
-        let trades: Value = self.coingecko.get(&path, &[]).await?;
+        let trades = self.coingecko.onchain_pool_trades(&self.network, &deepest.address, &[]).await?;
         let net_buy = depth::net_buy_qty(&trades, &address, decimals, now_s() as i64);
         self.market.insert(*mint, (measurement, net_buy));
         Ok((measurement, net_buy))

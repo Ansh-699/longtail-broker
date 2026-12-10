@@ -7,9 +7,8 @@
 //! in the rollup, which is overwritten on every post.
 
 use broker::state::{PX_SCALE, REF_CAPS};
-use feed_kit::client::{unix_from_rfc3339, Pool as CgPool};
+use feed_kit::client::{unix_from_rfc3339, Pool as CgPool, Trade};
 use serde::Serialize;
-use serde_json::Value;
 
 use crate::rules::{self, FLOW_WINDOW_S};
 
@@ -108,31 +107,24 @@ pub fn measure(pools: &[CgPool], mint: &str, decimals: u32) -> Option<Measuremen
     })
 }
 
-/// Buys less sells of `mint` in one pool's trade list over the last
+/// Buys less sells of `mint` in one pool's trades over the last
 /// [`FLOW_WINDOW_S`] seconds, in token atoms; zero when sells were larger.
-/// `trades` is the body of `/onchain/networks/{network}/pools/{pool}/trades`.
-pub fn net_buy_qty(trades: &Value, mint: &str, decimals: u32, now: i64) -> u64 {
-    let amount = |value: &Value| -> f64 {
-        value
-            .as_f64()
-            .or_else(|| value.as_str()?.parse().ok())
-            .filter(|n: &f64| n.is_finite() && *n > 0.0)
-            .unwrap_or(0.0)
-    };
+/// `trades` is what feed-kit's `onchain_pool_trades` returns.
+pub fn net_buy_qty(trades: &[Trade], mint: &str, decimals: u32, now: i64) -> u64 {
+    let amount = |value: Option<f64>| value.filter(|n| n.is_finite() && *n > 0.0).unwrap_or(0.0);
     let mut net = 0.0;
-    for trade in trades["data"].as_array().into_iter().flatten() {
-        let a = &trade["attributes"];
-        let Some(at) = a["block_timestamp"].as_str().and_then(unix_from_rfc3339) else {
+    for trade in trades {
+        let Some(at) = trade.block_timestamp.as_deref().and_then(unix_from_rfc3339) else {
             continue;
         };
         let at = at as i64;
         if at > now || at <= now - FLOW_WINDOW_S {
             continue;
         }
-        if a["to_token_address"].as_str() == Some(mint) {
-            net += amount(&a["to_token_amount"]);
-        } else if a["from_token_address"].as_str() == Some(mint) {
-            net -= amount(&a["from_token_amount"]);
+        if trade.to_token.as_deref() == Some(mint) {
+            net += amount(trade.to_amount);
+        } else if trade.from_token.as_deref() == Some(mint) {
+            net -= amount(trade.from_amount);
         }
     }
     atoms(net, 10f64.powi(decimals as i32)).unwrap_or(0)
@@ -141,7 +133,7 @@ pub fn net_buy_qty(trades: &Value, mint: &str, decimals: u32, now: i64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     const MINT: &str = "ThinToken1111111111111111111111111111111111";
     const USDC: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
@@ -234,9 +226,9 @@ mod tests {
         assert!(!m.postable());
     }
 
-    /// Hand-written from the documented shape of the trades endpoint: no
-    /// key exists to record a real response.
-    fn trades(now: i64) -> Value {
+    /// The shape of `.../pools/{pool}/trades` (field names confirmed by
+    /// feed-kit's live test on 10 Dec 2026); every value is invented.
+    fn trades_json(now: i64) -> Value {
         let at = |seconds_ago: i64| {
             let t = now - seconds_ago;
             // 2026-12-09T00:00:00Z is 1796774400.
@@ -261,19 +253,23 @@ mod tests {
         ]})
     }
 
+    fn trades(now: i64) -> Vec<Trade> {
+        Trade::list_from_json(&trades_json(now)).unwrap()
+    }
+
     #[test]
     fn net_buying_is_buys_less_sells_over_five_minutes() {
         let now = 1_796_774_400 + 3_600;
         // 100.5 + 200 + 1 bought, 50.25 sold.
         assert_eq!(net_buy_qty(&trades(now), MINT, 9, now), 251_250_000_000);
         // More sold than bought is no buying, not negative buying.
-        let selling = json!({"data": [{"attributes": {
+        let selling = json!({"data": [{"id": "t", "type": "trade", "attributes": {
             "block_timestamp": "2026-12-09T00:59:50Z", "from_token_address": MINT, "from_token_amount": "10",
             "to_token_address": USDC, "to_token_amount": "9"}}]});
-        assert_eq!(net_buy_qty(&selling, MINT, 9, now), 0);
+        assert_eq!(net_buy_qty(&Trade::list_from_json(&selling).unwrap(), MINT, 9, now), 0);
         // Trades from the future, another token, or no list at all.
         assert_eq!(net_buy_qty(&trades(now), MINT, 9, now - 400), 0);
         assert_eq!(net_buy_qty(&trades(now), "Other", 9, now), 0);
-        assert_eq!(net_buy_qty(&json!({"errors": "nope"}), MINT, 9, now), 0);
+        assert_eq!(net_buy_qty(&[], MINT, 9, now), 0);
     }
 }

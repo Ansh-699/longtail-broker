@@ -34,7 +34,6 @@ pinocchio::nostd_panic_handler!();
 pub mod auction;
 pub mod config;
 pub mod error;
-pub mod kit_gaps;
 pub mod listing;
 pub mod mandate;
 pub mod reference;

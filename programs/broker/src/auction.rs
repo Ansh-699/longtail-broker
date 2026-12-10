@@ -14,13 +14,7 @@ use rollup_kit::{
     seeds, Error as KitError, Reader,
 };
 
-use crate::{
-    error::Error,
-    kit_gaps, opcode,
-    reference::dump_px,
-    state::*,
-    token,
-};
+use crate::{error::Error, opcode, reference::dump_px, state::*, token};
 
 /// What `qty` token atoms cost at `px`, in USDC atoms, rounded up: the
 /// seller is never paid less than the price. `None` when it does not fit.
@@ -439,8 +433,7 @@ pub fn settle(program_id: &Address, accounts: &[AccountView]) -> ProgramResult {
         Address::new_from_array(l.block_t),
         Address::new_from_array(l.proceeds_account),
     );
-    kit_gaps::commit_and_undelegate_with_action(
-        &commit,
+    commit.commit_and_undelegate_with_action(
         listing,
         &payer_signer,
         program_id,
