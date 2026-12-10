@@ -2,9 +2,10 @@
 //! chain says. The loop in `main.rs` reads the accounts, calls [`decide`],
 //! sends the one transaction it names and logs the decision.
 //!
-//! One block sale per mandate, of everything, then slices: the sealed-bid
-//! sale is where size can change hands without a print, and whatever it
-//! does not sell is worked into the market's own buying.
+//! A block sale of everything first: the sealed-bid sale is where size can
+//! change hands without a print. An auction that sold nothing is run again,
+//! up to [`rules::MAX_LISTINGS`] in all; whatever the auctions do not sell is
+//! worked into the market's own buying in slices.
 
 use broker::state::{listing_status, mandate_status, COMMIT_RETRY_SECONDS};
 use serde::Serialize;
@@ -49,6 +50,9 @@ pub struct ListingView {
     pub opened: bool,
     /// The book account still exists.
     pub book_open: bool,
+    /// The auction found a buyer (`clear_qty > 0`). A delegated listing that
+    /// sold nothing is still settled, so the status alone does not say.
+    pub sold: bool,
 }
 
 /// What the market looks like, when the agent has a fresh measurement.
@@ -224,6 +228,17 @@ pub fn decide(v: &View) -> Action {
             let Some(market) = &v.market else {
                 return Action::Wait(Wait::NoMarketData);
             };
+            // The last auction found no buyer at the reserve: try again
+            // while auctions are left and one fits before the expiry.
+            let unsold = v.listing.is_some_and(|l| !l.sold);
+            if unsold
+                && m.listings < rules::MAX_LISTINGS
+                && rules::choose_preset(None, v.now, m.expiry, v.reveal_secs).is_some()
+            {
+                return Action::List {
+                    block_qty: m.remaining(),
+                };
+            }
             match rules::plan_slice(&SliceInputs {
                 status: m.status,
                 now: v.now,
@@ -288,6 +303,7 @@ mod tests {
             committed_at: 0,
             opened: false,
             book_open: true,
+            sold: true,
         }
     }
 
@@ -440,6 +456,36 @@ mod tests {
         v.mandate.last_slice_at = 0;
         v.market.as_mut().unwrap().net_buy_qty = 0;
         assert_eq!(decide(&v), Action::Wait(Wait::NoSlice(Skip::NoBuyFlow)));
+        v.market = None;
+        assert_eq!(decide(&v), Action::Wait(Wait::NoMarketData));
+    }
+
+    #[test]
+    fn an_auction_that_sold_nothing_is_run_again_then_slices_take_over() {
+        let mut m = mandate(mandate_status::WORKING);
+        m.listings = 1;
+        let mut done = listing(listing_status::SETTLED);
+        (done.withdrawn, done.book_open, done.sold) = (true, false, false);
+        let mut v = view(m, Some(done));
+        assert_eq!(decide(&v), Action::List { block_qty: 1_000 * TOKEN });
+        // Not while the last one is still winding down.
+        v.listing.as_mut().unwrap().book_open = true;
+        assert_eq!(decide(&v), Action::CloseBook);
+        v.listing.as_mut().unwrap().book_open = false;
+        // At most three auctions, then slices.
+        v.mandate.listings = rules::MAX_LISTINGS;
+        assert_eq!(decide(&v), Action::Slice { qty: 30 * TOKEN });
+        // Not when no auction fits before the expiry.
+        v.mandate.listings = 1;
+        v.mandate.expiry = NOW + 300;
+        assert!(matches!(decide(&v), Action::Slice { .. } | Action::Wait(_)));
+        assert_ne!(decide(&v), Action::List { block_qty: 1_000 * TOKEN });
+        // An auction that sold something leaves the rest to slices.
+        v.mandate.expiry = NOW + 86_400;
+        v.listing.as_mut().unwrap().sold = true;
+        assert_eq!(decide(&v), Action::Slice { qty: 30 * TOKEN });
+        // Relisting needs market data, like every listing.
+        v.listing.as_mut().unwrap().sold = false;
         v.market = None;
         assert_eq!(decide(&v), Action::Wait(Wait::NoMarketData));
     }

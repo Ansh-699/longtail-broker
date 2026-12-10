@@ -27,6 +27,9 @@ pub const HOUSE_PREMIUM_BPS: u64 = 50;
 pub const PRESETS: [i64; 3] = [5, 15, 60];
 /// Taken when the model's pick is not usable.
 pub const DEFAULT_PRESET: i64 = 15;
+/// Auctions per mandate: the first, and up to two more after one that sold
+/// nothing. Then the remainder is left to slices.
+pub const MAX_LISTINGS: u32 = 3;
 
 /// The pools of a token seen as one constant-product pool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]

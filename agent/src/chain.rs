@@ -105,6 +105,7 @@ pub fn listing_view(l: &Listing, on_mainnet: bool, opened: bool, book_open: bool
         committed_at: l.committed_at,
         opened,
         book_open,
+        sold: l.clear_qty > 0,
     }
 }
 

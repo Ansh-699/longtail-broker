@@ -312,7 +312,12 @@ impl Seller {
                 let signature = self.submit(&self.l1, &self.wallet, c.list_block(agent, key, m.listings, &m.mint, block_qty, deadline)).await?;
                 let mut facts = facts;
                 facts.push(("chosen auction length in minutes", minutes.to_string()));
-                done("list", "List the whole remainder as one block in a sealed-bid auction", json!({"action": "list", "block_qty": block_qty, "minutes": minutes, "deadline": deadline}), facts, signature)
+                let rule = if m.listings == 0 {
+                    "List the whole remainder as one block in a sealed-bid auction"
+                } else {
+                    "Relist the remainder: the last auction found no buyer at the reserve"
+                };
+                done("list", rule, json!({"action": "list", "block_qty": block_qty, "minutes": minutes, "deadline": deadline, "auction": m.listings + 1}), facts, signature)
             }
             Action::Delegate => {
                 let (l_key, ..) = on_listing()?;
