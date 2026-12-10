@@ -48,7 +48,7 @@ Not verified:
 
 ## Built from 1 Dec 2026
 
-Everything in this repository was written in the hackathon window: the first commit is from 9 Dec 2026 and `git log` shows each step. That covers the program and its tests, the TypeScript client, the agent, the Worker, the app and the scripts. It is built on rollup-kit (`../rollup-kit`), written in the same window and extracted from the author's earlier Equinox v2 (its README says what came from where).
+Everything in this repository was written in the hackathon window: the first commit is from 9 Dec 2026 and `git log` shows each step. That covers the program and its tests, the TypeScript client, the agent, the Worker, the app and the scripts. It is built on rollup-kit (`../rollup-kit`), written in the same window and, as its README says, extracted from the author's earlier Equinox v2.
 
 ## Setup
 
