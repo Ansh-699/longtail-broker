@@ -58,6 +58,13 @@ pub fn mint_of(view: &AccountView) -> Result<[u8; 32], ProgramError> {
     Ok(mint)
 }
 
+/// The owner (the authority) of a token account.
+pub fn authority_of(view: &AccountView) -> Result<[u8; 32], ProgramError> {
+    let mut owner = [0u8; 32];
+    owner.copy_from_slice(&data(view)?[32..64]);
+    Ok(owner)
+}
+
 /// True when `authority` is the account's owner and it has neither a
 /// delegate nor a close authority: nobody else can move or close it.
 pub fn untouched(view: &AccountView, authority: &Address) -> Result<bool, ProgramError> {

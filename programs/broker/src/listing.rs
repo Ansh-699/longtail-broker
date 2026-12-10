@@ -7,7 +7,11 @@
 //! addresses and moves tokens between token accounts, so it does not care
 //! which kind of custody the listing has.
 
-use pinocchio::{cpi::Signer, error::ProgramError, AccountView, Address, ProgramResult};
+use pinocchio::{
+    cpi::{Seed, Signer},
+    error::ProgramError,
+    AccountView, Address, ProgramResult,
+};
 use rollup_kit::{
     account::{bytes_mut, create_pda, init_header, now, Layout},
     magicblock::{self, DelegationTail},
@@ -66,7 +70,7 @@ pub mod custody {
     ) -> ProgramResult {
         #[cfg(feature = "per")]
         if kind == custody_kind::EPHEMERAL {
-            return crate::sealed::open_custody(accounts, block_qty, mandate_signer);
+            return crate::sealed::open_custody(program_id, accounts, block_qty, mandate_signer);
         }
         let _ = kind;
         open_spl(program_id, accounts, block_qty, mandate_signer)
@@ -295,7 +299,11 @@ pub fn delegate_listing(program_id: &Address, accounts: &[AccountView]) -> Progr
     #[cfg(feature = "per")]
     let tails = if l.custody == custody_kind::EPHEMERAL {
         let (mint, usdc) = (Address::new_from_array(m.mint), Address::new_from_array(state.usdc_mint));
-        let owners = [(listing.address(), &mint), (listing.address(), &usdc), (book.address(), &usdc)];
+        let (seller, keeper) = (
+            crate::sealed::custodian(program_id, listing.address()).0,
+            crate::sealed::custodian(program_id, book.address()).0,
+        );
+        let owners = [(&seller, &mint), (&seller, &usdc), (&keeper, &usdc)];
         crate::sealed::delegate_custody(agent, system, &state.validator, owners, tails)?
     } else {
         tails
@@ -328,7 +336,9 @@ pub fn delegate_listing(program_id: &Address, accounts: &[AccountView]) -> Progr
 /// 14 `withdraw_listing` (mainnet; anyone; also the action `settle`
 /// schedules): `[mandate (w), listing (w), vault_t (w), vault_usdc (w),
 /// block_t (w), proceeds (w), agent (w), token_program]`; trailing accounts
-/// the delegation program appends to an action are ignored.
+/// the delegation program appends to an action are ignored. In ephemeral
+/// custody the listing's custodian follows, then the accounts
+/// `sealed::exit_custody` takes.
 ///
 /// For a listing that is settled, or unsold and still on mainnet: returns
 /// what is left of the block and the winner's payment to the vaults, adds
@@ -380,18 +390,35 @@ pub fn withdraw_listing(program_id: &Address, accounts: &[AccountView]) -> Progr
 
     let (n, lb) = (l.n.to_le_bytes(), [l.bump]);
     let listing_seeds = seeds!(LISTING_SEED, &mandate_key, &n, &lb);
-    let signer = [Signer::from(&listing_seeds)];
+    let (owner, seeds): (&AccountView, &[Seed]) = (listing, &listing_seeds);
+    // In ephemeral custody the token accounts are the listing custodian's,
+    // which comes first after the fixed accounts; its eatas pay out first.
     #[cfg(feature = "per")]
-    if l.custody == custody_kind::EPHEMERAL {
-        crate::sealed::exit_custody(listing, block_t, proceeds, token_program, &signer, rest)?;
-    }
+    let custodian = match (l.custody, rest) {
+        (custody_kind::EPHEMERAL, [custody, rest @ ..]) => {
+            let c = crate::sealed::Custodian::check(program_id, custody, listing.address())?;
+            crate::sealed::exit_custody(&c, block_t, proceeds, token_program, rest)?;
+            Some(c)
+        }
+        (custody_kind::EPHEMERAL, []) => return Err(ProgramError::NotEnoughAccountKeys),
+        _ => None,
+    };
+    #[cfg(feature = "per")]
+    let custodian_seeds = custodian.as_ref().map(|c| c.seeds());
+    #[cfg(feature = "per")]
+    let (owner, seeds): (&AccountView, &[Seed]) = match (&custodian, &custodian_seeds) {
+        (Some(c), Some(s)) => (c.account, s),
+        _ => (owner, seeds),
+    };
+    #[cfg(not(feature = "per"))]
     let _ = rest;
+    let signer = [Signer::from(seeds)];
     // Whatever the accounts hold, so they can always be closed: a stranger's
     // deposit ends up with the owner, not stuck.
     let back = token::amount(block_t)?;
     let paid = token::amount(proceeds)?;
-    token::transfer(block_t, vault_t, listing, back, &signer)?;
-    token::transfer(proceeds, vault_usdc, listing, paid, &signer)?;
-    token::close(block_t, agent, listing, &signer)?;
-    token::close(proceeds, agent, listing, &signer)
+    token::transfer(block_t, vault_t, owner, back, &signer)?;
+    token::transfer(proceeds, vault_usdc, owner, paid, &signer)?;
+    token::close(block_t, agent, owner, &signer)?;
+    token::close(proceeds, agent, owner, &signer)
 }

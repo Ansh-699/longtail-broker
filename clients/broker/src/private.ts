@@ -1,10 +1,14 @@
 /**
  * The program's instructions in ephemeral custody: a `per` build in rollup
- * mode, the private rollup. The block, the proceeds and the escrow are the
- * canonical associated token accounts of the listing and the book, backed
- * by eata accounts of the ephemeral token program (`espl.ts`). Each builder
- * is checked byte for byte against an instruction the program accepted in
- * `runtime_sealed.rs` (`fixtures/private.json`); none has run on a rollup.
+ * mode, the private rollup. The block and the proceeds are the associated
+ * token accounts of the listing's custodian, the escrow the book's
+ * custodian's (`custodianPda`), backed by eatas of the ephemeral token
+ * program (`espl.ts`). The custodians are never created or delegated: the
+ * token program lets only an eata's owner undelegate it, and an owner the
+ * rollup holds as delegated could not (seen on the local rollup). Each
+ * builder is checked byte for byte against an instruction the program
+ * accepted in `runtime_sealed.rs` (`fixtures/private.json`), and
+ * `scripts/local-e2e.mjs` runs them on a local private rollup.
  *
  * `clear` and the reference board are the same as in SPL custody: use
  * `clear`, `initRef` and `postRef` from `instructions.ts`.
@@ -40,6 +44,9 @@ export const PERMISSION_PROGRAM_ID = address("ACLseoPoyC3cBqoUtkbjZ4aDrkurZW86v1
 /** Hydra's ephemeral program, which runs scheduled instructions in the rollup. */
 export const HYDRA_EPHEMERAL_PROGRAM_ID = address("eHyd5BU8QffvHi4GnXwxrK4WpS7pM2x9UGKHBWii7mf");
 
+/** Who owns a private listing's token accounts: `["custody", listing]` (block, proceeds) or `["custody", book]` (escrow). */
+export const custodianPda = (program: Address, of: Address) => pda(program, ["custody", addressBytes(of)]);
+
 /** The ephemeral permission that seals `account`. */
 export const permissionPda = (account: Address) => pda(PERMISSION_PROGRAM_ID, ["permission:", addressBytes(account)]);
 /** The crank `open_auction` schedules for a listing: `["crank", payer, listing]` under Hydra. */
@@ -49,15 +56,16 @@ export const crankPda = async (program: Address, listing: Address) => pda(HYDRA_
 export async function privateAccounts(program: Address, mandate: Address, n: number, mint: Address, usdcMint: Address) {
   const listing = await listingPda(program, mandate, n);
   const book = await bookPda(program, listing);
+  const [seller, keeper] = await Promise.all([custodianPda(program, listing), custodianPda(program, book)]);
   const [blockT, proceeds, escrow, blockEata, proceedsEata, escrowEata] = await Promise.all([
-    ataPda(listing, mint),
-    ataPda(listing, usdcMint),
-    ataPda(book, usdcMint),
-    eataPda(listing, mint),
-    eataPda(listing, usdcMint),
-    eataPda(book, usdcMint),
+    ataPda(seller, mint),
+    ataPda(seller, usdcMint),
+    ataPda(keeper, usdcMint),
+    eataPda(seller, mint),
+    eataPda(seller, usdcMint),
+    eataPda(keeper, usdcMint),
   ]);
-  return { listing, book, blockT, proceeds, escrow, blockEata, proceedsEata, escrowEata };
+  return { listing, book, seller, keeper, blockT, proceeds, escrow, blockEata, proceedsEata, escrowEata };
 }
 
 /** 5 `list_block` in ephemeral custody (mainnet; the agent): opens the three associated accounts and their eata accounts, and deposits the block. */
@@ -83,6 +91,8 @@ export async function listBlockPrivate(program: Address, a: ListBlock): Promise<
     r(a.usdcMint),
     r(TOKEN_PROGRAM_ID),
     r(SYSTEM_PROGRAM_ID),
+    r(p.seller),
+    r(p.keeper),
     r(EPHEMERAL_SPL_PROGRAM_ID),
     r(ATA_PROGRAM_ID),
     w(p.blockEata),
@@ -138,23 +148,24 @@ export async function openAuctionPrivate(program: Address, a: { agent: Address; 
 /** 10 `place_bid` on a sealed book (the bidder, in the rollup): locks `cost(qty, px)` from the bidder's associated USDC account. */
 export async function placeBidPrivate(program: Address, a: { bidder: Address; listing: Address; usdcMint: Address; px: Int; qty: Int }): Promise<Instruction> {
   const book = await bookPda(program, a.listing);
-  const [config, source, escrow] = await Promise.all([configPda(program), ataPda(a.bidder, a.usdcMint), ataPda(book, a.usdcMint)]);
+  const [config, source, escrow] = await Promise.all([configPda(program), ataPda(a.bidder, a.usdcMint), custodianPda(program, book).then((keeper) => ataPda(keeper, a.usdcMint))]);
   return instruction(program, new Data(Opcode.PLACE_BID).u64(a.px).u64(a.qty), [rs(a.bidder), r(config), r(a.listing), w(book), w(source), w(escrow), r(TOKEN_PROGRAM_ID)]);
 }
 
 /** 12 `settle` in the private rollup (anyone): the swap, then the block's and the proceeds' eata accounts and the listing go back to mainnet. No action follows: send `withdrawListingPrivate` there once they are back. */
 export async function settlePrivate(program: Address, a: { mandate: Address; listing: Address; winner: Address; mint: Address; usdcMint: Address; validator: Address }): Promise<Instruction> {
   const book = await bookPda(program, a.listing);
+  const [seller, keeper] = await Promise.all([custodianPda(program, a.listing), custodianPda(program, book)]);
   const [config, payer, blockT, proceeds, escrow, winnerT, winnerUsdc, blockEata, proceedsEata, tail] = await Promise.all([
     configPda(program),
     payerPda(program),
-    ataPda(a.listing, a.mint),
-    ataPda(a.listing, a.usdcMint),
-    ataPda(book, a.usdcMint),
+    ataPda(seller, a.mint),
+    ataPda(seller, a.usdcMint),
+    ataPda(keeper, a.usdcMint),
     ataPda(a.winner, a.mint),
     ataPda(a.winner, a.usdcMint),
-    eataPda(a.listing, a.mint),
-    eataPda(a.listing, a.usdcMint),
+    eataPda(seller, a.mint),
+    eataPda(seller, a.usdcMint),
     commitTail(a.validator),
   ]);
   return instruction(program, new Data(Opcode.SETTLE), [
@@ -169,6 +180,8 @@ export async function settlePrivate(program: Address, a: { mandate: Address; lis
     w(winnerT),
     w(winnerUsdc),
     r(TOKEN_PROGRAM_ID),
+    r(seller),
+    r(keeper),
     r(EPHEMERAL_SPL_PROGRAM_ID),
     r(blockEata),
     r(proceedsEata),
@@ -176,22 +189,24 @@ export async function settlePrivate(program: Address, a: { mandate: Address; lis
   ]);
 }
 
-/** 13 `claim_refund` in the private rollup (anyone; paid to the bidder's associated USDC account). */
+/** 13 `claim_refund` in the private rollup (anyone; paid to the bidder's associated USDC account, signed by the book's custodian). */
 export async function claimRefundPrivate(program: Address, a: { listing: Address; bidder: Address; usdcMint: Address }): Promise<Instruction> {
   const book = await bookPda(program, a.listing);
-  const [escrow, destination] = await Promise.all([ataPda(book, a.usdcMint), ataPda(a.bidder, a.usdcMint)]);
-  return instruction(program, new Data(Opcode.CLAIM_REFUND).key(a.bidder), [w(book), w(escrow), w(destination), r(TOKEN_PROGRAM_ID)]);
+  const keeper = await custodianPda(program, book);
+  const [escrow, destination] = await Promise.all([ataPda(keeper, a.usdcMint), ataPda(a.bidder, a.usdcMint)]);
+  return instruction(program, new Data(Opcode.CLAIM_REFUND).key(a.bidder), [w(book), w(escrow), w(destination), r(TOKEN_PROGRAM_ID), r(keeper)]);
 }
 
 /** 14 `withdraw_listing` in ephemeral custody (mainnet; anyone): withdraws the eata balances, then returns them to the vaults. Does nothing the second time. */
 export async function withdrawListingPrivate(program: Address, a: { mandate: Address; listing: Address; mint: Address; usdcMint: Address; agent: Address }): Promise<Instruction> {
+  const seller = await custodianPda(program, a.listing);
   const [vaultT, vaultUsdc, blockT, proceeds, blockEata, proceedsEata, vault, vaultToken, usdcVault, usdcVaultToken] = await Promise.all([
     vaultPda(program, a.mandate, a.mint),
     vaultPda(program, a.mandate, a.usdcMint),
-    ataPda(a.listing, a.mint),
-    ataPda(a.listing, a.usdcMint),
-    eataPda(a.listing, a.mint),
-    eataPda(a.listing, a.usdcMint),
+    ataPda(seller, a.mint),
+    ataPda(seller, a.usdcMint),
+    eataPda(seller, a.mint),
+    eataPda(seller, a.usdcMint),
     globalVaultPda(a.mint),
     globalVaultTokenPda(a.mint),
     globalVaultPda(a.usdcMint),
@@ -206,6 +221,7 @@ export async function withdrawListingPrivate(program: Address, a: { mandate: Add
     w(proceeds),
     w(a.agent),
     r(TOKEN_PROGRAM_ID),
+    r(seller),
     r(EPHEMERAL_SPL_PROGRAM_ID),
     r(a.mint),
     r(a.usdcMint),
@@ -225,8 +241,9 @@ export async function withdrawListingPrivate(program: Address, a: { mandate: Add
  */
 export async function closeBookPrivate(program: Address, a: { mandate: Address; listing: Address; usdcMint: Address; sink: Address; agent: Address; validator?: Address | null }): Promise<Instruction> {
   const book = await bookPda(program, a.listing);
-  const [config, payer, escrow] = await Promise.all([configPda(program), payerPda(program), ataPda(book, a.usdcMint)]);
-  const accounts = [r(config), w(payer), r(a.mandate), r(a.listing), w(book), w(escrow), w(a.sink), w(a.agent), r(TOKEN_PROGRAM_ID)];
-  if (a.validator) accounts.push(r(EPHEMERAL_SPL_PROGRAM_ID), r(await eataPda(book, a.usdcMint)), ...(await commitTail(a.validator)));
+  const keeper = await custodianPda(program, book);
+  const [config, payer, escrow] = await Promise.all([configPda(program), payerPda(program), ataPda(keeper, a.usdcMint)]);
+  const accounts = [r(config), w(payer), r(a.mandate), r(a.listing), w(book), w(escrow), w(a.sink), w(a.agent), r(TOKEN_PROGRAM_ID), r(keeper)];
+  if (a.validator) accounts.push(r(EPHEMERAL_SPL_PROGRAM_ID), r(await eataPda(keeper, a.usdcMint)), ...(await commitTail(a.validator)));
   return instruction(program, new Data(Opcode.CLOSE_BOOK), accounts);
 }

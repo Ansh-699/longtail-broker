@@ -56,6 +56,9 @@ pub const BLOCK_SEED: &[u8] = b"block";
 pub const PROCEEDS_SEED: &[u8] = b"proceeds";
 pub const ESCROW_SEED: &[u8] = b"escrow";
 pub const REF_SEED: &[u8] = b"ref";
+/// `["custody", listing]` and `["custody", book]`: who owns a private
+/// listing's token accounts (`sealed::custodian`).
+pub const CUSTODY_SEED: &[u8] = b"custody";
 
 /// `Mandate.status`.
 pub mod mandate_status {

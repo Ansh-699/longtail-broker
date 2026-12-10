@@ -1,49 +1,55 @@
 //! The private-rollup build (cargo feature `per`): a sealed book, a crank
 //! that clears at the deadline, and tokens that enter the rollup.
 //!
-//! **It has run only in LiteSVM, against recorders.** Its calls are the
-//! official crate's own builders (`ephemeral-rollups-pinocchio` 0.18.2
-//! through rollup-kit's `per` feature), and `tests/runtime_sealed.rs` runs
-//! every function here with a recorder at the permission program, Hydra and
-//! the ephemeral token program, comparing each call with the official
-//! encoding. What those programs do with the calls has not run anywhere:
-//! every statement below about it is an assumption read from their
-//! builders' account lists, and is what `scripts/local-e2e.mjs` (a local
-//! private rollup) and then the devnet TEE endpoint have to prove.
+//! It runs in LiteSVM against recorders (`tests/runtime_sealed.rs`, every
+//! call compared with the official encoding where it matches the deployed
+//! programs) and end to end on a local private rollup of MagicBlock's own
+//! validators (`scripts/local-e2e.mjs`). The devnet TEE endpoint has not
+//! run it.
 //!
 //! A `per` build in local mode never comes here: it keeps ordinary SPL
 //! custody, so the whole local test suite runs against it unchanged.
 //!
-//! Assumed model of ephemeral tokens:
+//! Ephemeral tokens, as the local rollup showed them (10 Dec 2026):
 //!
-//! * A wallet or PDA `user` has, per mint, an ephemeral token account
-//!   (`eata`, the ephemeral token program's PDA of `[user, mint]`) that
-//!   records a balance backed by that program's global vault on mainnet.
-//! * Once the `eata` is delegated, the rollup shows the balance as an
-//!   ordinary token account at `user`'s associated token address, and
-//!   tokens move there with ordinary SPL Token transfers. That is why the
-//!   listing records `block_t`, `proceeds` and `escrow` as those associated
-//!   addresses and every instruction after `list_block` is the same code in
-//!   both kinds of custody.
-//! * Undelegating writes the rollup balance back to the `eata`, and a
-//!   withdrawal on mainnet pays it out to the associated token account.
+//! * An owner has, per mint, an ephemeral token account (`eata`, the token
+//!   program's PDA of `[owner, mint]`, 80 bytes) holding a balance backed by
+//!   that program's vault for the mint on mainnet, whose token account is
+//!   the vault PDA's associated one (the program takes no other).
+//! * Once the eata is delegated, the rollup shows its balance as an
+//!   ordinary token account at the owner's associated token address, if
+//!   that account exists on mainnet when the rollup first loads it, and
+//!   tokens move there with ordinary SPL Token transfers. The eata itself
+//!   keeps its old balance in the rollup.
+//! * Only the owner may undelegate an eata, and only an owner the rollup
+//!   does not hold as delegated (see [`custodian`]). Undelegating writes the
+//!   rollup balance into the eata on mainnet, from where the owner
+//!   withdraws it.
+//!
+//! So a private listing's token accounts belong to two PDAs of this program
+//! that are never created and never delegated: the block and the proceeds
+//! to the listing's custodian, the escrow to the book's. The listing and
+//! the book record those addresses, so every instruction after `list_block`
+//! compares addresses as in SPL custody, and the custodians sign where the
+//! listing and the book sign in SPL custody.
 //!
 //! What the sender of a transaction has to add around this program's
 //! instructions, because only the sender can:
 //!
-//! * `settle`: the winner's associated account for the sold token may not
-//!   exist in the rollup. Prepend the Magic program's `CreateMagicAta` for
-//!   it in the same transaction (it must end the transaction non-empty,
-//!   which the settlement transfer ensures).
+//! * `settle` pays the winner at its associated token accounts, which must
+//!   show in the rollup: a bidder opens both on mainnet before its eatas go
+//!   in.
 //! * `withdraw_listing` is not scheduled as an action for this custody: it
 //!   needs more accounts than an action carries. Send it on mainnet once
-//!   the listing and its two ephemeral accounts are back.
+//!   the listing and its two eatas are back.
 //!
 //! Not done here: closing the book's permission, the crank and the three
-//! `eata` accounts, so their rent stays behind.
+//! eatas, so their rent stays behind; and tokens a stranger sends to the
+//! escrow in the rollup end in its eata on mainnet, which nothing
+//! withdraws.
 
 use pinocchio::{
-    cpi::{invoke_signed, Signer},
+    cpi::{invoke_signed, Seed, Signer},
     error::ProgramError,
     instruction::{InstructionAccount, InstructionView},
     sysvars::{clock::Clock, Sysvar},
@@ -68,6 +74,45 @@ pub const CLEAR_RETRY_SLOTS: u64 = 2 * SLOTS_PER_SECOND;
 /// permission and its crank.
 pub const AUCTION_RENT: u64 = magicblock::ephemeral_rent(acl::EphemeralPermission::size_of(0))
     + magicblock::ephemeral_rent(crank::SCHEDULE_DATA_MAX);
+
+/// The PDA that owns a private listing's token accounts: `of` is the
+/// listing (for the block and the proceeds) or the book (for the escrow).
+/// It is never created and never delegated. The ephemeral token program
+/// lets only an eata's owner undelegate it, and with an owner the rollup
+/// holds as delegated, such as the listing or the book, the Magic program
+/// takes the undelegation for a paid commit and wants a fee vault the token
+/// program does not pass: on the local rollup it failed with "An account
+/// required by the instruction is missing". An owner the rollup does not
+/// hold is sponsored, as a wallet is.
+pub fn custodian(program_id: &Address, of: &Address) -> (Address, u8) {
+    Address::find_program_address(&[CUSTODY_SEED, of.as_ref()], program_id)
+}
+
+/// A custodian among an instruction's accounts, checked against its seeds.
+pub struct Custodian<'a> {
+    pub account: &'a AccountView,
+    of: [u8; 32],
+    bump: [u8; 1],
+}
+
+impl<'a> Custodian<'a> {
+    pub fn check(program_id: &Address, account: &'a AccountView, of: &Address) -> Result<Self, ProgramError> {
+        let (expected, bump) = custodian(program_id, of);
+        if *account.address() != expected {
+            return Err(KitError::InvalidAccount.into());
+        }
+        Ok(Self {
+            account,
+            of: of.to_bytes(),
+            bump: [bump],
+        })
+    }
+
+    /// What it signs with.
+    pub fn seeds(&self) -> [Seed<'_>; 3] {
+        seeds!(CUSTODY_SEED, &self.of, &self.bump)
+    }
+}
 
 fn check_espl(program: &AccountView) -> ProgramResult {
     if *program.address() != spl::ESPL_TOKEN_PROGRAM_ID {
@@ -203,35 +248,42 @@ pub mod deployed {
 }
 
 /// `list_block` with ephemeral custody (mainnet). After the fixed accounts:
-/// `[espl_program, ata_program, block_eata (w), proceeds_eata (w),
-/// escrow_eata (w), global_vault, global_vault_token (w)]`, the last two
-/// being the ephemeral token program's vault for the token being sold.
+/// `[listing_custodian, book_custodian, espl_program, ata_program,
+/// block_eata (w), proceeds_eata (w), escrow_eata (w), global_vault,
+/// global_vault_token (w)]`, the last two being the ephemeral token
+/// program's vault for the token being sold.
 ///
-/// Opens the three associated token accounts and their ephemeral accounts,
-/// and deposits the block from the mandate's vault into the listing's.
-pub fn open_custody(a: &Open, block_qty: u64, mandate_signer: &Signer) -> ProgramResult {
-    let [espl_program, ata_program, block_eata, proceeds_eata, escrow_eata, global_vault, global_vault_token, ..] =
+/// Opens the custodians' three associated token accounts and their eatas,
+/// and deposits the block from the mandate's vault into the listing
+/// custodian's.
+pub fn open_custody(program_id: &Address, a: &Open, block_qty: u64, mandate_signer: &Signer) -> ProgramResult {
+    let [listing_custodian, book_custodian, espl_program, ata_program, block_eata, proceeds_eata, escrow_eata, global_vault, global_vault_token, ..] =
         a.rest
     else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
+    Custodian::check(program_id, listing_custodian, a.listing.address())?;
+    Custodian::check(program_id, book_custodian, a.book.address())?;
     check_espl(espl_program)?;
     let (mint_key, usdc_key) = (a.mint.address().to_bytes(), a.usdc_mint.address().to_bytes());
-    let (listing_key, book_key) = (a.listing.address().to_bytes(), a.book.address().to_bytes());
+    let (listing_side, book_side) = (
+        listing_custodian.address().to_bytes(),
+        book_custodian.address().to_bytes(),
+    );
     if *ata_program.address() != token::ATA_PROGRAM_ID
-        || *a.block_t.address() != token::canonical(&listing_key, &mint_key)
-        || *a.proceeds.address() != token::canonical(&listing_key, &usdc_key)
-        || *a.escrow.address() != token::canonical(&book_key, &usdc_key)
+        || *a.block_t.address() != token::canonical(&listing_side, &mint_key)
+        || *a.proceeds.address() != token::canonical(&listing_side, &usdc_key)
+        || *a.escrow.address() != token::canonical(&book_side, &usdc_key)
     {
         return Err(KitError::InvalidAccount.into());
     }
     for (account, eata, user, mint) in [
-        (a.block_t, block_eata, a.listing, a.mint),
-        (a.proceeds, proceeds_eata, a.listing, a.usdc_mint),
-        (a.escrow, escrow_eata, a.book, a.usdc_mint),
+        (a.block_t, block_eata, listing_custodian, a.mint),
+        (a.proceeds, proceeds_eata, listing_custodian, a.usdc_mint),
+        (a.escrow, escrow_eata, book_custodian, a.usdc_mint),
     ] {
         // The mandate signs the deposit into `block_eata`: only the
-        // listing's own may receive it.
+        // listing custodian's may receive it.
         check_eata(eata, user.address(), mint.address())?;
         create_associated(
             a.payer,
@@ -393,22 +445,19 @@ pub fn open_auction(
 }
 
 /// Sends token accounts back to mainnet (rollup): each of `accounts` is
-/// `(token account, its mint)`, all of them `owner`'s, and `owner` signs
-/// with `owner_signer`. Before the commit tail: `[espl_program]`, then the
-/// `eata` of each account in order. Returns the commit tail, whose Magic
-/// accounts it also uses.
+/// `(token account, its mint)`, all of them `owner`'s, which signs. Before
+/// the commit tail: `[espl_program]`, then the `eata` of each account in
+/// order. Returns the commit tail, whose Magic accounts it also uses.
 ///
 /// Only the eata's owner may undelegate it: the deployed token program
-/// derives the eata from its signer and refused the program's payer on the
-/// local rollup (`require_eq_keys!(&derived_pda, ephemeral_ata_info.address())
-/// failed, undelegate_ephemeral_ata.rs:55`). So the listing signs for the
-/// block and the proceeds, the book for the escrow. Anyone may send the
+/// derives the eata from its signer and refused anyone else on the local
+/// rollup (`require_eq_keys!(&derived_pda, ephemeral_ata_info.address())
+/// failed, undelegate_ephemeral_ata.rs:55`). Anyone may send the
 /// instructions that come here, so each account must be `owner`'s
 /// associated account and each `eata` its own: nobody chooses what is
 /// undelegated in the listing's name.
 pub fn release_custody<'a>(
-    owner: &AccountView,
-    owner_signer: &Signer,
+    owner: &Custodian,
     accounts: &[(&AccountView, &Address)],
     rest: &'a [AccountView],
 ) -> Result<&'a [AccountView], ProgramError> {
@@ -419,36 +468,38 @@ pub fn release_custody<'a>(
     let [magic_context, _fee_vault, magic_program, ..] = tail else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
-    let owner_key = owner.address().to_bytes();
+    let owner_key = owner.account.address().to_bytes();
+    let seeds = owner.seeds();
+    let signer = Signer::from(&seeds);
     for (&(account, mint), eata) in accounts.iter().zip(&head[1..]) {
         if *account.address() != token::canonical(&owner_key, &mint.to_bytes()) {
             return Err(KitError::InvalidAccount.into());
         }
-        check_eata(eata, owner.address(), mint)?;
+        check_eata(eata, owner.account.address(), mint)?;
         spl::UndelegateEphemeralAta {
-            payer: owner,
+            payer: owner.account,
             user_ata: account,
             eata,
             magic_context,
             magic_program,
         }
-        .invoke_signed(core::slice::from_ref(owner_signer))?;
+        .invoke_signed(core::slice::from_ref(&signer))?;
     }
     Ok(tail)
 }
 
 /// `withdraw_listing` with ephemeral custody (mainnet). After the fixed
-/// accounts: `[espl_program, mint, usdc_mint]`, then for the block and for
-/// the proceeds `[eata (w), global_vault, global_vault_token (w)]`.
+/// accounts and the listing's custodian: `[espl_program, mint, usdc_mint]`,
+/// then for the block and for the proceeds `[eata (w), global_vault,
+/// global_vault_token (w)]`.
 ///
-/// Pays whatever the listing's two ephemeral accounts hold into its
-/// associated token accounts, from where the caller moves it to the vaults.
+/// Pays whatever the custodian's two eatas hold into its associated token
+/// accounts, from where the caller moves it to the vaults.
 pub fn exit_custody(
-    listing: &AccountView,
+    custodian: &Custodian,
     block_t: &AccountView,
     proceeds: &AccountView,
     token_program: &AccountView,
-    listing_signer: &[Signer],
     rest: &[AccountView],
 ) -> ProgramResult {
     let [espl_program, mint, usdc_mint, block_eata, block_vault, block_vault_token, proceeds_eata, proceeds_vault, proceeds_vault_token, ..] =
@@ -457,6 +508,8 @@ pub fn exit_custody(
         return Err(ProgramError::NotEnoughAccountKeys);
     };
     check_espl(espl_program)?;
+    let seeds = custodian.seeds();
+    let signer = [Signer::from(&seeds)];
     for (account, mint, eata, vault, vault_token) in [
         (block_t, mint, block_eata, block_vault, block_vault_token),
         (
@@ -473,7 +526,7 @@ pub fn exit_custody(
         if token::mint_of(account)? != mint.address().to_bytes() {
             return Err(KitError::InvalidAccount.into());
         }
-        let expected = spl::EphemeralAta::find_pda(listing.address(), mint.address()).0;
+        let expected = spl::EphemeralAta::find_pda(custodian.account.address(), mint.address()).0;
         // The deployed program's eata is 80 bytes (`owner, mint, amount`,
         // then its bump and padding), not the crate's 72: the amount is
         // what is read.
@@ -490,7 +543,7 @@ pub fn exit_custody(
             continue;
         }
         deployed::withdraw(
-            listing,
+            custodian.account,
             eata,
             vault,
             mint,
@@ -498,7 +551,7 @@ pub fn exit_custody(
             account,
             token_program,
             amount,
-            listing_signer,
+            &signer,
         )?;
     }
     Ok(())

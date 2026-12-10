@@ -7,7 +7,11 @@
 //! for a buyer, and every lock leaves the escrow exactly once: to the
 //! seller's proceeds and back to the winner as change, or back to a loser.
 
-use pinocchio::{cpi::Signer, error::ProgramError, AccountView, Address, ProgramResult};
+use pinocchio::{
+    cpi::{Seed, Signer},
+    error::ProgramError,
+    AccountView, Address, ProgramResult,
+};
 use rollup_kit::{
     account::{close_account, now},
     magicblock::Commit,
@@ -335,7 +339,9 @@ pub fn clear(program_id: &Address, accounts: &[AccountView]) -> ProgramResult {
 /// 12 `settle` (rollup; anyone): `[config, payer (w), mandate, listing (w),
 /// book (w), block_t (w), proceeds (w), escrow (w), winner_t (w),
 /// winner_usdc (w), token_program]`, then for a delegated listing
-/// `[magic_context (w), fee_vault (w), magic_program]`.
+/// `[magic_context (w), fee_vault (w), magic_program]`. In ephemeral custody
+/// `[listing_custodian, book_custodian, espl_program, block_eata,
+/// proceeds_eata]` come before those three.
 ///
 /// For a cleared listing: the winner's tokens go to its associated token
 /// account, `ceil(clear_qty * clear_px / PX_SCALE)` of its lock goes to the
@@ -362,6 +368,21 @@ pub fn settle(program_id: &Address, accounts: &[AccountView]) -> ProgramResult {
         return Err(KitError::InvalidAccount.into());
     }
     let now = now()?;
+    // In ephemeral custody the token accounts are the custodians', which
+    // lead the accounts that follow and sign where the listing and the book
+    // sign in SPL custody.
+    #[cfg(feature = "per")]
+    let (custodians, rest) = match (l.custody, rest) {
+        (custody_kind::EPHEMERAL, [seller, keeper, rest @ ..]) => (
+            Some((
+                crate::sealed::Custodian::check(program_id, seller, listing.address())?,
+                crate::sealed::Custodian::check(program_id, keeper, book.address())?,
+            )),
+            rest,
+        ),
+        (custody_kind::EPHEMERAL, _) => return Err(ProgramError::NotEnoughAccountKeys),
+        _ => (None, rest),
+    };
     match l.status {
         listing_status::CLEARED => {
             token::check_program(token_program)?;
@@ -386,20 +407,28 @@ pub fn settle(program_id: &Address, accounts: &[AccountView]) -> ProgramResult {
             l.proceeds = pay;
             l.status = listing_status::SETTLED;
 
-            let (n, lb) = (l.n.to_le_bytes(), [l.bump]);
+            let (n, lb, bb) = (l.n.to_le_bytes(), [l.bump], [b.bump]);
             let listing_seeds = seeds!(LISTING_SEED, &mandate_key, &n, &lb);
+            let book_seeds = seeds!(BOOK_SEED, &listing_key, &bb);
+            let (seller, seller_seeds): (&AccountView, &[Seed]) = (listing, &listing_seeds);
+            let (keeper, keeper_seeds): (&AccountView, &[Seed]) = (book, &book_seeds);
+            #[cfg(feature = "per")]
+            let custodian_seeds = custodians.as_ref().map(|(s, k)| (s.seeds(), k.seeds()));
+            #[cfg(feature = "per")]
+            let ((seller, seller_seeds), (keeper, keeper_seeds)) = match (&custodians, &custodian_seeds) {
+                (Some((s, k)), Some((ss, ks))) => ((s.account, &ss[..]), (k.account, &ks[..])),
+                _ => ((seller, seller_seeds), (keeper, keeper_seeds)),
+            };
             token::transfer(
                 block_t,
                 winner_t,
-                listing,
+                seller,
                 l.clear_qty,
-                &[Signer::from(&listing_seeds)],
+                &[Signer::from(seller_seeds)],
             )?;
-            let bb = [b.bump];
-            let book_seeds = seeds!(BOOK_SEED, &listing_key, &bb);
-            let book_signer = [Signer::from(&book_seeds)];
-            token::transfer(escrow, proceeds, book, pay, &book_signer)?;
-            token::transfer(escrow, winner_usdc, book, change, &book_signer)?;
+            let keeper_signer = [Signer::from(keeper_seeds)];
+            token::transfer(escrow, proceeds, keeper, pay, &keeper_signer)?;
+            token::transfer(escrow, winner_usdc, keeper, change, &keeper_signer)?;
         }
         listing_status::UNSOLD => l.status = listing_status::SETTLED,
         // Settled and still in the rollup: the commit that hands the listing
@@ -420,19 +449,12 @@ pub fn settle(program_id: &Address, accounts: &[AccountView]) -> ProgramResult {
     let payer_seeds = seeds!(PAYER_SEED, &pb);
     let payer_signer = Signer::from(&payer_seeds);
     #[cfg(feature = "per")]
-    if l.custody == custody_kind::EPHEMERAL {
+    if let Some((seller, _)) = &custodians {
         // The tokens leave the rollup with the listing. The withdrawal on
         // mainnet needs more accounts than an action carries, so it is not
         // scheduled here: see `sealed.rs`.
         let (mint, usdc) = (Address::new_from_array(m.mint), Address::new_from_array(state.usdc_mint));
-        let (n, lb) = (l.n.to_le_bytes(), [l.bump]);
-        let listing_seeds = seeds!(LISTING_SEED, &mandate_key, &n, &lb);
-        let rest = crate::sealed::release_custody(
-            listing,
-            &Signer::from(&listing_seeds),
-            &[(block_t, &mint), (proceeds, &usdc)],
-            rest,
-        )?;
+        let rest = crate::sealed::release_custody(seller, &[(block_t, &mint), (proceeds, &usdc)], rest)?;
         return Commit::parse(rest, payer, &state.validator)?.commit_and_undelegate(
             listing,
             None,
@@ -466,7 +488,8 @@ pub fn settle(program_id: &Address, accounts: &[AccountView]) -> ProgramResult {
 }
 
 /// 13 `claim_refund` (rollup; anyone, paid to the bidder): `[book (w),
-/// escrow (w), bidder_usdc (w), token_program]`, data `bidder [32]`.
+/// escrow (w), bidder_usdc (w), token_program]`, then in ephemeral custody
+/// `[book_custodian]`; data `bidder [32]`.
 ///
 /// Once the auction is cleared, returns a losing bid's whole lock to the
 /// bidder's associated USDC account and frees its entry. The winner's lock
@@ -476,7 +499,7 @@ pub fn claim_refund(
     accounts: &[AccountView],
     data: &mut Reader,
 ) -> ProgramResult {
-    let [book, escrow, destination, token_program, ..] = accounts else {
+    let [book, escrow, destination, token_program, rest @ ..] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
     let bidder = data.key()?;
@@ -499,19 +522,33 @@ pub fn claim_refund(
     b.count -= 1;
     let (listing_key, bb) = (b.listing, [b.bump]);
     let book_seeds = seeds!(BOOK_SEED, &listing_key, &bb);
-    token::transfer(
-        escrow,
-        destination,
-        book,
-        locked,
-        &[Signer::from(&book_seeds)],
-    )
+    let (keeper, seeds): (&AccountView, &[Seed]) = (book, &book_seeds);
+    // An escrow the book does not own is in ephemeral custody, its
+    // custodian's: the book records no custody kind, the escrow's own
+    // authority tells.
+    #[cfg(feature = "per")]
+    let custodian = match rest {
+        _ if token::authority_of(escrow)? == book.address().to_bytes() => None,
+        [custody, ..] => Some(crate::sealed::Custodian::check(program_id, custody, book.address())?),
+        [] => return Err(ProgramError::NotEnoughAccountKeys),
+    };
+    #[cfg(feature = "per")]
+    let custodian_seeds = custodian.as_ref().map(|c| c.seeds());
+    #[cfg(feature = "per")]
+    let (keeper, seeds): (&AccountView, &[Seed]) = match (&custodian, &custodian_seeds) {
+        (Some(c), Some(s)) => (c.account, s),
+        _ => (keeper, seeds),
+    };
+    #[cfg(not(feature = "per"))]
+    let _ = rest;
+    token::transfer(escrow, destination, keeper, locked, &[Signer::from(seeds)])
 }
 
 /// 16 `close_book` (anyone): `[config, payer (w), mandate, listing, book
-/// (w), escrow (w), sink (w), agent (w), token_program]`, then for a
-/// delegated book that is still in the rollup `[magic_context (w),
-/// fee_vault (w), magic_program]`.
+/// (w), escrow (w), sink (w), agent (w), token_program]`, then in ephemeral
+/// custody `[book_custodian]`, then for a delegated book that is still in
+/// the rollup `[espl_program, escrow_eata]` (ephemeral custody only) and
+/// `[magic_context (w), fee_vault (w), magic_program]`.
 ///
 /// For a cleared book with no bid left. A delegated book takes two calls:
 /// the first, in the rollup, schedules the commit that hands the book back
@@ -546,13 +583,14 @@ pub fn close_book(program_id: &Address, accounts: &[AccountView]) -> ProgramResu
         let payer_seeds = seeds!(PAYER_SEED, &pb);
         let payer_signer = Signer::from(&payer_seeds);
         #[cfg(feature = "per")]
-        let rest = if load_listing(listing, program_id, true)?.custody == custody_kind::EPHEMERAL {
-            let usdc = Address::new_from_array(state.usdc_mint);
-            let (listing_key, bb) = (b.listing, [b.bump]);
-            let book_seeds = seeds!(BOOK_SEED, &listing_key, &bb);
-            crate::sealed::release_custody(book, &Signer::from(&book_seeds), &[(escrow, &usdc)], rest)?
-        } else {
-            rest
+        let rest = match (load_listing(listing, program_id, true)?.custody, rest) {
+            (custody_kind::EPHEMERAL, [custody, rest @ ..]) => {
+                let keeper = crate::sealed::Custodian::check(program_id, custody, book.address())?;
+                let usdc = Address::new_from_array(state.usdc_mint);
+                crate::sealed::release_custody(&keeper, &[(escrow, &usdc)], rest)?
+            }
+            (custody_kind::EPHEMERAL, []) => return Err(ProgramError::NotEnoughAccountKeys),
+            _ => rest,
         };
         return Commit::parse(rest, payer, &state.validator)?.commit_and_undelegate(
             book,
@@ -572,7 +610,25 @@ pub fn close_book(program_id: &Address, accounts: &[AccountView]) -> ProgramResu
     }
     let (listing_key, bb) = (b.listing, [b.bump]);
     let book_seeds = seeds!(BOOK_SEED, &listing_key, &bb);
-    let signer = [Signer::from(&book_seeds)];
+    let (keeper, seeds): (&AccountView, &[Seed]) = (book, &book_seeds);
+    #[cfg(feature = "per")]
+    let custodian = match (l.custody, rest) {
+        (custody_kind::EPHEMERAL, [custody, ..]) => {
+            Some(crate::sealed::Custodian::check(program_id, custody, book.address())?)
+        }
+        (custody_kind::EPHEMERAL, []) => return Err(ProgramError::NotEnoughAccountKeys),
+        _ => None,
+    };
+    #[cfg(feature = "per")]
+    let custodian_seeds = custodian.as_ref().map(|c| c.seeds());
+    #[cfg(feature = "per")]
+    let (keeper, seeds): (&AccountView, &[Seed]) = match (&custodian, &custodian_seeds) {
+        (Some(c), Some(s)) => (c.account, s),
+        _ => (keeper, seeds),
+    };
+    #[cfg(not(feature = "per"))]
+    let _ = rest;
+    let signer = [Signer::from(seeds)];
     let residual = token::amount(escrow)?;
     if residual > 0 {
         let expected = if m.status == mandate_status::CLOSED {
@@ -583,9 +639,9 @@ pub fn close_book(program_id: &Address, accounts: &[AccountView]) -> ProgramResu
         if *sink.address() != expected {
             return Err(KitError::InvalidAccount.into());
         }
-        token::transfer(escrow, sink, book, residual, &signer)?;
+        token::transfer(escrow, sink, keeper, residual, &signer)?;
     }
-    token::close(escrow, agent, book, &signer)?;
+    token::close(escrow, agent, keeper, &signer)?;
     close_account(book, agent)
 }
 

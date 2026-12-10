@@ -98,8 +98,10 @@ PER_MUTANTS = [
     ("open: a lone crank account is taken as none", "sealed.rs", "        [_] => return Err(ProgramError::NotEnoughAccountKeys),\n        [] => None,", "        _ => None,"),
     ("open: the crank fires a second early", "sealed.rs", "wait.saturating_add(1).saturating_mul(SLOTS_PER_SECOND)", "wait.saturating_mul(SLOTS_PER_SECOND)"),
     ("custody: any program as the ephemeral token program", "sealed.rs", "    if *program.address() != spl::ESPL_TOKEN_PROGRAM_ID {", "    if false {"),
-    ("custody: any account holds the block", "sealed.rs", "        || *a.block_t.address() != token::canonical(&listing_key, &mint_key)\n", "\n"),
-    ("custody: any account takes the escrow", "sealed.rs", "        || *a.escrow.address() != token::canonical(&book_key, &usdc_key)\n", "\n"),
+    ("custody: any account holds the block", "sealed.rs", "        || *a.block_t.address() != token::canonical(&listing_side, &mint_key)\n", "\n"),
+    ("custody: any account takes the escrow", "sealed.rs", "        || *a.escrow.address() != token::canonical(&book_side, &usdc_key)\n", "\n"),
+    ("custody: any account is taken for a custodian", "sealed.rs", "        if *account.address() != expected {\n            return Err(KitError::InvalidAccount.into());\n        }\n        Ok(Self {", "        Ok(Self {"),
+    ("refund: the book signs for a custodian's escrow", "auction.rs", "_ if token::authority_of(escrow)? == book.address().to_bytes() => None,", "_ if true => None,"),
     ("withdraw: any eata", "sealed.rs", "        if *eata.address() != expected\n            || !eata.owned_by", "        if !eata.owned_by"),
     ("withdraw: an eata of any program", "sealed.rs", "            || !eata.owned_by(&spl::ESPL_TOKEN_PROGRAM_ID)\n", "\n"),
     ("withdraw: an empty eata is withdrawn too", "sealed.rs", "        if amount == 0 {\n            continue;\n        }\n", ""),
@@ -107,7 +109,7 @@ PER_MUTANTS = [
     ("custody: the block is deposited into any eata", "sealed.rs", "        check_eata(eata, user.address(), mint.address())?;\n", ""),
     ("delegate: any eata is delegated", "sealed.rs", "        check_eata(eata, owner, mint)?;\n        deployed::delegate_eata(", "        deployed::delegate_eata("),
     ("release: any token account is undelegated", "sealed.rs", "        if *account.address() != token::canonical(&owner_key, &mint.to_bytes()) {\n            return Err(KitError::InvalidAccount.into());\n        }\n", ""),
-    ("release: any eata is undelegated", "sealed.rs", "        check_eata(eata, owner.address(), mint)?;\n        spl::UndelegateEphemeralAta", "        spl::UndelegateEphemeralAta"),
+    ("release: any eata is undelegated", "sealed.rs", "        check_eata(eata, owner.account.address(), mint)?;\n        spl::UndelegateEphemeralAta", "        spl::UndelegateEphemeralAta"),
 ]
 
 
