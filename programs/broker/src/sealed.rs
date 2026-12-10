@@ -76,6 +76,14 @@ fn check_espl(program: &AccountView) -> ProgramResult {
     Ok(())
 }
 
+/// `eata` is `owner`'s ephemeral token account for `mint`.
+fn check_eata(eata: &AccountView, owner: &Address, mint: &Address) -> ProgramResult {
+    if *eata.address() != spl::EphemeralAta::find_pda(owner, mint).0 {
+        return Err(KitError::InvalidAccount.into());
+    }
+    Ok(())
+}
+
 /// The Associated Token program's `CreateIdempotent`.
 fn create_associated(
     payer: &AccountView,
@@ -132,6 +140,9 @@ pub fn open_custody(a: &Open, block_qty: u64, mandate_signer: &Signer) -> Progra
         (a.proceeds, proceeds_eata, a.listing, a.usdc_mint),
         (a.escrow, escrow_eata, a.book, a.usdc_mint),
     ] {
+        // The mandate signs the deposit into `block_eata`: only the
+        // listing's own may receive it.
+        check_eata(eata, user.address(), mint.address())?;
         create_associated(
             a.payer,
             account,
@@ -165,23 +176,25 @@ pub fn open_custody(a: &Open, block_qty: u64, mandate_signer: &Signer) -> Progra
 /// `delegate_listing` with ephemeral custody (mainnet). Before the two
 /// delegation tails: `[espl_program]`, then for the block, the proceeds and
 /// the escrow `[eata (w), buffer (w), delegation_record (w),
-/// delegation_metadata (w)]`. Returns the accounts that follow.
+/// delegation_metadata (w)]`; `owners` is each one's `(owner, mint)`.
+/// Returns the accounts that follow.
 pub fn delegate_custody<'a>(
     agent: &AccountView,
     system_program: &AccountView,
     validator: &[u8; 32],
+    owners: [(&Address, &Address); 3],
     accounts: &'a [AccountView],
 ) -> Result<&'a [AccountView], ProgramError> {
-    const EATAS: usize = 3;
     let (head, tails) = accounts
-        .split_at_checked(1 + 4 * EATAS)
+        .split_at_checked(1 + 4 * owners.len())
         .ok_or(ProgramError::NotEnoughAccountKeys)?;
     let espl_program = &head[0];
     check_espl(espl_program)?;
     // The listing's own delegation tail carries the delegation program.
     let delegation_program = DelegationTail::parse(tails)?.delegation_program;
-    for group in head[1..].as_chunks::<4>().0 {
+    for (group, (owner, mint)) in head[1..].as_chunks::<4>().0.iter().zip(owners) {
         let [eata, buffer, record, metadata] = group;
+        check_eata(eata, owner, mint)?;
         spl::DelegateEphemeralAta {
             payer: agent,
             eata,
@@ -312,11 +325,10 @@ pub fn release_custody<'a>(
         return Err(ProgramError::NotEnoughAccountKeys);
     };
     for (&(account, owner, mint), eata) in accounts.iter().zip(&head[1..]) {
-        if *account.address() != token::canonical(&owner.to_bytes(), &mint.to_bytes())
-            || *eata.address() != spl::EphemeralAta::find_pda(owner, mint).0
-        {
+        if *account.address() != token::canonical(&owner.to_bytes(), &mint.to_bytes()) {
             return Err(KitError::InvalidAccount.into());
         }
+        check_eata(eata, owner, mint)?;
         spl::UndelegateEphemeralAta {
             payer,
             user_ata: account,

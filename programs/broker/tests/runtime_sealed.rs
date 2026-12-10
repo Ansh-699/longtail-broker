@@ -872,6 +872,42 @@ fn only_the_listings_own_token_accounts_are_sent_back_to_mainnet() {
     assert_eq!((released[0].accounts[1].address, released[0].accounts[2].address), (c.escrow, eata(&c.book, &USDC)));
 }
 
+/// The mandate signs the deposit of the block into the eata `list_block` is
+/// given, and `delegate_listing` hands the eata accounts it is given to the
+/// rollup. Both come from the agent, which may move the owner's tokens
+/// nowhere but the listing: only the listing's and the book's own eata
+/// accounts are taken.
+#[test]
+fn listing_and_delegation_take_only_the_listings_own_eatas() {
+    let mut world = private_world(false).unwrap();
+    let (_owner, m) = world.owner_with_mandate(11, Terms::default());
+    let c = custody(&world, &m, 0);
+    let deadline = world.now() + 5 * MINUTE;
+    let agent = world.agent.pubkey();
+    let good = list_ix(&world, &m, BLOCK, deadline);
+    for (index, wrong) in [
+        // The agent's own eata in place of the block's.
+        (15, w(eata(&agent, &MINT))),
+        (16, w(eata(&agent, &USDC))),
+        (17, w(eata(&c.listing, &USDC))),
+    ] {
+        let mut bad = good.clone();
+        bad.accounts[index] = wrong;
+        assert_err(send_agent(&mut world, bad), KitError::InvalidAccount);
+    }
+    assert!(!world.env.exists(&c.listing), "nothing was listed");
+    send_agent(&mut world, good).expect("list_block with the listing's own eatas");
+
+    let good = delegate_ix(&world, &m, &c);
+    for (index, wrong) in [(7, eata(&agent, &MINT)), (11, eata(&c.book, &USDC)), (15, eata(&c.listing, &USDC))] {
+        let mut bad = good.clone();
+        bad.accounts[index] = w(wrong);
+        assert_err(send_agent(&mut world, bad), KitError::InvalidAccount);
+    }
+    assert_eq!(world.env.owner(&c.listing), Some(ID), "nothing was delegated");
+    send_agent(&mut world, good).expect("delegate_listing with the listing's own eatas");
+}
+
 // --- the client fixture ------------------------------------------------
 //
 // `clients/broker/test/private.test.ts` rebuilds, byte for byte, every

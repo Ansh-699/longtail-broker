@@ -294,7 +294,9 @@ pub fn delegate_listing(program_id: &Address, accounts: &[AccountView]) -> Progr
     let (n, lb, bb) = (l.n.to_le_bytes(), [l.bump], [b.bump]);
     #[cfg(feature = "per")]
     let tails = if l.custody == custody_kind::EPHEMERAL {
-        crate::sealed::delegate_custody(agent, system, &state.validator, tails)?
+        let (mint, usdc) = (Address::new_from_array(m.mint), Address::new_from_array(state.usdc_mint));
+        let owners = [(listing.address(), &mint), (listing.address(), &usdc), (book.address(), &usdc)];
+        crate::sealed::delegate_custody(agent, system, &state.validator, owners, tails)?
     } else {
         tails
     };
