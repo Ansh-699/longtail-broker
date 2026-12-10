@@ -21,18 +21,22 @@
 //    past the deadline for the crank, then clears by hand.
 //  * No VRF oracle: Broker draws nothing.
 //
-// The rollup's own port 7799 is used only to check what no wallet may read
-// (the sealed book). On MagicBlock's TEE endpoint that port is inside the
-// enclave; this run cannot show that the operator cannot read the book.
+// The rollup's own port 7799 is used to check what no wallet may read (the
+// sealed book), to read the program payer's balance, and for a failed
+// transaction's logs, which the door gives nobody. On MagicBlock's TEE
+// endpoint that port is inside the enclave; this run cannot show that the
+// operator cannot read the book.
 //
-// What this run is for: none of the private path has run outside LiteSVM
-// with recorders. It assumes, from the official crate's builders, that
-// (1) a delegated eata shows its balance at the owner's associated token
-// account in the rollup, and ordinary token transfers move it there;
-// (2) UndelegateEphemeralAta writes that balance back to the eata on
-// mainnet, from where WithdrawSplTokens pays it out; (3) the vault's token
-// account is the vault PDA's associated token account. A failure at one of
-// these is the finding.
+// What it showed (10 Dec 2026, MagicBlock's validators 2.0.3; docs/cost.md
+// has the numbers): (1) a delegated eata shows its balance at the owner's
+// associated token account in the rollup, if that account exists on
+// mainnet when the rollup first loads it, and ordinary token transfers move
+// it there; (2) UndelegateEphemeralAta, signed by the eata's owner and by
+// nobody else, writes that balance back to the eata on mainnet, from where
+// WithdrawSplTokens (the owner first) pays it out; (3) the vault's token
+// account is the vault PDA's associated one. The listing's token accounts
+// belong to custodian PDAs the rollup never holds: with the delegated
+// listing as their owner, the undelegation failed in the Magic program.
 //
 // There is no post-commit action on this path: withdraw_listing needs 17
 // accounts and an action carries 12, so it is sent by hand on mainnet once
@@ -42,7 +46,7 @@
 // Without --send it builds every instruction for placeholder wallets and
 // prints them.
 import { address, generateKeyPairSigner, getBase58Decoder, getUtf8Encoder, lamports, signBytes } from "@solana/kit";
-import { DELEGATION_PROGRAM_ID, Data, EPHEMERAL_SPL_PROGRAM_ID, SYSTEM_PROGRAM_ID, TOKEN_PROGRAM_ID, ataPda, createAtaInstruction, createMintInstructions, mintToInstruction, pda, r, topUp, topUpRentPoolPda, transferInstruction, w } from "rollup-kit-web";
+import { DELEGATION_PROGRAM_ID, Data, EPHEMERAL_SPL_PROGRAM_ID, SYSTEM_PROGRAM_ID, TOKEN_PROGRAM_ID, addressBytes, ataPda, createAtaInstruction, createMintInstructions, mintToInstruction, pda, r, rs, topUp, topUpRentPoolPda, transferInstruction, w } from "rollup-kit-web";
 import { accountBytes, banner, options, rpcFor, send } from "rollup-kit-web/scripts";
 import * as broker from "../clients/broker/src/index.ts";
 
@@ -89,6 +93,14 @@ const balance = async (rpc, account) => {
   return found && found.data.length >= 72 ? u64(found.data, 64) : null;
 };
 const owner = async (rpc, account) => (await accountBytes(rpc, account))?.owner ?? null;
+const lamportsOf = async (rpc, account) => BigInt((await accountBytes(rpc, account))?.lamports ?? 0);
+/** What the run measured, printed as it goes and again at the end. */
+const measured = [];
+function measure(what, value) {
+  measured.push(`${what}: ${value}`);
+  console.log(`      measured: ${what}: ${value}`);
+}
+const since = (started) => `${Date.now() - started} ms`;
 const safely = (f) => {
   try {
     return f();
@@ -134,7 +146,21 @@ const tokens = {};
 /** A rollup transaction, through the door with the sender's token. */
 const viaDoor = (signer) => (o.send ? rpcFor(`${o.door}/?token=${tokens[signer.address]}`) : er);
 const onL1 = (label, instructions, payer, extra) => send(o, l1, `L1 ${label}`, instructions, payer, extra);
-const inRollup = (label, instructions, payer, extra = []) => send(o, viaDoor(payer), `ER ${label}`, instructions, payer, extra);
+/** The logs and accounts of `payer`'s latest rollup transaction, read on the rollup's own port: the door gives every caller none. */
+async function rollupLogs(payer) {
+  const [latest] = await er.getSignaturesForAddress(payer, { limit: 1 }).send().catch(() => []);
+  const tx = latest ? await er.getTransaction(latest.signature, { encoding: "json", maxSupportedTransactionVersion: 0, commitment: "confirmed" }).send().catch(() => null) : null;
+  const keys = tx?.transaction?.message?.accountKeys ?? [];
+  return [...(tx?.meta?.logMessages ?? []), `accounts: ${keys.join(" ")}`];
+}
+async function inRollup(label, instructions, payer, extra = []) {
+  try {
+    return await send(o, viaDoor(payer), `ER ${label}`, instructions, payer, extra);
+  } catch (error) {
+    if (o.send) error.message += `\n(its logs, from the rollup's own port)\n${(await rollupLogs(payer.address)).join("\n")}`;
+    throw error;
+  }
+}
 async function refused(label, sendIt, code) {
   if (!o.send) return console.log(`[dry-run] ${label}: must be refused with 0x${code.toString(16)}`);
   try {
@@ -147,12 +173,15 @@ async function refused(label, sendIt, code) {
 }
 
 if (o.send) {
+  console.log(`      admin ${admin.address}, owner ${ownerKey.address}, agent ${agent.address}\n      bob ${bob.address}, carol ${carol.address}, outsider ${outsider.address}`);
   if (await accountBytes(l1, await broker.configPda(program))) throw new Error(`${program} is already initialised: this run wants a fresh deployment`);
   for (const wallet of [admin, ownerKey, agent, bob, carol, outsider]) {
     const signature = await l1.requestAirdrop(wallet.address, lamports(5_000_000_000n)).send();
     await until(async () => (await l1.getSignatureStatuses([signature]).send()).value[0]?.confirmationStatus);
   }
-  check("six fresh wallets funded on L1", (await l1.getBalance(outsider.address).send()).value >= 5_000_000_000n);
+  // The airdrop's status shows at "processed"; the balance is read once confirmed.
+  const funded = async (wallet) => (await l1.getBalance(wallet.address, { commitment: "confirmed" }).send()).value >= 5_000_000_000n;
+  check("six fresh wallets funded on L1", await until(async () => (await Promise.all([admin, ownerKey, agent, bob, carol, outsider].map(funded))).every(Boolean)));
 }
 
 // --- 1. mints, balances, the ephemeral token program's vaults --------------------
@@ -172,7 +201,16 @@ if (pool) {
   await onL1("the mock venue's pool: 1,000 dollars", [await createAtaInstruction(admin.address, pool, T), await createAtaInstruction(admin.address, pool, U), await mintToInstruction(U, pool, admin.address, 1_000n * USD)], admin);
 }
 await onL1("the ephemeral token program's vaults for both mints", [await broker.initializeGlobalVault({ payer: admin.address, mint: T }), await broker.initializeGlobalVault({ payer: admin.address, mint: U })], admin);
-if (o.send) check("both vaults exist on L1, owned by the ephemeral token program", (await owner(l1, await broker.globalVaultPda(T))) === EPHEMERAL_SPL_PROGRAM_ID && (await owner(l1, await broker.globalVaultPda(U))) === EPHEMERAL_SPL_PROGRAM_ID);
+if (o.send) {
+  check("both vaults exist on L1, owned by the ephemeral token program", (await owner(l1, await broker.globalVaultPda(T))) === EPHEMERAL_SPL_PROGRAM_ID && (await owner(l1, await broker.globalVaultPda(U))) === EPHEMERAL_SPL_PROGRAM_ID);
+  // A vault is 65 bytes: its mint, its token account, its bump.
+  const records = async (mint) => {
+    const vault = await accountBytes(l1, await broker.globalVaultPda(mint));
+    const account = addressBytes(await broker.globalVaultTokenPda(mint));
+    return vault?.data.length === 65 && account.every((byte, i) => vault.data[32 + i] === byte);
+  };
+  check("each vault's token account is the vault PDA's associated one (assumption 3)", (await records(T)) && (await records(U)));
+}
 
 // --- 2. the program in rollup mode, its payer funded ------------------------------
 const payer = await broker.payerPda(program);
@@ -185,8 +223,12 @@ if (o.send) {
 }
 const payerBefore = o.send ? ((await accountBytes(er, payer))?.lamports ?? 0n) : 0n;
 await onL1("fund the local ephemeral SPL rent pool (a fresh validator has none)", [transferInstruction(admin.address, await topUpRentPoolPda(), 50_000_000)], admin);
-await onL1("first top-up of the fee payer: 0.05 SOL", [await topUp(admin.address, payer, 50_000_000n)], admin);
-if (o.send) check("the top-up reached the payer in the rollup", await until(async () => BigInt((await accountBytes(er, payer))?.lamports ?? 0) >= BigInt(payerBefore) + 50_000_000n), "a payer with only its rent cannot commit");
+const toppedUp = await onL1("first top-up of the fee payer: 0.05 SOL", [await topUp(admin.address, payer, 50_000_000n)], admin);
+if (o.send) {
+  const started = Date.now();
+  check("the top-up reached the payer in the rollup", await until(async () => (await lamportsOf(er, payer)) >= BigInt(payerBefore) + 50_000_000n), "a payer with only its rent cannot commit");
+  measure("top-up of the fee payer", `${toppedUp.ms} ms to confirm on L1, in the rollup ${since(started)} later`);
+}
 
 if (o.send) for (const wallet of [admin, agent, bob, carol, outsider]) tokens[wallet.address] = await login(wallet);
 if (o.send) check("five wallets logged in to the door with a signed challenge", Object.keys(tokens).length === 5);
@@ -208,11 +250,17 @@ const [vaultT, vaultU] = await Promise.all([broker.vaultPda(program, mandate, T)
 if (o.send) check("the vault holds the 1,000 tokens on L1", (await balance(l1, vaultT)) === 1_000n * TOKEN);
 
 // --- 4. bidders bring their dollars into the rollup ----------------------------------
+// The rollup shows a delegated eata's balance at its owner's associated token
+// account only when that account exists on mainnet as the rollup first loads
+// it: an eata delegated before its owner had one stayed invisible in the
+// rollup, and a transfer to it failed. So each bidder opens a token account
+// for the token being sold (empty) before its eata goes in.
 for (const b of [bob, carol]) {
   await onL1(`${b === bob ? "bob" : "carol"}: dollars into the rollup, and a token account there to be paid in`, [
     await broker.initializeEphemeralAta({ payer: b.address, user: b.address, mint: U }),
     await broker.depositSplTokens({ authority: b.address, user: b.address, mint: U, source: await ataPda(b.address, U), amount: 1_000n * USD }),
     await broker.delegateEphemeralAta({ payer: b.address, user: b.address, mint: U, validator }),
+    await createAtaInstruction(b.address, b.address, T),
     await broker.initializeEphemeralAta({ payer: b.address, user: b.address, mint: T }),
     await broker.delegateEphemeralAta({ payer: b.address, user: b.address, mint: T, validator }),
   ], b);
@@ -220,6 +268,8 @@ for (const b of [bob, carol]) {
 if (o.send) {
   const seen = await until(async () => (await balance(er, await ataPda(bob.address, U))) === 1_000n * USD);
   check("the rollup shows bob's 1,000 dollars at his token account (assumption 1)", seen, `L1 now ${await balance(l1, await ataPda(bob.address, U))}`);
+  const payable = await until(async () => (await balance(er, await ataPda(carol.address, T))) === 0n);
+  check("and carol's empty token account for the token, where a win is paid", payable);
 }
 
 // --- 5. list and delegate the block ----------------------------------------------------
@@ -230,6 +280,8 @@ if (o.send) {
   const listing = await decoded(l1, p.listing, broker.decodeListing);
   check("the listing holds the block in ephemeral custody", listing?.custody === broker.Custody.Ephemeral && listing?.blockQty === BLOCK);
   check("400 left the mandate's vault", (await balance(l1, vaultT)) === 600n * TOKEN);
+  check("and sit in the ephemeral token program's vault token account (assumption 3)", (await balance(l1, await broker.globalVaultTokenPda(T))) === BLOCK);
+  check("the listing's token accounts belong to its custodians, never created", (await accountBytes(l1, p.seller)) === null && (await accountBytes(l1, p.keeper)) === null);
 }
 await onL1("delegate_listing: the listing, the book and three eata accounts", [await P(broker.delegateListingPrivate, { agent: agent.address, mandate, n: 0, mint: T, usdcMint: U })], agent);
 if (o.send) {
@@ -242,9 +294,17 @@ const bid = (b, px, qty) => P(broker.placeBidPrivate, { bidder: b.address, listi
 await refused("a bid before open_auction (the book is not sealed) is refused", async () => inRollup("place_bid before the seal", [await bid(bob, 1_100_000n, 300n * TOKEN)], bob), NOT_SEALED);
 
 // --- 7. open: seal, then the reserve ------------------------------------------------------
+const payerBeforeOpen = o.send ? await lamportsOf(er, payer) : 0n;
 await inRollup(`post_ref and open_auction${crank ? " with the clearing crank" : ""}`, [await post(), await P(broker.openAuctionPrivate, { agent: agent.address, mandate, listing: p.listing, index: 0, crank })], agent, [admin]);
 if (o.send) {
-  check("the book's permission exists in the rollup", (await owner(er, await broker.permissionPda(p.book))) === broker.PERMISSION_PROGRAM_ID);
+  const permission = await accountBytes(er, await broker.permissionPda(p.book));
+  check("the book's permission exists in the rollup", permission?.owner === broker.PERMISSION_PROGRAM_ID);
+  const crankAccount = crank ? await accountBytes(er, await broker.crankPda(program, p.listing)) : null;
+  if (crank) check("the clearing crank exists in the rollup, owned by Hydra", crankAccount?.owner === broker.HYDRA_EPHEMERAL_PROGRAM_ID);
+  measure(
+    "open_auction's ephemeral rent, paid by the program's payer",
+    `${payerBeforeOpen - (await lamportsOf(er, payer))} lamports (permission ${permission?.data.length} bytes, ${permission?.lamports} lamports${crankAccount ? `; crank ${crankAccount.data.length} bytes, ${crankAccount.lamports} lamports` : ""})`,
+  );
   const book = await decoded(er, p.book, broker.decodeBook);
   check("sealed, with a reserve (read on the rollup's own port)", book?.sealed === 1 && book?.reservePx > 0n, `reserve ${book?.reservePx}`);
   for (const [who, token] of [["an outsider", tokens[outsider.address]], ["the agent that opened it", tokens[agent.address]], ["a caller with no token", null]]) {
@@ -267,18 +327,29 @@ if (o.send) {
     check(`${who} cannot read carol's bid from her transaction`, !instructions.some((ix) => ix.data && ix.data.length > 2), `${instructions.length} instructions returned`);
   }
   // Not a promise this product makes: what a watcher learns from token balances and signature lists.
-  console.log(`      observed: the escrow's balance to an outsider: ${shown(await readAs(p.escrow, tokens[outsider.address]))}`);
-  console.log(`      observed: bob's dollar account to an outsider: ${shown(await readAs(await ataPda(bob.address, U), tokens[outsider.address]))}`);
+  const amountAs = async (account, token) => {
+    const read = await readAs(account, token);
+    return read.data?.length >= 72 ? `${u64(read.data, 64)} atoms` : shown(read);
+  };
+  measure("an outsider reads the escrow's balance through the door", `${await amountAs(p.escrow, tokens[outsider.address])} (both locks: 330 + 480 dollars)`);
+  measure("a caller with no token reads it too", await amountAs(p.escrow, null));
+  measure("an outsider reads bob's dollar account", `${await amountAs(await ataPda(bob.address, U), tokens[outsider.address])} (1,000 less his 330 lock)`);
   const history = await door("getSignaturesForAddress", [bob.address], tokens[outsider.address]);
-  console.log(`      observed: bob's rollup signatures to an outsider: ${history.result ? `${history.result.length} listed` : JSON.stringify(history.error ?? null)}`);
+  measure("an outsider lists bob's rollup signatures", history.result ? `${history.result.length} listed` : JSON.stringify(history.error ?? null));
 }
 
 // --- 9. clearing: the crank, or anyone by hand -----------------------------------------------------
 const listingState = async (rpc) => decoded(rpc, p.listing, broker.decodeListing);
 if (o.send) {
+  let cleared = null;
+  if (crank) {
+    // Watched from the deadline, every 250 ms, to time the crank.
+    while (Date.now() < Number(deadline) * 1000) await wait(50);
+    cleared = await until(async () => (await listingState(er))?.status === broker.ListingStatus.Cleared, 20_000);
+    check("the Hydra crank cleared the auction at the deadline", cleared, "if not, clear is sent by hand below");
+    if (cleared) measure("the crank's clear", `seen ${(Date.now() / 1000 - Number(deadline)).toFixed(2)} s after the deadline ${new Date(Number(deadline) * 1000).toISOString()} (scheduled for 1 s after it)`);
+  }
   while (now() <= deadline + 1n) await wait(1000);
-  let cleared = crank ? await until(async () => (await listingState(er))?.status === broker.ListingStatus.Cleared, 20_000) : null;
-  if (crank) check("the Hydra crank cleared the auction at the deadline", cleared, "if not, clear is sent by hand below");
   if (!cleared) await inRollup("clear, by an outsider (it takes no signer)", [await P(broker.clear, { mandate, listing: p.listing })], outsider);
   const l = await listingState(er);
   check("carol won 400 at 1.20", l?.status === broker.ListingStatus.Cleared && l?.winner === carol.address && l?.clearPx === 1_200_000n && l?.clearQty === BLOCK);
@@ -288,6 +359,8 @@ if (o.send) {
 }
 
 // --- 10. settlement in the rollup, the listing back on L1 ---------------------------------------------
+const payerBeforeSettle = o.send ? await lamportsOf(er, payer) : 0n;
+const settledAt = Date.now();
 await inRollup("settle, by an outsider", [await P(broker.settlePrivate, { mandate, listing: p.listing, winner: carol.address, mint: T, usdcMint: U, validator })], outsider);
 await inRollup("claim_refund for bob, by an outsider (paid to bob)", [await P(broker.claimRefundPrivate, { listing: p.listing, bidder: bob.address, usdcMint: U })], outsider);
 if (o.send) {
@@ -295,8 +368,13 @@ if (o.send) {
   check("in the rollup bob has every dollar back", (await balance(er, await ataPda(bob.address, U))) === 1_000n * USD);
   const back = await until(async () => (await owner(l1, p.listing)) === program && (await listingState(l1))?.status === broker.ListingStatus.Settled);
   check("the listing is back on L1, settled (commit and undelegate)", back);
+  measure("settle to the listing back on L1", since(settledAt));
   const eatas = await until(async () => (await owner(l1, p.proceedsEata)) === EPHEMERAL_SPL_PROGRAM_ID && (await accountBytes(l1, p.proceedsEata)).data.length === 80 && u64((await accountBytes(l1, p.proceedsEata)).data, 64) === 480n * USD);
   check("the proceeds' eata holds 480 dollars on L1 (assumption 2)", eatas);
+  const blockHome = await until(async () => (await owner(l1, p.blockEata)) === EPHEMERAL_SPL_PROGRAM_ID && u64((await accountBytes(l1, p.blockEata)).data, 64) === 0n);
+  check("the block's eata is back on L1, empty: the whole block sold", blockHome);
+  measure("settle to both eatas back on L1", since(settledAt));
+  measure("settle's commit and undelegate of the listing, from the program's payer", `${payerBeforeSettle - (await lamportsOf(er, payer))} lamports in the rollup (the custodian's two undelegations are sponsored)`);
 }
 
 // --- 11. the withdrawal by hand, then its replay ------------------------------------------------------
@@ -316,8 +394,13 @@ if (o.send) {
 
 // --- 12. the book: out of the rollup, then closed ---------------------------------------------------------
 const sink = vaultU;
+const payerBeforeClose = o.send ? await lamportsOf(er, payer) : 0n;
+const closedAt = Date.now();
 await inRollup("close_book in the rollup: the book and its escrow go back", [await P(broker.closeBookPrivate, { mandate, listing: p.listing, usdcMint: U, sink, agent: agent.address, validator })], outsider);
-if (o.send) check("the book is back on L1", await until(async () => (await owner(l1, p.book)) === program));
+if (o.send) {
+  check("the book is back on L1", await until(async () => (await owner(l1, p.book)) === program && (await owner(l1, p.escrowEata)) === EPHEMERAL_SPL_PROGRAM_ID));
+  measure("close_book to the book and the escrow's eata back on L1", `${since(closedAt)}; ${payerBeforeClose - (await lamportsOf(er, payer))} lamports from the program's payer`);
+}
 await onL1("close_book on L1", [await P(broker.closeBookPrivate, { mandate, listing: p.listing, usdcMint: U, sink, agent: agent.address })], outsider);
 if (o.send) check("book and escrow are closed on L1", (await accountBytes(l1, p.book)) === null && (await accountBytes(l1, p.escrow)) === null);
 
@@ -333,10 +416,21 @@ if (swap) {
 }
 
 // --- 14. everyone takes their tokens out of the rollup ------------------------------------------------------------
+// (a) Only an eata's owner may undelegate it: the token program derives the eata from the signer.
+if (o.send) {
+  const ix = await broker.undelegateEphemeralAta({ owner: bob.address, mint: U });
+  const forged = { ...ix, accounts: [rs(outsider.address), ...ix.accounts.slice(1)] };
+  const error = await inRollup("bob's dollars undelegated by the outsider", [forged], outsider).then(() => null, (e) => String(e.message));
+  check("an undelegation signed by anyone but the eata's owner is refused", /InvalidSeeds/.test(error ?? ""), error ? error.split("\n")[0] : "it was accepted");
+}
 for (const [who, b, mint, amount] of [["carol's tokens", carol, T, BLOCK], ["carol's change", carol, U, 520n * USD], ["bob's dollars", bob, U, 1_000n * USD]]) {
   await inRollup(`${who}: back to L1`, [await broker.undelegateEphemeralAta({ owner: b.address, mint })], b);
   const eata = await broker.eataPda(b.address, mint);
-  if (o.send) await until(async () => (await owner(l1, eata)) === EPHEMERAL_SPL_PROGRAM_ID);
+  const sent = Date.now();
+  if (o.send) {
+    await until(async () => (await owner(l1, eata)) === EPHEMERAL_SPL_PROGRAM_ID && u64((await accountBytes(l1, eata)).data, 64) === amount);
+    measure(`${who}: undelegation to the eata on L1 holding it`, since(sent));
+  }
   await onL1(`${who}: withdrawn to the wallet`, [await createAtaInstruction(b.address, b.address, mint), await broker.withdrawSplTokens({ owner: b.address, mint, amount })], b);
 }
 
@@ -356,6 +450,7 @@ if (o.send) {
   const left = await Promise.all([vaultT, vaultU, p.blockT, p.proceeds, p.book, p.escrow].map((account) => accountBytes(l1, account)));
   check("no vault, token account or book of the program is left open", left.every((account) => account === null));
   const failed = results.filter((x) => !x.pass);
+  console.log(`\nmeasured (local rollup, not devnet):\n${measured.map((line) => `  ${line}`).join("\n")}`);
   console.log(`\n${results.length - failed.length} of ${results.length} checks passed`);
   process.exit(failed.length ? 1 : 0);
 }
