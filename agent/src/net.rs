@@ -56,6 +56,12 @@ pub async fn scan(
         .collect()
 }
 
+/// An account's lamports; zero when it does not exist.
+pub async fn balance(rpc: &Rpc, key: &Pubkey) -> Result<u64> {
+    let result = rpc.call("getBalance", json!([b58(key), {"commitment": "confirmed"}])).await?;
+    result["value"].as_u64().ok_or_else(|| anyhow!("getBalance: no value"))
+}
+
 /// The balance of a token account; zero when it does not exist.
 pub async fn token_balance(rpc: &Rpc, account: &Pubkey) -> Result<u64> {
     Ok(match rpc.account(account).await? {

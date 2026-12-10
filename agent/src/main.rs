@@ -11,7 +11,9 @@
 //!   Worker presents to this API); `JUPITER_API_URL`;
 //!   `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_AI_TOKEN`, `BROKER_MODEL`;
 //!   `BROKER_DB` (default `broker.sqlite`), `BROKER_API_ADDR` (default
-//!   `127.0.0.1:8790`), `BROKER_MAX_TOKENS` (default 2).
+//!   `127.0.0.1:8790`), `BROKER_MAX_TOKENS` (default 2). In rollup mode the
+//!   reporter key also keeps the program's fee payer funded in the rollup:
+//!   `PAYER_FLOOR_SOL` (default 0.02) and `PAYER_TOPUP_SOL` (default 0.05).
 //! - buyer: `BUYER_KEYPAIRS_JSON`, a JSON array of keypairs.
 //! - house: `HOUSE_KEYPAIR_JSON`, `HOUSE_INVENTORY_CAP` (token atoms),
 //!   `HOUSE_AGENT` (the agent its own mandates name).
@@ -23,7 +25,7 @@ use std::{sync::Arc, time::Duration};
 use anyhow::{anyhow, bail, Context, Result};
 use broker::state::{bid_mode, Config, CONFIG_SEED};
 use broker_agent::{
-    api::{self, Api},
+    api::{self, Api, PayerWatch},
     bidder::{Bidder, Kind},
     chain::{read, Chain},
     jupiter::Jupiter,
@@ -38,6 +40,7 @@ use feed_kit::{
     plan::{Plan, PlanKind},
     rpc::Rpc,
     solana::{find_program_address, pubkey, Keypair},
+    topup::TopUp,
 };
 
 fn env(name: &str) -> Option<String> {
@@ -81,8 +84,31 @@ async fn main() -> Result<()> {
                 (Some(id), Some(secret), Some(wallet), Some(address)) => Wallet::Privy(Privy::new(&id, &secret, &wallet, pubkey(&address)?)?),
                 _ => Wallet::Local(Keypair::from_json(&need("AGENT_KEYPAIR_JSON").context("no Privy wallet is configured")?)?),
             };
-            let reporter = match env("REPORTER_KEYPAIR_JSON") {
-                Some(json) => Some(Wallet::Local(Keypair::from_json(&json)?)),
+            let reporter_key = env("REPORTER_KEYPAIR_JSON").map(|json| Keypair::from_json(&json)).transpose()?;
+            let reporter = reporter_key.clone().map(Wallet::Local);
+            // Rollup mode: the program's fee payer pays every commit, and one
+            // left with only its rent cannot commit at all. The reporter's key
+            // tops it up from mainnet whenever it falls under the floor.
+            let payer = match chain.validator {
+                Some(_) => {
+                    let sol = |name: &str, default: f64| -> Result<f64> {
+                        Ok(env(name).map(|v| v.parse::<f64>()).transpose().with_context(|| format!("{name} is an amount of SOL"))?.unwrap_or(default))
+                    };
+                    let (floor, amount) = (sol("PAYER_FLOOR_SOL", 0.02)?, sol("PAYER_TOPUP_SOL", 0.05)?);
+                    match &reporter_key {
+                        Some(key) => {
+                            let (tee, l1_url) = (need("TEE_RPC_URL")?, need("L1_RPC_URL")?);
+                            let job = TopUp::new(&tee, &l1_url, &l1_url, key.clone(), chain.payer(), "broker fee payer".into(), floor, amount)?;
+                            tokio::spawn(Arc::new(job).run(Duration::from_secs(60)));
+                        }
+                        None => tracing::warn!("rollup mode without REPORTER_KEYPAIR_JSON: nothing tops up the program's fee payer"),
+                    }
+                    Some(PayerWatch {
+                        rollup: rollup.clone(),
+                        address: chain.payer(),
+                        floor: (floor * 1e9) as u64,
+                    })
+                }
                 None => None,
             };
             let token = need("WORKER_SERVICE_TOKEN")?;
@@ -111,6 +137,7 @@ async fn main() -> Result<()> {
                 l1: l1.clone(),
                 usdc_mint: config.usdc_mint,
                 reveal_secs,
+                payer,
             });
             let address: std::net::SocketAddr = env("BROKER_API_ADDR").unwrap_or_else(|| "127.0.0.1:8790".into()).parse()?;
             tokio::spawn(async move {
