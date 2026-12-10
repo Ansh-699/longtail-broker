@@ -39,6 +39,8 @@ MUTANTS = [
     ("clear: the reserve is ignored", "auction.rs", "best_bid(&b.entries, b.reserve_px)\n    };", "best_bid(&b.entries, 0)\n    };"),
     ("clear: a cancelled or expired mandate still sells", "auction.rs", "let ended = m.status == mandate_status::CANCELLED || now >= m.expiry;", "let ended = false;"),
     ("clear: before the deadline", "auction.rs", "if !ended && now < l.reveal_until {", "if false {"),
+    ("clear: every clear is the crank's quiet one", "auction.rs", "let quiet = data.u8().is_ok_and(|flag| flag == QUIET);", "let quiet = true;"),
+    ("clear: the quiet one is never quiet", "auction.rs", "let quiet = data.u8().is_ok_and(|flag| flag == QUIET);", "let quiet = false;"),
     ("clear: the winner may be filled beyond the block", "auction.rs", "l.clear_qty = entry.qty.min(l.block_qty);", "l.clear_qty = entry.qty;"),
     ("clear: the latest bid wins a tie", "auction.rs", "if best.is_none_or(|b| entry.px > entries[b].px) {", "if best.is_none_or(|b| entry.px >= entries[b].px) {"),
     ("bid: below the minimum price or quantity", "auction.rs", "        if px < l.min_px || qty < l.min_bid_qty {\n            return Err(Error::BelowMinimum.into());\n        }\n        Entry {", "        Entry {"),

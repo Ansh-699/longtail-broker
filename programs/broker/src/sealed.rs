@@ -315,8 +315,11 @@ pub fn open_auction(
     };
     let clock = Clock::get()?;
     let wait = clear_at.saturating_sub(clock.unix_timestamp).max(0) as u64;
-    // Exactly what Hydra will send: `clear` over the mandate, the listing
-    // and the book. No signer, and neither the crank nor the cranker.
+    // Exactly what Hydra will send: the quiet `clear` over the mandate, the
+    // listing and the book. No signer, and neither the crank nor the
+    // cranker. Quiet, because a run that fails is retried and ten failures
+    // park the crank: its runs after the one that clears, or one that comes
+    // early, end Ok with nothing done.
     let metas = [
         crank::SchedMeta::readonly(mandate.address().to_bytes()),
         crank::SchedMeta::writable(listing_key),
@@ -341,7 +344,7 @@ pub fn open_auction(
         crank::ScheduledIx {
             program_id: program_id.to_bytes(),
             metas: &metas,
-            data: &[opcode::CLEAR],
+            data: &[opcode::CLEAR, crate::auction::QUIET],
         },
         &[Signer::from(&payer_seeds)],
     )

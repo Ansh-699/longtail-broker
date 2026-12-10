@@ -4,7 +4,7 @@
 #![allow(dead_code, unused_imports)]
 
 pub use broker::{
-    auction::{best_bid, commitment, cost, min_bid_qty},
+    auction::{best_bid, commitment, cost, min_bid_qty, QUIET},
     opcode::*,
     reference::{dump_out, dump_px},
     slice::meets_min,

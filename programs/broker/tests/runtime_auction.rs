@@ -749,6 +749,42 @@ fn clear_refusals() {
     assert_err(world.bid(&bob, &l, PX, 100 * TOKEN), Error::AuctionClosed);
 }
 
+#[test]
+fn the_cranks_quiet_clear_does_nothing_when_nothing_is_due() {
+    let (mut world, _owner, m, l) = auction();
+    let quiet = |world: &World, flag: u8| {
+        let mut ix = world.clear_ix(&m, &l);
+        ix.data.push(flag);
+        ix
+    };
+    let bob = world.wallet(21, 0, 1_000 * USD);
+    world.bid(&bob, &l, 1_100_000, 300 * TOKEN).unwrap();
+    to_clearing(&mut world, &l);
+    // Early: the quiet form ends Ok and the auction is still open; the plain
+    // form and any other flag are refused.
+    world.advance(-1);
+    let before = world.env.data(&l);
+    world.env.send_payer(quiet(&world, QUIET)).expect("a quiet clear before the deadline");
+    assert_eq!(world.env.data(&l), before, "nothing changed");
+    assert_eq!(world.listing_state(&l).status, listing_status::OPEN);
+    assert_err(world.env.send_payer(quiet(&world, 0)), Error::AuctionOpen);
+    assert_err(world.clear(&m, &l), Error::AuctionOpen);
+    // Due: the quiet form clears like the plain one.
+    world.advance(MINUTE);
+    world.env.send_payer(quiet(&world, QUIET)).expect("a quiet clear at the deadline");
+    let cleared = world.listing_state(&l);
+    assert_eq!((cleared.status, cleared.winner), (listing_status::CLEARED, bob.pubkey().to_bytes()));
+    // Cleared: the later runs end Ok and change nothing; the plain form is refused.
+    let before = world.env.data(&l);
+    world.env.send_payer(quiet(&world, QUIET)).expect("a quiet clear after clearing");
+    assert_eq!(world.env.data(&l), before);
+    assert_err(world.clear(&m, &l), Error::AuctionClosed);
+    // The account checks are not quiet.
+    let mut crossed = quiet(&world, QUIET);
+    crossed.accounts[0] = r(SYSTEM);
+    assert!(world.env.send_payer(crossed).is_err());
+}
+
 /// An auction with bob (300 at 1.10) and carol (400 at 1.20), cleared.
 fn cleared() -> (World, Address, Address, Keypair, Keypair) {
     let (mut world, _owner, m, l) = auction();

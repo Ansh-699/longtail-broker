@@ -548,8 +548,9 @@ fn opening_seals_the_book_before_the_reserve_and_schedules_the_clearing_crank() 
         ]
     );
 
-    // The crank: `clear` over the mandate, the listing and the book, five
-    // tries two seconds apart from one second after the deadline, no signer.
+    // The crank: the quiet `clear` over the mandate, the listing and the
+    // book, five tries two seconds apart from one second after the
+    // deadline, no signer.
     let cranks = recorded_calls(&meta, &HYDRA);
     assert_eq!(cranks.len(), 1);
     let metas = [
@@ -568,7 +569,7 @@ fn opening_seals_the_book_before_the_reserve_and_schedules_the_clearing_crank() 
         scheduled: &[crank::ScheduledIx {
             program_id: ID.to_bytes(),
             metas: &metas,
-            data: &[CLEAR],
+            data: &[CLEAR, broker::auction::QUIET],
         }],
     };
     let mut expected = [0u8; crank::SCHEDULE_DATA_MAX];

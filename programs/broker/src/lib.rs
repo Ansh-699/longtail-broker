@@ -100,7 +100,7 @@ pub fn process_instruction(
         POST_REF => reference::post_ref(program_id, accounts, data),
         OPEN_AUCTION => auction::open_auction(program_id, accounts, data),
         PLACE_BID => auction::place_bid(program_id, accounts, data),
-        CLEAR => auction::clear(program_id, accounts),
+        CLEAR => auction::clear(program_id, accounts, data),
         SETTLE => auction::settle(program_id, accounts),
         CLAIM_REFUND => auction::claim_refund(program_id, accounts, data),
         WITHDRAW_LISTING => listing::withdraw_listing(program_id, accounts),

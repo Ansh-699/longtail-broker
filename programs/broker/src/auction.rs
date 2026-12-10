@@ -288,17 +288,29 @@ pub fn reveal_bid(program_id: &Address, accounts: &[AccountView], data: &mut Rea
     Ok(())
 }
 
+/// `clear`'s one data byte in the form Hydra's crank sends: nothing to do is
+/// not an error.
+pub const QUIET: u8 = 1;
+
 /// 11 `clear` (rollup; anyone, normally the crank): `[mandate, listing (w),
-/// book (w)]`.
+/// book (w)]`, data empty or `[QUIET]`.
 ///
 /// From the deadline (the end of the reveal window for commit-and-reveal):
 /// the best bid at or above the reserve wins `min(its quantity, the block)`
 /// at its own price. A mandate that was cancelled, at any time, or that
 /// expired, clears as unsold whatever the bids were.
-pub fn clear(program_id: &Address, accounts: &[AccountView]) -> ProgramResult {
+///
+/// Too early, or already cleared, is `AuctionOpen` or `AuctionClosed`, except
+/// in the quiet form, which ends `Ok` and changes nothing. The crank sends
+/// that form: Hydra retries a run that fails and parks the crank after ten
+/// failures in a row, and on the local rollup the runs after the one that
+/// cleared all failed with `AuctionClosed` until it parked the crank.
+pub fn clear(program_id: &Address, accounts: &[AccountView], data: &mut Reader) -> ProgramResult {
     let [mandate, listing, book, ..] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
+    let quiet = data.u8().is_ok_and(|flag| flag == QUIET);
+    let not_due = |error: Error| if quiet { Ok(()) } else { Err(error.into()) };
     let m = load_mandate(mandate, program_id)?;
     let l = load_listing_mut(listing, program_id)?;
     let b = load_book_mut(book, program_id)?;
@@ -306,12 +318,12 @@ pub fn clear(program_id: &Address, accounts: &[AccountView]) -> ProgramResult {
         return Err(KitError::InvalidAccount.into());
     }
     if l.status != listing_status::OPEN {
-        return Err(Error::AuctionClosed.into());
+        return not_due(Error::AuctionClosed);
     }
     let now = now()?;
     let ended = m.status == mandate_status::CANCELLED || now >= m.expiry;
     if !ended && now < l.reveal_until {
-        return Err(Error::AuctionOpen.into());
+        return not_due(Error::AuctionOpen);
     }
     let winner = if ended {
         None
