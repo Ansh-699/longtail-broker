@@ -101,6 +101,12 @@ function measure(what, value) {
   console.log(`      measured: ${what}: ${value}`);
 }
 const since = (started) => `${Date.now() - started} ms`;
+/** Compute units a rollup transaction used, read on the rollup's own port. */
+async function unitsOf(sent) {
+  if (!sent) return "unknown";
+  const tx = await er.getTransaction(sent.signature, { encoding: "json", maxSupportedTransactionVersion: 0, commitment: "confirmed" }).send().catch(() => null);
+  return tx?.meta?.computeUnitsConsumed ?? "unknown";
+}
 const safely = (f) => {
   try {
     return f();
@@ -275,6 +281,8 @@ if (o.send) {
 // --- 5. list and delegate the block ----------------------------------------------------
 const p = await broker.privateAccounts(program, mandate, 0, T, U);
 const deadline = now() + AUCTION_SECONDS + 30n;
+const agentAtStart = o.send ? (await l1.getBalance(agent.address, { commitment: "confirmed" }).send()).value : 0n;
+const agentNow = async () => (await l1.getBalance(agent.address, { commitment: "confirmed" }).send()).value;
 await onL1("list_block: 400 tokens in ephemeral custody", [await P(broker.listBlockPrivate, { agent: agent.address, mandate, n: 0, mint: T, usdcMint: U, blockQty: BLOCK, deadline })], agent);
 if (o.send) {
   const listing = await decoded(l1, p.listing, broker.decodeListing);
@@ -283,8 +291,11 @@ if (o.send) {
   check("and sit in the ephemeral token program's vault token account (assumption 3)", (await balance(l1, await broker.globalVaultTokenPda(T))) === BLOCK);
   check("the listing's token accounts belong to its custodians, never created", (await accountBytes(l1, p.seller)) === null && (await accountBytes(l1, p.keeper)) === null);
 }
+const agentListed = o.send ? await agentNow() : 0n;
+if (o.send) measure("list_block, from the agent on L1", `${agentAtStart - agentListed} lamports (the listing, the book, three token accounts and three eatas, and the fee)`);
 await onL1("delegate_listing: the listing, the book and three eata accounts", [await P(broker.delegateListingPrivate, { agent: agent.address, mandate, n: 0, mint: T, usdcMint: U })], agent);
 if (o.send) {
+  measure("delegate_listing, from the agent on L1", `${agentListed - (await agentNow())} lamports (five accounts delegated, and the fee)`);
   check("listing and book are delegated on L1", (await owner(l1, p.listing)) === DELEGATION_PROGRAM_ID && (await owner(l1, p.book)) === DELEGATION_PROGRAM_ID);
   check("the rollup shows the block at the listing's token account (assumption 1)", await until(async () => (await balance(er, p.blockT)) === BLOCK));
 }
@@ -295,7 +306,7 @@ await refused("a bid before open_auction (the book is not sealed) is refused", a
 
 // --- 7. open: seal, then the reserve ------------------------------------------------------
 const payerBeforeOpen = o.send ? await lamportsOf(er, payer) : 0n;
-await inRollup(`post_ref and open_auction${crank ? " with the clearing crank" : ""}`, [await post(), await P(broker.openAuctionPrivate, { agent: agent.address, mandate, listing: p.listing, index: 0, crank })], agent, [admin]);
+const opened = await inRollup(`post_ref and open_auction${crank ? " with the clearing crank" : ""}`, [await post(), await P(broker.openAuctionPrivate, { agent: agent.address, mandate, listing: p.listing, index: 0, crank })], agent, [admin]);
 if (o.send) {
   const permission = await accountBytes(er, await broker.permissionPda(p.book));
   check("the book's permission exists in the rollup", permission?.owner === broker.PERMISSION_PROGRAM_ID);
@@ -305,6 +316,7 @@ if (o.send) {
     "open_auction's ephemeral rent, paid by the program's payer",
     `${payerBeforeOpen - (await lamportsOf(er, payer))} lamports (permission ${permission?.data.length} bytes, ${permission?.lamports} lamports${crankAccount ? `; crank ${crankAccount.data.length} bytes, ${crankAccount.lamports} lamports` : ""})`,
   );
+  measure("post_ref and open_auction, compute units", await unitsOf(opened));
   const book = await decoded(er, p.book, broker.decodeBook);
   check("sealed, with a reserve (read on the rollup's own port)", book?.sealed === 1 && book?.reservePx > 0n, `reserve ${book?.reservePx}`);
   for (const [who, token] of [["an outsider", tokens[outsider.address]], ["the agent that opened it", tokens[agent.address]], ["a caller with no token", null]]) {
@@ -361,7 +373,7 @@ if (o.send) {
 // --- 10. settlement in the rollup, the listing back on L1 ---------------------------------------------
 const payerBeforeSettle = o.send ? await lamportsOf(er, payer) : 0n;
 const settledAt = Date.now();
-await inRollup("settle, by an outsider", [await P(broker.settlePrivate, { mandate, listing: p.listing, winner: carol.address, mint: T, usdcMint: U, validator })], outsider);
+const settled = await inRollup("settle, by an outsider", [await P(broker.settlePrivate, { mandate, listing: p.listing, winner: carol.address, mint: T, usdcMint: U, validator })], outsider);
 await inRollup("claim_refund for bob, by an outsider (paid to bob)", [await P(broker.claimRefundPrivate, { listing: p.listing, bidder: bob.address, usdcMint: U })], outsider);
 if (o.send) {
   check("in the rollup carol holds 400 tokens and 520 dollars", (await balance(er, await ataPda(carol.address, T))) === BLOCK && (await balance(er, await ataPda(carol.address, U))) === 520n * USD);
@@ -369,6 +381,7 @@ if (o.send) {
   const back = await until(async () => (await owner(l1, p.listing)) === program && (await listingState(l1))?.status === broker.ListingStatus.Settled);
   check("the listing is back on L1, settled (commit and undelegate)", back);
   measure("settle to the listing back on L1", since(settledAt));
+  measure("settle, compute units (three transfers, two undelegations, the commit)", await unitsOf(settled));
   const eatas = await until(async () => (await owner(l1, p.proceedsEata)) === EPHEMERAL_SPL_PROGRAM_ID && (await accountBytes(l1, p.proceedsEata)).data.length === 80 && u64((await accountBytes(l1, p.proceedsEata)).data, 64) === 480n * USD);
   check("the proceeds' eata holds 480 dollars on L1 (assumption 2)", eatas);
   const blockHome = await until(async () => (await owner(l1, p.blockEata)) === EPHEMERAL_SPL_PROGRAM_ID && u64((await accountBytes(l1, p.blockEata)).data, 64) === 0n);
@@ -396,12 +409,16 @@ if (o.send) {
 const sink = vaultU;
 const payerBeforeClose = o.send ? await lamportsOf(er, payer) : 0n;
 const closedAt = Date.now();
-await inRollup("close_book in the rollup: the book and its escrow go back", [await P(broker.closeBookPrivate, { mandate, listing: p.listing, usdcMint: U, sink, agent: agent.address, validator })], outsider);
+const released = await inRollup("close_book in the rollup: the book and its escrow go back", [await P(broker.closeBookPrivate, { mandate, listing: p.listing, usdcMint: U, sink, agent: agent.address, validator })], outsider);
 if (o.send) {
   check("the book is back on L1", await until(async () => (await owner(l1, p.book)) === program && (await owner(l1, p.escrowEata)) === EPHEMERAL_SPL_PROGRAM_ID));
-  measure("close_book to the book and the escrow's eata back on L1", `${since(closedAt)}; ${payerBeforeClose - (await lamportsOf(er, payer))} lamports from the program's payer`);
+  measure("close_book to the book and the escrow's eata back on L1", `${since(closedAt)}; ${payerBeforeClose - (await lamportsOf(er, payer))} lamports from the program's payer; ${await unitsOf(released)} compute units`);
 }
 await onL1("close_book on L1", [await P(broker.closeBookPrivate, { mandate, listing: p.listing, usdcMint: U, sink, agent: agent.address })], outsider);
+if (o.send) {
+  const eatas = await Promise.all([p.blockEata, p.proceedsEata, p.escrowEata].map((eata) => lamportsOf(l1, eata)));
+  measure("the agent's net cost on L1 for the listing, once withdrawn and its book closed", `${agentAtStart - (await agentNow())} lamports, of which ${eatas.reduce((a, b) => a + b, 0n)} sit in the three eatas left behind (${eatas.join(", ")})`);
+}
 if (o.send) check("book and escrow are closed on L1", (await accountBytes(l1, p.book)) === null && (await accountBytes(l1, p.escrow)) === null);
 
 // --- 13. a slice through the mock venue ----------------------------------------------------------------------
