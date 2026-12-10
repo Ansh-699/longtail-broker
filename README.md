@@ -23,16 +23,16 @@ Nothing has touched devnet or mainnet: there are no deploy keys. "Verified" mean
 | Claim | How it was checked |
 | --- | --- |
 | The program builds for SBF, with and without the private-rollup feature | `pnpm build:program`, and the `per` build below (cargo-build-sbf 4.5.0, platform-tools v1.57; Equinox pins 4.1.0 and v1.54, not tried here) |
-| Every instruction works and refuses what it should, in local mode | `REQUIRE_REAL_DLP=1 cargo test -p broker --features runtime-tests`: **103 passed** (39 auction, 17 mandate, 15 slice, 15 rollup, 1 property, 2 fixture, 14 unit) |
+| Every instruction works and refuses what it should, in local mode | `REQUIRE_REAL_DLP=1 cargo test -p broker --features runtime-tests`: **104 passed** (39 auction, 17 mandate, 16 slice, 15 rollup, 1 property, 2 fixture, 14 unit) |
 | Rollup mode is well formed, against the **real** delegation program | 3 of the 15 `runtime_rollup` tests delegate the payer, a listing and a book with the real binary (from MagicBlock's validator package; `REQUIRE_REAL_DLP=1` fails rather than skips without it). Commits and the follow-up action go to rollup-kit's mock Magic program and are byte-compared with the official crate |
-| **The private path runs**: sealing, the clearing crank, ephemeral token custody | `runtime_sealed.rs` against the `per` build: **9 passed**. Listing in ephemeral custody (the associated token program really runs), delegation of the listing, the book and three eata accounts (once against the real delegation program), the seal before the reserve, the Hydra crank or none, a bid refused on an unsealed book, settlement, refunds, the withdrawal from the eata accounts, the book's two-step close, a relist. The permission program, Hydra and the ephemeral token program are **recorders**: every call they receive is compared with the official crate's encoding, and nothing they would do is shown |
-| The local suites hold for the `per` build | `SBF_OUT_DIR=$PWD/target/deploy-per REQUIRE_REAL_DLP=1 cargo test -p broker --features runtime-tests,per`: **95 passed** |
+| **The private path runs**: sealing, the clearing crank, ephemeral token custody | `runtime_sealed.rs` against the `per` build: **13 passed**. Listing in ephemeral custody (the associated token program really runs), delegation of the listing, the book and three eata accounts (once against the real delegation program), the seal before the reserve, the Hydra crank or none, a bid refused on an unsealed book, settlement, refunds, the withdrawal from the eata accounts, the book's two-step close, a relist, and the refusal of any token account, eata or mint that is not the listing's or the book's own wherever the payer, the mandate or the listing signs for it (one test sends `withdraw_listing`, `settle` and `close_book` with every account in turn replaced by 28 others). The permission program, Hydra and the ephemeral token program are **recorders**: every call they receive is compared with the official crate's encoding, and nothing they would do is shown |
+| The local suites hold for the `per` build | `SBF_OUT_DIR=$PWD/target/deploy-per REQUIRE_REAL_DLP=1 cargo test -p broker --features runtime-tests,per`: **100 passed** |
 | The money adds up over random histories | `runtime_property`: 8 seeded walks of 500 steps (direct and commit-and-reveal bids, hostile callers, a dishonest swap venue); tokens and USDC accounted to the atom after every step |
-| The program's rules are tested, not just present | `python3 scripts/mutate.py`: **59 of 59** one-rule mutations of the default build (drop a check, widen a comparison, round the other way), each built for SBF and run against the suites, make a test fail. `python3 scripts/mutate.py --per`: **14 of 14** mutations of the private path; its first run left one alive and a test was added |
+| The program's rules are tested, not just present | `python3 scripts/mutate.py`: **60 of 60** one-rule mutations of the default build (drop a check, widen a comparison, round the other way), each built for SBF and run against the suites, make a test fail. `python3 scripts/mutate.py --per`: **19 of 19** mutations of the private path (its first run left one alive and a test was added; 5 more cover the account checks added in review) |
 | The TypeScript client matches the program byte for byte, SPL and private path | `pnpm test`: the client rebuilds one accepted instruction of every opcode (`fixtures/broker.json`) and every private-path instruction and ephemeral-token call the `per` build made (`fixtures/private.json`); both fixtures fail their Rust test when stale |
-| The client, the Worker and the web view-model | `pnpm test`: **58 passed**, 3 skipped (the Worker's live tests) |
+| The client, the Worker and the web view-model | `pnpm test`: **59 passed**, 3 skipped (the Worker's live tests) |
 | CoinGecko's shapes are the ones the code reads | Live, with the key: `cargo test --test live -- --ignored` in `agent/` (**2 passed**) and `COINGECKO_LIVE=1 pnpm vitest run worker/test/live.test.ts` (**3 passed**), about 25 calls in all. They found two real faults, fixed (see "How CoinGecko API is used") |
-| The agent's rules, form validation, log, report, measurement, polling plan, top-up status and instruction builders | `cargo test` in `agent/`: **74 passed**; `cargo clippy --all-targets -- -D warnings` clean |
+| The agent's rules, form validation, log, report, measurement, polling plan, top-up status and instruction builders | `cargo test` in `agent/`: **75 passed**; `cargo clippy --all-targets -- -D warnings` clean |
 | The app builds, serves and attributes CoinGecko | `next build` and `next start` against the fixture server; `bash scripts/smoke-web.sh`: **7 of 7** routes with the right status and both attribution links. `web/features/attribution.test.ts` fails if a page that shows CoinGecko data lacks them |
 | No key in the client bundle | the grep in "Verification": no server secret's name, no CoinGecko host or header, no key-shaped value |
 | A whole mandate on a local validator, local mode | `node scripts/devnet-e2e.mjs ... --send` on solana-test-validator: 26 transactions through the client, **11 of 11** checks, every balance to the atom; on the same ledger `cargo test --test local_validator -- --ignored` in `agent/`: 1 passed. `node scripts/agents-e2e.mjs` on a fresh ledger: the agent binary and two buyer processes ran a mandate unattended against made-up market data, **13 of 13** (listed, opened, cleared, settled, withdrawn, book closed, two slices, the log and the report). Its first run on this round's code failed: the seller refused to start because its polling plan was over the paid plan's monthly calls; fixed by refreshing the pool list every five minutes |
@@ -73,10 +73,10 @@ cargo build-sbf --manifest-path programs/broker/Cargo.toml --features bpf-entryp
 cp target/deploy/mock_swap.so target/deploy-per/
 
 # Tests
-REQUIRE_REAL_DLP=1 cargo test -p broker --features runtime-tests                                              # 103
-SBF_OUT_DIR=$PWD/target/deploy-per REQUIRE_REAL_DLP=1 cargo test -p broker --features runtime-tests,per        # 95
-pnpm test && pnpm typecheck                                                                                   # 58, 3 skipped
-(cd agent && cargo test && cargo clippy --all-targets -- -D warnings)                                         # 74
+REQUIRE_REAL_DLP=1 cargo test -p broker --features runtime-tests                                              # 104
+SBF_OUT_DIR=$PWD/target/deploy-per REQUIRE_REAL_DLP=1 cargo test -p broker --features runtime-tests,per        # 100
+pnpm test && pnpm typecheck                                                                                   # 59, 3 skipped
+(cd agent && cargo test && cargo clippy --all-targets -- -D warnings)                                         # 75
 (cd web && pnpm typecheck)
 ```
 
@@ -175,8 +175,8 @@ MagicBlock: delegation of the payer, the listing and its book; an ephemeral acco
 The commands behind "What is verified", beyond the test commands in "Setup":
 
 ```sh
-python3 scripts/mutate.py            # default build: 59 of 59 killed (about ten minutes)
-python3 scripts/mutate.py --per      # the private path: 14 of 14 killed
+python3 scripts/mutate.py            # default build: 60 of 60 killed (about ten minutes)
+python3 scripts/mutate.py --per      # the private path: 19 of 19 killed
 pnpm check:secrets                   # no key material in the tree
 # live CoinGecko checks, with a key in the environment of one command:
 (cd agent && cargo test --test live -- --ignored)
