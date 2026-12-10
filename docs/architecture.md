@@ -4,9 +4,10 @@
 Browser (Next.js, Privy embedded wallet) --> mainnet: create / cancel / close mandate
 Rust agent --Privy wallet (policy: this program only)--> mainnet: list_block, delegate_listing, slice_swap
            --> rollup: post_ref, open_auction, settle     SQLite decision log     language model (words only)
+           --> mainnet: top-up of the program's fee payer (rollup mode)       GET /status
 Buyer agents and the house (local keys) --> rollup: place_bid, reveal_bid, claim_refund
-Crank (private rollup) or anyone --> clear
-Worker --> CoinGecko (holds the key); parse, decisions and report proxied to the agent
+Hydra crank (private rollup, optional) or anyone --> clear
+Worker --> CoinGecko onchain endpoints (holds the key); parse, decisions and report proxied to the agent
 ```
 
 ## Accounts
@@ -20,8 +21,9 @@ Prices are USDC atoms per 1e9 token atoms (`PX_SCALE`). Sizes are asserted at co
 | `Mandate` | `"mandate", owner, id u64` | 256 | mainnet, never delegated |
 | vaults | `"vault", mandate, mint` | token accounts | mainnet |
 | `Listing` | `"listing", mandate, n u32` | 224 | delegated for the auction |
-| `Book` | `"book", listing` | 1,664 | delegated; sealed in the private rollup |
-| block, proceeds, escrow | `"block"` / `"proceeds"` / `"escrow"`, listing | token accounts | with the listing (SPL custody) |
+| `Book` | `"book", listing` | 1,664 | delegated; sealed in the private rollup (`sealed` = 1) |
+| block, proceeds, escrow (SPL custody) | `"block"` / `"proceeds"` / `"escrow"`, listing | token accounts | with the listing |
+| block, proceeds, escrow (ephemeral custody) | associated token accounts of the listing, the listing, the book | token accounts backed by eata accounts of the ephemeral SPL token program | mainnet, delegated through their eata |
 | `RefBoard` | `"ref"` | 1,424 | rollup only (ephemeral) |
 
 `Mandate.status`: Open, Listed, Working, Cancelled, Closed. `Listing.status`: Open, Cleared, Unsold, Settled.
@@ -34,16 +36,16 @@ Prices are USDC atoms per 1e9 token atoms (`PX_SCALE`). Sizes are asserted at co
 | 2 | `create_mandate` | mainnet | owner | `min_px > 0`, expiry within 30 days, classic SPL mints, not paused |
 | 3 | `cancel_mandate` | mainnet | owner | always available, also when paused |
 | 4 | `close_mandate` | mainnet | owner; anyone after expiry | no block out; pays only the owner's associated token accounts |
-| 5 | `list_block` | mainnet | agent | Open or Working, before expiry, block within what is left, auction can clear before expiry and within 24 h |
-| 6 | `delegate_listing` | mainnet | agent | auction not opened; a check only in local mode |
+| 5 | `list_block` | mainnet | agent | Open or Working, before expiry, block within what is left, auction can clear before expiry and within 24 h. Ephemeral custody: the three accounts are the canonical associated accounts, the eata accounts are created and the block deposited |
+| 6 | `delegate_listing` | mainnet | agent | auction not opened; a check only in local mode. Ephemeral custody also delegates the three eata accounts |
 | 7, 8 | `init_ref`, `post_ref` | rollup | reporter | the kit's `check_post` with 5% confidence and a move cap; a slot changes token only when stale |
-| 9 | `open_auction` | rollup | agent | reference at most 120 s old; reserve `max(min_px, dump_px(block))` |
-| 10 | `place_bid` | rollup | bidder | before the deadline, one bid each, at or above `min_px` and a sixteenth of the block; locks the full cost |
+| 9 | `open_auction` | rollup | agent | reference at most 120 s old; reserve `max(min_px, dump_px(block))`. Private rollup: seals the book first, in the same instruction, and optionally schedules `clear` on a Hydra crank |
+| 10 | `place_bid` | rollup | bidder | a private listing's book must be sealed (`NotSealed`); before the deadline, one bid each, at or above `min_px` and a sixteenth of the block; locks the full cost |
 | 17 | `reveal_bid` | rollup | anyone with the opening | commit-and-reveal only, between the deadline and the end of the reveal window; hash, minimums and lock must fit |
-| 11 | `clear` | rollup | anyone | from the deadline (or reveal end); cancelled or expired mandates clear unsold |
-| 12 | `settle` | rollup | anyone | pays only the winner's own accounts; commits and undelegates with action 14; repeatable after 60 s if the commit did not land |
+| 11 | `clear` | rollup | anyone (no signer) | from the deadline (or reveal end); cancelled or expired mandates clear unsold |
+| 12 | `settle` | rollup | anyone | pays only the winner's own accounts; commits and undelegates (with action 14 in SPL custody; ephemeral custody also sends the two eata accounts back and schedules no action); repeatable after 60 s if the commit did not land |
 | 13 | `claim_refund` | rollup | anyone | after clearing; paid to the bidder |
-| 14 | `withdraw_listing` | mainnet | anyone, or the action | settled or unsold; idempotent |
+| 14 | `withdraw_listing` | mainnet | anyone, or the action | settled or unsold; idempotent. Ephemeral custody first withdraws the eata balances |
 | 15 | `slice_swap` | mainnet | agent | Working, before expiry, within `max_slice_qty` and what is left, gap respected, the configured swap program; vaults checked afterwards |
 | 16 | `close_book` | rollup then mainnet | anyone | cleared and empty |
 
@@ -59,16 +61,25 @@ Invariant, tested after every step of the property test: `vault + block out + so
 
 ## Modes and custody
 
-`Config.validator` all zeros is **local mode**: no MagicBlock call, the reference board is an ordinary account, one ledger runs every instruction. This is what LiteSVM runs and what works today.
+`Config.validator` all zeros is **local mode**: no MagicBlock call, the reference board is an ordinary account, one ledger runs every instruction. LiteSVM runs it, and a local validator has run whole mandates in it.
 
-**Rollup mode** delegates the payer, each listing and its book; the reference board is an ephemeral account; `settle` and `close_book` schedule commits.
+**Rollup mode** delegates the payer, each listing and its book; the reference board is an ephemeral account; `settle` and `close_book` schedule commits. A delegated payer holding only its rent cannot commit, so it is topped up from mainnet before the first commit (`scripts/init.mjs`) and whenever it runs low (the agent's top-up job).
 
-Token custody is one small module (`listing.rs`, `custody`) with two implementations:
+Token custody is decided once per listing, in `list_block`:
 
-* **SPL**: token accounts at the program's own PDAs. Used in local mode and in every test.
-* **Ephemeral** (`sealed.rs`, cargo feature `per`): ephemeral token accounts that can enter the private rollup, with the book sealed by a permission with no members and `clear` scheduled on a Hydra crank. Compiles; has never run. Its header lists every assumption the devnet spike has to prove.
+* **SPL**: token accounts at the program's own PDAs. Local mode, and any build without the `per` feature. In a real rollup this cannot work: the rollup writes only delegated accounts, and these are not.
+* **Ephemeral** (`sealed.rs`, a `per` build in rollup mode): the listing's and the book's associated token accounts, backed by eata accounts of MagicBlock's ephemeral SPL token program, delegated with the listing. The book is sealed by a permission with no members before the reserve is written, and `place_bid` refuses an unsealed book. `runtime_sealed.rs` runs all of it in LiteSVM with recorders at the permission program, Hydra and the ephemeral token program; `scripts/local-e2e.mjs` is written to run it on a local private rollup and has not run.
 
-Bids likewise: `bid_mode::DIRECT` for a book only the program reads, `bid_mode::COMMIT_REVEAL` for a ledger everyone reads. If the private rollup fails its spike the product still works, with commit and reveal on an ordinary rollup or on mainnet.
+Bids likewise: `bid_mode::DIRECT` for a sealed book, `bid_mode::COMMIT_REVEAL` for a ledger everyone reads. Direct bids on a public ledger are a test configuration: everything in the book is readable there.
+
+### What the private rollup hides, and what it does not
+
+| | Hidden from other wallets | Shown by |
+| --- | --- | --- |
+| The reserve and every bid (price, quantity) in the book | yes, by the seal (spike 2 showed a sealed account is answered as missing to every wallet) | `runtime_sealed.rs` (the seal call); `local-e2e.mjs` checks it through the door |
+| A bid's instruction data | yes: `getTransaction` returns no instructions to another caller (spike 2) | `local-e2e.mjs` |
+| That a wallet sent a transaction, and when | **no**: a wallet's rollup signatures are listed to others | spike 2; the app never claims who bid is hidden |
+| Token balances (the escrow, a bidder's dollar account) | not by Broker: they are ordinary accounts in the rollup. A bid's lock is its exact cost, so a watcher of balances learns `px * qty` | `local-e2e.mjs` prints what it sees, as an observation. The ephemeral token program has its own permission instructions (`CreateEphemeralAtaPermission`); Broker does not use them yet |
 
 ## Trust boundaries
 
@@ -77,36 +88,41 @@ Bids likewise: `bid_mode::DIRECT` for a book only the program reads, `bid_mode::
 | Owner | create, cancel at any time, close | |
 | Agent key | list a block, open the auction, slice through the allowed program | sell below `min_px`, exceed `max_slice_qty` or the gap, act after expiry or cancel, send funds anywhere but the vaults |
 | Swap program (the configured one) | move the vaults during a slice as the mandate | leave with more than the slice, pay less than the minimum, keep a delegate or authority on a vault |
-| Reporter | post reference values inside the caps | touch funds. A wrong reference can only set the reserve too low (never below `min_px`) or too high (the block goes unsold and slices follow) |
-| Bidder | bid, reveal, claim its refund | probe the reserve (a bid below it is accepted and simply loses), take another's refund |
+| Reporter | post reference values inside the caps; top up the fee payer | touch funds. A wrong reference can only set the reserve too low (never below `min_px`) or too high (the block goes unsold and slices follow) |
+| Bidder | bid, reveal, claim its refund | probe the reserve (a bid below it is accepted and simply loses), take another's refund, bid before the book is sealed in the private rollup |
 | Anyone | clear at the deadline, settle, withdraw, refund others, close an empty book | redirect any payment: destinations are derived from the accounts, not passed in |
 | Language model | suggest a form, an auction length and wording | set any number without a rule checking it, or sign anything |
 | Admin | pause new exposure, change reporter, swap program, bid mode | stop cancels, clearing, settlement, refunds or payouts; change the validator or the USDC mint |
 
 ## The agent
 
-`seller::decide` is a pure function from what the chain says to one next step; `runner.rs` executes it. `rules.rs` holds every number the agent chooses. `llm.rs` puts the model behind a trait with three guarded uses: `validate` on the parsed form, `choose_preset` on the auction length, `grounded` on every reason (a number the rules did not use sends the text back to the rule's own sentence). `log.rs` is the decision log. `privy.rs` refuses to request a signature for anything but this program and the compute budget, and refuses to send bytes that are not the message it built.
+`seller::decide` is a pure function from what the chain says to one next step; `runner.rs` executes it. `rules.rs` holds every number the agent chooses: slices, presets, and at most three auctions per mandate (an auction that sold nothing is run again while one fits before the expiry). `llm.rs` puts the model behind a trait with three guarded uses. `log.rs` is the decision log. `privy.rs` refuses to request a signature for anything but this program and the compute budget. `api.rs` serves the Worker (token required) and `GET /status` (the mode and, in rollup mode, the fee payer's rollup balance against its floor).
 
-Slices need a swap venue that takes the mandate's vaults. `jupiter.rs` rewrites Jupiter's swap instruction (built for a wallet's associated token accounts) to use the vaults, and refuses a route that needs any signature other than the mandate's. Unproven until mainnet.
+Measuring a token (`depth.rs`, live-tested): the token's pool list names the pools (it carries no composition, whatever the query says); `pools/multi` with `include_composition` gives both sides of the ten largest; the five deepest by dollars are seen as one constant-product pool at the pools' own price (weighted by their dollars), with the dollar side as depth. The reference posted is that price, with the pools' disagreement as its confidence.
+
+Slices need a swap venue that takes the mandate's vaults. `jupiter.rs` rewrites Jupiter's swap instruction to use the vaults and refuses a route that needs any signature other than the mandate's. Unproven until mainnet.
+
+The agent drives local mode and SPL custody. It does not drive the private path (ephemeral custody, door login): `scripts/local-e2e.mjs` does, with the client's private builders.
 
 ## What has run where
 
-| | LiteSVM | local validator | devnet, rollup, mainnet |
-| --- | --- | --- | --- |
-| Program, local mode | every instruction, refusals, property test | a whole mandate, twice (client script; agent binary) | no |
-| Program, rollup mode | delegation against the real delegation program; commits against a mock Magic program | no | no |
-| Program, `per` build | compiles; local suites pass | no | no |
-| TypeScript client | byte-for-byte fixture | 26 transactions | no |
-| Agent: seller and buyers | pure rules and builders | unattended run with made-up market data | no |
-| Agent: house, rollup mode, real CoinGecko, Jupiter, Privy, Workers AI | pure parts only | no | no |
-| Worker | handler tests with the outside world injected | no | not deployed |
-| Web app | view-model and transaction tests; type check | no | no |
+| | LiteSVM | local validator | live API | devnet, rollup, mainnet |
+| --- | --- | --- | --- | --- |
+| Program, local mode | every instruction, refusals, property test, 59 mutants | whole mandates (client script; agent binary), 9 Dec | | no |
+| Program, rollup mode, SPL custody | delegation against the real delegation program; commits against a mock Magic program | no | | no |
+| Program, `per` build, private path | listing, delegation, seal, crank, bids, settlement, withdrawal and close against recorders; 14 mutants | no | | no |
+| TypeScript client | byte-for-byte fixtures, SPL and private path | 26 transactions, 9 Dec | | no |
+| Agent: seller and buyers | pure rules and builders | unattended run with made-up market data, 9 Dec | measurement and trades on BONK's pools | no |
+| Agent: house, rollup mode, Jupiter, Privy, Workers AI | pure parts only | no | | no |
+| Worker | handler tests with the outside world injected | | token, pools, chart through the handler | not deployed |
+| Web app | view-model tests; attribution check | built, served, every route fetched, screenshots (fixture data) | | not deployed |
 
 ## Open
 
-1. Spike 2 (sealed account and tokens in the private rollup). Until it passes: local mode or an ordinary rollup, commit and reveal.
-2. Whether a post-undelegation action runs as encoded here (`kit_gaps.rs`), and what funds its escrow.
-3. Jupiter through a program-signed route with vault accounts.
-4. Privy server wallet policies on the plan in use; owner-keyed wallets need an authorization signature that is not built.
-5. Whether CoinGecko accepts reference values in rollup accounts and a 24 hour decision log for hackathon entries.
-6. `close_mandate` and `settle` need the recipient's associated token accounts to exist; the app creates the owner's, bidders create their own.
+1. The private path on a real rollup: `scripts/local-e2e.mjs` (local) and then the TEE endpoint. Until then the working configuration is local mode with commit and reveal.
+2. The ephemeral token program's behaviour assumed in `sealed.rs`: balances shown at associated accounts in the rollup, undelegation writing them back, the vault's token account being its associated account.
+3. Hiding token balances in the private rollup (eata permissions), or locking a round amount per bid.
+4. Jupiter through a program-signed route with vault accounts.
+5. Privy server wallet policies on the plan in use; owner-keyed wallets need an authorization signature that is not built.
+6. Whether CoinGecko accepts reference values in rollup accounts and a 24 hour decision log for hackathon entries.
+7. `close_mandate` and `settle` need the recipient's associated token accounts to exist; the app creates the owner's, bidders create their own.
