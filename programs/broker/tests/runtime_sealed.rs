@@ -948,6 +948,195 @@ fn withdrawal_reads_the_listings_own_mints() {
     assert_eq!(recorded_calls(&meta, &ESPL).len(), 1, "the proceeds' eata is paid out");
 }
 
+/// What the ephemeral token program was asked to do, as `(eata, user_ata,
+/// amount)`: the amount for a withdrawal, zero for an undelegation.
+fn espl_effects(meta: &TransactionMetadata) -> Vec<(Address, Address, u64)> {
+    recorded_calls(meta, &ESPL)
+        .iter()
+        .map(|call| match call.data[0] {
+            d if d == spl::EphemeralSplDiscriminator::WithdrawSplTokens as u8 => (
+                call.accounts[0].address,
+                call.accounts[4].address,
+                u64::from_le_bytes(call.data[1..9].try_into().unwrap()),
+            ),
+            d if d == spl::EphemeralSplDiscriminator::UndelegateEphemeralAta as u8 => {
+                assert_eq!(call.accounts[0].address, payer_pda(), "only the payer signs an undelegation");
+                (call.accounts[2].address, call.accounts[1].address, 0)
+            }
+            other => panic!("unexpected call {other} to the ephemeral token program"),
+        })
+        .collect()
+}
+
+/// A sale of 300 of the 400 tokens, settled in the rollup, the listing
+/// back on mainnet and its eata accounts holding the rest of the block and
+/// the payment, as the ephemeral token program would leave them.
+fn sold_and_home(world: &mut World) -> (Address, Custody) {
+    let (_owner, m, c) = delegated(world);
+    let open = open_ix(world, &m, &c, false);
+    send_agent(world, open).unwrap();
+    let carol = world.wallet(22, 0, 1_000 * USD);
+    world.env.mint_to(&MINT, &carol.pubkey(), 0);
+    world.env.send(bid_ix(world, &carol.pubkey(), &c, 1_200_000, 300 * TOKEN), &[&carol]).unwrap();
+    world.env.set_time(world.listing_state(&c.listing).deadline);
+    world.clear(&m, &c.listing).unwrap();
+    world.env.send_payer(settle_ix(world, &m, &c, &carol.pubkey())).unwrap();
+    world.env.leave_rollup(&[c.listing]);
+    let n = 0u32.to_le_bytes();
+    world.env.mock_undelegate(&c.listing, &[LISTING_SEED, m.as_ref(), &n]).unwrap();
+    install_eata(world, &c.listing, &MINT, 100 * TOKEN);
+    install_eata(world, &c.listing, &USDC, 360 * USD);
+    (m, c)
+}
+
+/// Every account a stranger might put in any slot: the listing's, the
+/// book's, the mandate's and the ephemeral token program's own accounts,
+/// a stranger's, and an empty eata of the listing for a mint of nobody's.
+const JUNK: Address = Address::new_from_array([66; 32]);
+
+fn suspects(world: &mut World, m: &Address, c: &Custody) -> Vec<Address> {
+    let junk = JUNK;
+    world.env.create_mint(junk, 6);
+    install_eata(world, &c.listing, &junk, 0);
+    let stranger = world.wallet(70, 1, 1).pubkey();
+    install_eata(world, &stranger, &MINT, 0);
+    let (gv_t, gv_usdc) = (global_vault(&MINT), global_vault(&USDC));
+    vec![
+        *m,
+        c.listing,
+        c.book,
+        vault(m, &MINT),
+        vault(m, &USDC),
+        c.block_t,
+        c.proceeds,
+        c.escrow,
+        world.agent.pubkey(),
+        payer_pda(),
+        config(),
+        MINT,
+        USDC,
+        junk,
+        TOKEN_PROGRAM,
+        ESPL,
+        eata(&c.listing, &MINT),
+        eata(&c.listing, &USDC),
+        eata(&c.book, &USDC),
+        eata(&c.listing, &junk),
+        eata(&stranger, &MINT),
+        gv_t,
+        world.env.ata(&gv_t, &MINT),
+        gv_usdc,
+        world.env.ata(&gv_usdc, &USDC),
+        stranger,
+        world.env.ata(&stranger, &MINT),
+        world.env.ata(&stranger, &USDC),
+    ]
+}
+
+/// One world to sweep: the instruction as an honest caller sends it, the
+/// suspects, and what it honestly asks of the ephemeral token program.
+type Fresh = (World, Instruction, Vec<Address>, Vec<(Address, Address, u64)>);
+
+/// Sends `good` with each slot in turn holding each suspect. A substitute
+/// the program takes must have exactly the honest effect on the ephemeral
+/// token program; the world is then rebuilt and the sweep moves on to the
+/// next slot (a slot that takes one substitute is one the program does not
+/// read). Returns the slots that took a substitute.
+fn sweep(mut fresh: impl FnMut() -> Fresh) -> std::collections::BTreeSet<usize> {
+    let (mut world, good, pool, honest) = fresh();
+    let mut loose = std::collections::BTreeSet::new();
+    for index in 0..good.accounts.len() {
+        for suspect in &pool {
+            if *suspect == good.accounts[index].pubkey {
+                continue;
+            }
+            let mut bad = good.clone();
+            bad.accounts[index].pubkey = *suspect;
+            if let Ok(meta) = world.env.send_payer(bad) {
+                assert_eq!(espl_effects(&meta), honest, "slot {index} took {suspect}");
+                loose.insert(index);
+                world = fresh().0;
+                break;
+            }
+        }
+    }
+    let meta = world.env.send_payer(good).expect("the honest call");
+    assert_eq!(espl_effects(&meta), honest);
+    loose
+}
+
+fn fresh_withdraw() -> Fresh {
+    let mut world = private_world(false).unwrap();
+    let (m, c) = sold_and_home(&mut world);
+    let pool = suspects(&mut world, &m, &c);
+    let good = withdraw_ix(&world, &m, &c);
+    let honest = vec![(eata(&c.listing, &MINT), c.block_t, 100 * TOKEN), (eata(&c.listing, &USDC), c.proceeds, 360 * USD)];
+    (world, good, pool, honest)
+}
+
+/// The three permissionless instructions that move or release the
+/// listing's balances in ephemeral custody, swept one account at a time:
+/// whatever a stranger puts in one slot, the balances go nowhere but where
+/// the honest call sends them. The slots that take anything are the ones
+/// the instruction has no use for, and the ephemeral token program's own
+/// vaults, which are its to check. `withdraw_listing` derives the eata it
+/// reads from the mint beside it, so there a stranger changes the two
+/// together: that pair is swept too.
+#[test]
+fn no_one_account_swap_sends_the_listings_balances_elsewhere() {
+    let withdraw = sweep(fresh_withdraw);
+    // The two global vaults and their token accounts.
+    assert_eq!(withdraw.into_iter().collect::<Vec<_>>(), [12, 13, 15, 16]);
+    let (mut world, good, _, honest) = fresh_withdraw();
+    let listing = good.accounts[1].pubkey;
+    for (mint_slot, eata_slot) in [(9, 11), (10, 14)] {
+        for other in [MINT, USDC, JUNK] {
+            if other == good.accounts[mint_slot].pubkey {
+                continue;
+            }
+            let mut bad = good.clone();
+            bad.accounts[mint_slot].pubkey = other;
+            bad.accounts[eata_slot].pubkey = eata(&listing, &other);
+            if let Ok(meta) = world.env.send_payer(bad) {
+                assert_eq!(espl_effects(&meta), honest, "slots {mint_slot} and {eata_slot} took {other} and its eata");
+                world = fresh_withdraw().0;
+            }
+        }
+    }
+
+    let settle = sweep(|| {
+        let mut world = private_world(false).unwrap();
+        let (_owner, m, c) = delegated(&mut world);
+        let open = open_ix(&world, &m, &c, false);
+        send_agent(&mut world, open).unwrap();
+        world.env.set_time(world.listing_state(&c.listing).deadline);
+        world.clear(&m, &c.listing).unwrap();
+        let pool = suspects(&mut world, &m, &c);
+        let good = settle_ix(&world, &m, &c, &SYSTEM);
+        let honest = vec![(eata(&c.listing, &MINT), c.block_t, 0), (eata(&c.listing, &USDC), c.proceeds, 0)];
+        (world, good, pool, honest)
+    });
+    // Unsold: the book, the escrow, the winner's two accounts and the token
+    // program are not read.
+    assert_eq!(settle.into_iter().collect::<Vec<_>>(), [4, 7, 8, 9, 10]);
+
+    let close = sweep(|| {
+        let mut world = private_world(false).unwrap();
+        let (_owner, m, c) = delegated(&mut world);
+        let open = open_ix(&world, &m, &c, false);
+        send_agent(&mut world, open).unwrap();
+        world.env.set_time(world.listing_state(&c.listing).deadline);
+        world.clear(&m, &c.listing).unwrap();
+        let pool = suspects(&mut world, &m, &c);
+        let good = close_book_ix(&world, &m, &c, true);
+        let honest = vec![(eata(&c.book, &USDC), c.escrow, 0)];
+        (world, good, pool, honest)
+    });
+    // In the rollup the mandate, the sink, the agent and the token program
+    // are not read: they are for the second call, on mainnet.
+    assert_eq!(close.into_iter().collect::<Vec<_>>(), [2, 6, 7, 8]);
+}
+
 // --- the client fixture ------------------------------------------------
 //
 // `clients/broker/test/private.test.ts` rebuilds, byte for byte, every
