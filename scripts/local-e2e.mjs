@@ -334,7 +334,7 @@ if (swap) {
 
 // --- 14. everyone takes their tokens out of the rollup ------------------------------------------------------------
 for (const [who, b, mint, amount] of [["carol's tokens", carol, T, BLOCK], ["carol's change", carol, U, 520n * USD], ["bob's dollars", bob, U, 1_000n * USD]]) {
-  await inRollup(`${who}: back to L1`, [await broker.undelegateEphemeralAta({ payer: b.address, user: b.address, mint })], b);
+  await inRollup(`${who}: back to L1`, [await broker.undelegateEphemeralAta({ owner: b.address, mint })], b);
   const eata = await broker.eataPda(b.address, mint);
   if (o.send) await until(async () => (await owner(l1, eata)) === EPHEMERAL_SPL_PROGRAM_ID);
   await onL1(`${who}: withdrawn to the wallet`, [await createAtaInstruction(b.address, b.address, mint), await broker.withdrawSplTokens({ payer: b.address, user: b.address, mint, amount })], b);

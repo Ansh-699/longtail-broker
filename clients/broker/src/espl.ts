@@ -92,12 +92,15 @@ export async function delegateEphemeralAta(a: { payer: Address; user: Address; m
   return instruction(EPHEMERAL_SPL_PROGRAM_ID, data, [ws(a.payer), w(eata), r(EPHEMERAL_SPL_PROGRAM_ID), w(buffer), w(record), w(metadata), r(DELEGATION_PROGRAM_ID), r(SYSTEM_PROGRAM_ID)]);
 }
 
-/** Sent in the rollup: writes the balance at `user`'s associated account back to its eata on mainnet. */
-export async function undelegateEphemeralAta(a: { payer: Address; user: Address; mint: Address }): Promise<Instruction> {
+/**
+ * Sent in the rollup: writes the balance at `owner`'s associated account back to its eata on mainnet.
+ * Only the owner may sign: the program derives the eata from the signer (seen on the local rollup).
+ */
+export async function undelegateEphemeralAta(a: { owner: Address; mint: Address }): Promise<Instruction> {
   return instruction(EPHEMERAL_SPL_PROGRAM_ID, new Data(Espl.UNDELEGATE_EPHEMERAL_ATA), [
-    rs(a.payer),
-    w(await ataPda(a.user, a.mint)),
-    r(await eataPda(a.user, a.mint)),
+    rs(a.owner),
+    w(await ataPda(a.owner, a.mint)),
+    r(await eataPda(a.owner, a.mint)),
     w(MAGIC_CONTEXT_ID),
     r(MAGIC_PROGRAM_ID),
   ]);

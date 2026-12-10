@@ -425,10 +425,12 @@ pub fn settle(program_id: &Address, accounts: &[AccountView]) -> ProgramResult {
         // mainnet needs more accounts than an action carries, so it is not
         // scheduled here: see `sealed.rs`.
         let (mint, usdc) = (Address::new_from_array(m.mint), Address::new_from_array(state.usdc_mint));
+        let (n, lb) = (l.n.to_le_bytes(), [l.bump]);
+        let listing_seeds = seeds!(LISTING_SEED, &mandate_key, &n, &lb);
         let rest = crate::sealed::release_custody(
-            payer,
-            &payer_signer,
-            &[(block_t, listing.address(), &mint), (proceeds, listing.address(), &usdc)],
+            listing,
+            &Signer::from(&listing_seeds),
+            &[(block_t, &mint), (proceeds, &usdc)],
             rest,
         )?;
         return Commit::parse(rest, payer, &state.validator)?.commit_and_undelegate(
@@ -546,7 +548,9 @@ pub fn close_book(program_id: &Address, accounts: &[AccountView]) -> ProgramResu
         #[cfg(feature = "per")]
         let rest = if load_listing(listing, program_id, true)?.custody == custody_kind::EPHEMERAL {
             let usdc = Address::new_from_array(state.usdc_mint);
-            crate::sealed::release_custody(payer, &payer_signer, &[(escrow, book.address(), &usdc)], rest)?
+            let (listing_key, bb) = (b.listing, [b.bump]);
+            let book_seeds = seeds!(BOOK_SEED, &listing_key, &bb);
+            crate::sealed::release_custody(book, &Signer::from(&book_seeds), &[(escrow, &usdc)], rest)?
         } else {
             rest
         };

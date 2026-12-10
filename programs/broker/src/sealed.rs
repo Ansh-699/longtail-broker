@@ -352,17 +352,23 @@ pub fn open_auction(
 }
 
 /// Sends token accounts back to mainnet (rollup): each of `accounts` is
-/// `(token account, its owner, its mint)`. Before the commit tail:
-/// `[espl_program]`, then the `eata` of each account in order. Returns the
-/// commit tail, whose Magic accounts it also uses.
+/// `(token account, its mint)`, all of them `owner`'s, and `owner` signs
+/// with `owner_signer`. Before the commit tail: `[espl_program]`, then the
+/// `eata` of each account in order. Returns the commit tail, whose Magic
+/// accounts it also uses.
 ///
-/// The payer signs, and anyone may send the instructions that come here, so
-/// each account must be `owner`'s associated account and each `eata` its
-/// own: nobody chooses what is undelegated in the listing's name.
+/// Only the eata's owner may undelegate it: the deployed token program
+/// derives the eata from its signer and refused the program's payer on the
+/// local rollup (`require_eq_keys!(&derived_pda, ephemeral_ata_info.address())
+/// failed, undelegate_ephemeral_ata.rs:55`). So the listing signs for the
+/// block and the proceeds, the book for the escrow. Anyone may send the
+/// instructions that come here, so each account must be `owner`'s
+/// associated account and each `eata` its own: nobody chooses what is
+/// undelegated in the listing's name.
 pub fn release_custody<'a>(
-    payer: &AccountView,
-    payer_signer: &Signer,
-    accounts: &[(&AccountView, &Address, &Address)],
+    owner: &AccountView,
+    owner_signer: &Signer,
+    accounts: &[(&AccountView, &Address)],
     rest: &'a [AccountView],
 ) -> Result<&'a [AccountView], ProgramError> {
     let (head, tail) = rest
@@ -372,19 +378,20 @@ pub fn release_custody<'a>(
     let [magic_context, _fee_vault, magic_program, ..] = tail else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
-    for (&(account, owner, mint), eata) in accounts.iter().zip(&head[1..]) {
-        if *account.address() != token::canonical(&owner.to_bytes(), &mint.to_bytes()) {
+    let owner_key = owner.address().to_bytes();
+    for (&(account, mint), eata) in accounts.iter().zip(&head[1..]) {
+        if *account.address() != token::canonical(&owner_key, &mint.to_bytes()) {
             return Err(KitError::InvalidAccount.into());
         }
-        check_eata(eata, owner, mint)?;
+        check_eata(eata, owner.address(), mint)?;
         spl::UndelegateEphemeralAta {
-            payer,
+            payer: owner,
             user_ata: account,
             eata,
             magic_context,
             magic_program,
         }
-        .invoke_signed(core::slice::from_ref(payer_signer))?;
+        .invoke_signed(core::slice::from_ref(owner_signer))?;
     }
     Ok(tail)
 }

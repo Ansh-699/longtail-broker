@@ -656,7 +656,9 @@ fn the_whole_private_sale_from_listing_to_closed_book() {
         assert_eq!(
             seen(call),
             [
-                (payer_pda(), true, false),
+                // The eata's owner signs: the deployed token program refused
+                // the program's payer on the local rollup.
+                (c.listing, true, false),
                 (user_ata, false, true),
                 (e, false, false),
                 (MAGIC_CONTEXT, false, true),
@@ -754,6 +756,7 @@ fn the_whole_private_sale_from_listing_to_closed_book() {
     let released = recorded_calls(&meta, &ESPL);
     assert_eq!(released.len(), 1);
     assert_eq!(released[0].data, [spl::EphemeralSplDiscriminator::UndelegateEphemeralAta as u8]);
+    assert_eq!((released[0].accounts[0].address, released[0].accounts[0].is_signer), (c.book, true), "the book signs for its escrow");
     assert_eq!(released[0].accounts[1].address, c.escrow);
     assert_eq!(released[0].accounts[2].address, eata(&c.book, &USDC));
     let commits = magic_calls(&meta);
@@ -817,8 +820,8 @@ fn an_unsold_private_listing_comes_home_and_can_be_listed_again() {
     assert_eq!(world.mandate_state(&m).status, mandate_status::LISTED);
 }
 
-/// `settle` and the first `close_book` have the program's payer sign the
-/// undelegation of token accounts in the listing's and the book's name, and
+/// `settle` and the first `close_book` have the listing and the book sign the
+/// undelegation of their own token accounts, and
 /// anyone may send both. Only the listing's own associated accounts and
 /// their own eata accounts may be handed over: with a stranger's in their
 /// place, the real ones would stay in the rollup once the listing has left
@@ -951,20 +954,22 @@ fn withdrawal_reads_the_listings_own_mints() {
     assert_eq!(recorded_calls(&meta, &ESPL).len(), 1, "the proceeds' eata is paid out");
 }
 
-/// What the ephemeral token program was asked to do, as `(eata, user_ata,
-/// amount)`: the amount for a withdrawal, zero for an undelegation.
-fn espl_effects(meta: &TransactionMetadata) -> Vec<(Address, Address, u64)> {
+/// What the ephemeral token program was asked to do, as `(signer, eata,
+/// token account, amount)`: the amount for a withdrawal, zero for an
+/// undelegation.
+fn espl_effects(meta: &TransactionMetadata) -> Vec<(Address, Address, Address, u64)> {
     recorded_calls(meta, &ESPL)
         .iter()
         .map(|call| match call.data[0] {
             d if d == spl::EphemeralSplDiscriminator::WithdrawSplTokens as u8 => (
+                call.accounts[5].address,
                 call.accounts[0].address,
                 call.accounts[4].address,
                 u64::from_le_bytes(call.data[1..9].try_into().unwrap()),
             ),
             d if d == spl::EphemeralSplDiscriminator::UndelegateEphemeralAta as u8 => {
-                assert_eq!(call.accounts[0].address, payer_pda(), "only the payer signs an undelegation");
-                (call.accounts[2].address, call.accounts[1].address, 0)
+                assert!(call.accounts[0].is_signer, "the eata's owner signs an undelegation");
+                (call.accounts[0].address, call.accounts[2].address, call.accounts[1].address, 0)
             }
             other => panic!("unexpected call {other} to the ephemeral token program"),
         })
@@ -1038,7 +1043,7 @@ fn suspects(world: &mut World, m: &Address, c: &Custody) -> Vec<Address> {
 
 /// One world to sweep: the instruction as an honest caller sends it, the
 /// suspects, and what it honestly asks of the ephemeral token program.
-type Fresh = (World, Instruction, Vec<Address>, Vec<(Address, Address, u64)>);
+type Fresh = (World, Instruction, Vec<Address>, Vec<(Address, Address, Address, u64)>);
 
 /// Sends `good` with each slot in turn holding each suspect. A substitute
 /// the program takes must have exactly the honest effect on the ephemeral
@@ -1073,7 +1078,10 @@ fn fresh_withdraw() -> Fresh {
     let (m, c) = sold_and_home(&mut world);
     let pool = suspects(&mut world, &m, &c);
     let good = withdraw_ix(&world, &m, &c);
-    let honest = vec![(eata(&c.listing, &MINT), c.block_t, 100 * TOKEN), (eata(&c.listing, &USDC), c.proceeds, 360 * USD)];
+    let honest = vec![
+        (c.listing, eata(&c.listing, &MINT), c.block_t, 100 * TOKEN),
+        (c.listing, eata(&c.listing, &USDC), c.proceeds, 360 * USD),
+    ];
     (world, good, pool, honest)
 }
 
@@ -1116,7 +1124,7 @@ fn no_one_account_swap_sends_the_listings_balances_elsewhere() {
         world.clear(&m, &c.listing).unwrap();
         let pool = suspects(&mut world, &m, &c);
         let good = settle_ix(&world, &m, &c, &SYSTEM);
-        let honest = vec![(eata(&c.listing, &MINT), c.block_t, 0), (eata(&c.listing, &USDC), c.proceeds, 0)];
+        let honest = vec![(c.listing, eata(&c.listing, &MINT), c.block_t, 0), (c.listing, eata(&c.listing, &USDC), c.proceeds, 0)];
         (world, good, pool, honest)
     });
     // Unsold: the book, the escrow, the winner's two accounts and the token
@@ -1132,7 +1140,7 @@ fn no_one_account_swap_sends_the_listings_balances_elsewhere() {
         world.clear(&m, &c.listing).unwrap();
         let pool = suspects(&mut world, &m, &c);
         let good = close_book_ix(&world, &m, &c, true);
-        let honest = vec![(eata(&c.book, &USDC), c.escrow, 0)];
+        let honest = vec![(c.book, eata(&c.book, &USDC), c.escrow, 0)];
         (world, good, pool, honest)
     });
     // In the rollup the mandate, the sink, the agent and the token program
@@ -1250,7 +1258,7 @@ fn record_private_sale() -> String {
 
     let meta = world.env.send_payer(settle_ix(&world, &m, &c, &carol.pubkey())).unwrap();
     tape.ix(&world, "settlePrivate", &with(&[("mandate", q(m)), ("listing", q(c.listing)), ("winner", q(carol.pubkey())), ("validator", q(validator))]));
-    let undelegate = |user: Address, mint: Address| ("undelegateEphemeralAta", vec![("payer", q(payer_pda())), ("user", q(user)), ("mint", q(mint))]);
+    let undelegate = |owner: Address, mint: Address| ("undelegateEphemeralAta", vec![("owner", q(owner)), ("mint", q(mint))]);
     tape.espl(&meta, &[undelegate(c.listing, MINT), undelegate(c.listing, USDC)]);
     world.env.send_payer(refund_ix(&world, &c, &bob.pubkey())).unwrap();
     tape.ix(&world, "claimRefundPrivate", &[("listing", q(c.listing)), ("bidder", q(bob.pubkey())), ("usdcMint", q(USDC))]);
