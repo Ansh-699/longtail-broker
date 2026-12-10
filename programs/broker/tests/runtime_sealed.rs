@@ -275,6 +275,9 @@ fn withdraw_ix(world: &World, mandate: &Address, c: &Custody) -> Instruction {
 }
 
 fn close_book_ix(world: &World, mandate: &Address, c: &Custody, in_rollup: bool) -> Instruction {
+    // In the rollup the sink and the agent are not used and go read-only:
+    // the local rollup refused a writable sink it does not hold.
+    let mainnet: fn(Address) -> AccountMeta = if in_rollup { r } else { w };
     let mut accounts = vec![
         r(config()),
         w(payer_pda()),
@@ -282,8 +285,8 @@ fn close_book_ix(world: &World, mandate: &Address, c: &Custody, in_rollup: bool)
         r(c.listing),
         w(c.book),
         w(c.escrow),
-        w(vault(mandate, &USDC)),
-        w(world.agent.pubkey()),
+        mainnet(vault(mandate, &USDC)),
+        mainnet(world.agent.pubkey()),
         r(TOKEN_PROGRAM),
         r(c.keeper),
     ];

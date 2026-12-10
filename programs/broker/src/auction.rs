@@ -548,7 +548,11 @@ pub fn claim_refund(
 /// (w), escrow (w), sink (w), agent (w), token_program]`, then in ephemeral
 /// custody `[book_custodian]`, then for a delegated book that is still in
 /// the rollup `[espl_program, escrow_eata]` (ephemeral custody only) and
-/// `[magic_context (w), fee_vault (w), magic_program]`.
+/// `[magic_context (w), fee_vault (w), magic_program]`. The call in the
+/// rollup does not use the sink or the agent: send them read-only there,
+/// because the rollup refuses a transaction that leaves a writable account
+/// it does not hold changed, and refused a writable sink on the local
+/// rollup ("Immutable account ... has been modified").
 ///
 /// For a cleared book with no bid left. A delegated book takes two calls:
 /// the first, in the rollup, schedules the commit that hands the book back

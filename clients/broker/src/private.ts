@@ -238,12 +238,17 @@ export async function withdrawListingPrivate(program: Address, a: { mandate: Add
  * 16 `close_book` in ephemeral custody (anyone). With `validator`: the first
  * call, in the rollup, which sends the escrow's eata and the book back.
  * Without: the second, on mainnet, which closes them.
+ *
+ * In the rollup the sink and the agent are not used and go read-only: the
+ * local rollup refused the call with the sink, a mainnet account it does
+ * not hold, writable ("Immutable account ... has been modified").
  */
 export async function closeBookPrivate(program: Address, a: { mandate: Address; listing: Address; usdcMint: Address; sink: Address; agent: Address; validator?: Address | null }): Promise<Instruction> {
   const book = await bookPda(program, a.listing);
   const keeper = await custodianPda(program, book);
   const [config, payer, escrow] = await Promise.all([configPda(program), payerPda(program), ataPda(keeper, a.usdcMint)]);
-  const accounts = [r(config), w(payer), r(a.mandate), r(a.listing), w(book), w(escrow), w(a.sink), w(a.agent), r(TOKEN_PROGRAM_ID), r(keeper)];
+  const mainnet = a.validator ? r : w;
+  const accounts = [r(config), w(payer), r(a.mandate), r(a.listing), w(book), w(escrow), mainnet(a.sink), mainnet(a.agent), r(TOKEN_PROGRAM_ID), r(keeper)];
   if (a.validator) accounts.push(r(EPHEMERAL_SPL_PROGRAM_ID), r(await eataPda(keeper, a.usdcMint)), ...(await commitTail(a.validator)));
   return instruction(program, new Data(Opcode.CLOSE_BOOK), accounts);
 }
