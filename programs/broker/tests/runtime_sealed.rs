@@ -813,3 +813,165 @@ fn an_unsold_private_listing_comes_home_and_can_be_listed_again() {
     assert_eq!(world.listing_state(&again.listing).block_qty, 1_000 * TOKEN);
     assert_eq!(world.mandate_state(&m).status, mandate_status::LISTED);
 }
+
+// --- the client fixture ------------------------------------------------
+//
+// `clients/broker/test/private.test.ts` rebuilds, byte for byte, every
+// private-path instruction the program accepted below and every call it
+// made to the ephemeral token program, from the arguments recorded with
+// each. `GENERATE_FIXTURES=1` rewrites `clients/broker/fixtures/private.json`;
+// without it the test fails when the committed file is stale.
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A JSON string; 64-bit integers are written this way too.
+fn q(value: impl std::fmt::Display) -> String {
+    format!("\"{value}\"")
+}
+
+fn obj(pairs: &[(&str, String)]) -> String {
+    let pairs: Vec<String> = pairs.iter().map(|(k, v)| format!("\"{k}\": {v}")).collect();
+    format!("{{{}}}", pairs.join(", "))
+}
+
+fn entry(name: &str, args: &[(&str, String)], data: &[u8], accounts: Vec<(Address, bool, bool)>) -> String {
+    let accounts: Vec<String> = accounts
+        .iter()
+        .map(|(address, signer, writable)| format!("[\"{address}\", {signer}, {writable}]"))
+        .collect();
+    format!(
+        "    {{\"name\": \"{name}\", \"args\": {}, \"data\": \"{}\", \"accounts\": [{}]}}",
+        obj(args),
+        hex(data),
+        accounts.join(", ")
+    )
+}
+
+#[derive(Default)]
+struct Tape {
+    instructions: Vec<String>,
+    espl: Vec<String>,
+}
+
+impl Tape {
+    /// The last instruction the world sent to the program.
+    fn ix(&mut self, world: &World, name: &str, args: &[(&str, String)]) {
+        let ix = world.env.sent.last().expect("an instruction was sent");
+        let accounts = ix.accounts.iter().map(|m| (m.pubkey, m.is_signer, m.is_writable)).collect();
+        self.instructions.push(entry(name, args, &ix.data, accounts));
+    }
+
+    /// Every call `meta` made to the ephemeral token program, in order, with
+    /// what the client's builder is given to rebuild each.
+    fn espl(&mut self, meta: &TransactionMetadata, calls: &[(&str, Vec<(&str, String)>)]) {
+        let recorded = recorded_calls(meta, &ESPL);
+        assert_eq!(recorded.len(), calls.len(), "one name per recorded call");
+        for (call, (name, args)) in recorded.iter().zip(calls) {
+            self.espl.push(entry(name, args, &call.data, seen(call)));
+        }
+    }
+}
+
+fn record_private_sale() -> String {
+    let mut world = private_world(false).unwrap();
+    let mut tape = Tape::default();
+    let agent = world.agent.pubkey();
+    let (_owner, m) = world.owner_with_mandate(11, Terms::default());
+    let c = custody(&world, &m, 0);
+    let deadline = world.now() + 5 * MINUTE;
+    let validator = Address::new_from_array(VALIDATOR);
+    let base = [("mint", q(MINT)), ("usdcMint", q(USDC))];
+    let with = |more: &[(&'static str, String)]| -> Vec<(&'static str, String)> { more.iter().cloned().chain(base.iter().cloned()).collect() };
+
+    let ix = list_ix(&world, &m, BLOCK, deadline);
+    let meta = send_agent(&mut world, ix).unwrap();
+    tape.ix(&world, "listBlockPrivate", &with(&[("agent", q(agent)), ("mandate", q(m)), ("n", "0".into()), ("blockQty", q(BLOCK)), ("deadline", q(deadline))]));
+    let init = |user: Address, mint: Address| ("initializeEphemeralAta", vec![("payer", q(agent)), ("user", q(user)), ("mint", q(mint))]);
+    tape.espl(
+        &meta,
+        &[
+            init(c.listing, MINT),
+            init(c.listing, USDC),
+            init(c.book, USDC),
+            ("depositSplTokens", vec![("authority", q(m)), ("user", q(c.listing)), ("mint", q(MINT)), ("source", q(vault(&m, &MINT))), ("amount", q(BLOCK))]),
+        ],
+    );
+    set_balance(&mut world, &vault(&m, &MINT), 1_000 * TOKEN - BLOCK);
+    set_balance(&mut world, &c.block_t, BLOCK);
+
+    let ix = delegate_ix(&world, &m, &c);
+    let meta = send_agent(&mut world, ix).unwrap();
+    tape.ix(&world, "delegateListingPrivate", &with(&[("agent", q(agent)), ("mandate", q(m)), ("n", "0".into())]));
+    let delegate = |user: Address, mint: Address| ("delegateEphemeralAta", vec![("payer", q(agent)), ("user", q(user)), ("mint", q(mint)), ("validator", q(validator))]);
+    tape.espl(&meta, &[delegate(c.listing, MINT), delegate(c.listing, USDC), delegate(c.book, USDC)]);
+    world.env.enter_rollup(&[c.listing, c.book]);
+    world.post(Quote::new());
+
+    let ix = open_ix(&world, &m, &c, true);
+    send_agent(&mut world, ix).unwrap();
+    tape.ix(&world, "openAuctionPrivate", &[("agent", q(agent)), ("mandate", q(m)), ("listing", q(c.listing)), ("index", "0".into()), ("crank", "true".into())]);
+    let bob = world.wallet(21, 0, 1_000 * USD);
+    let carol = world.wallet(22, 0, 1_000 * USD);
+    world.env.mint_to(&MINT, &carol.pubkey(), 0);
+    for (bidder, px, qty) in [(&bob, 1_100_000u64, 300 * TOKEN), (&carol, 1_200_000, BLOCK)] {
+        world.env.send(bid_ix(&world, &bidder.pubkey(), &c, px, qty), &[bidder]).unwrap();
+        tape.ix(&world, "placeBidPrivate", &[("bidder", q(bidder.pubkey())), ("listing", q(c.listing)), ("usdcMint", q(USDC)), ("px", q(px)), ("qty", q(qty))]);
+    }
+    world.env.set_time(deadline);
+    world.clear(&m, &c.listing).unwrap();
+
+    let meta = world.env.send_payer(settle_ix(&world, &m, &c, &carol.pubkey())).unwrap();
+    tape.ix(&world, "settlePrivate", &with(&[("mandate", q(m)), ("listing", q(c.listing)), ("winner", q(carol.pubkey())), ("validator", q(validator))]));
+    let undelegate = |user: Address, mint: Address| ("undelegateEphemeralAta", vec![("payer", q(payer_pda())), ("user", q(user)), ("mint", q(mint))]);
+    tape.espl(&meta, &[undelegate(c.listing, MINT), undelegate(c.listing, USDC)]);
+    world.env.send_payer(refund_ix(&world, &c, &bob.pubkey())).unwrap();
+    tape.ix(&world, "claimRefundPrivate", &[("listing", q(c.listing)), ("bidder", q(bob.pubkey())), ("usdcMint", q(USDC))]);
+
+    world.env.leave_rollup(&[c.listing]);
+    let n = 0u32.to_le_bytes();
+    world.env.mock_undelegate(&c.listing, &[LISTING_SEED, m.as_ref(), &n]).unwrap();
+    install_eata(&mut world, &c.listing, &MINT, 0);
+    install_eata(&mut world, &c.listing, &USDC, 480 * USD);
+    let meta = world.env.send_payer(withdraw_ix(&world, &m, &c)).unwrap();
+    tape.ix(&world, "withdrawListingPrivate", &with(&[("mandate", q(m)), ("listing", q(c.listing)), ("agent", q(agent))]));
+    tape.espl(&meta, &[("withdrawSplTokens", vec![("payer", q(c.listing)), ("user", q(c.listing)), ("mint", q(USDC)), ("amount", q(480 * USD))])]);
+
+    let sink = vault(&m, &USDC);
+    let close_args = |validator: Option<Address>| {
+        vec![
+            ("mandate", q(m)),
+            ("listing", q(c.listing)),
+            ("usdcMint", q(USDC)),
+            ("sink", q(sink)),
+            ("agent", q(agent)),
+            ("validator", validator.map(q).unwrap_or("null".into())),
+        ]
+    };
+    let meta = world.env.send_payer(close_book_ix(&world, &m, &c, true)).unwrap();
+    tape.ix(&world, "closeBookPrivate", &close_args(Some(validator)));
+    tape.espl(&meta, &[undelegate(c.book, USDC)]);
+    world.env.leave_rollup(&[c.book]);
+    world.env.mock_undelegate(&c.book, &[BOOK_SEED, c.listing.as_ref()]).unwrap();
+    world.env.send_payer(close_book_ix(&world, &m, &c, false)).unwrap();
+    tape.ix(&world, "closeBookPrivate", &close_args(None));
+
+    format!(
+        "{{\n  \"programId\": \"{ID}\",\n  \"instructions\": [\n{}\n  ],\n  \"espl\": [\n{}\n  ]\n}}\n",
+        tape.instructions.join(",\n"),
+        tape.espl.join(",\n")
+    )
+}
+
+#[test]
+fn private_client_fixture_is_current() {
+    let json = record_private_sale();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../clients/broker/fixtures/private.json");
+    if std::env::var("GENERATE_FIXTURES").is_ok() {
+        std::fs::write(&path, json).unwrap();
+        return;
+    }
+    let committed = std::fs::read_to_string(&path).expect("run with GENERATE_FIXTURES=1 first");
+    assert!(committed == json, "clients/broker/fixtures/private.json is stale: rerun with GENERATE_FIXTURES=1");
+}
