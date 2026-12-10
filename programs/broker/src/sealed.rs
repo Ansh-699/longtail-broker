@@ -371,6 +371,12 @@ pub fn exit_custody(
             proceeds_vault_token,
         ),
     ] {
+        // The account's own mint (the caller checked the account): with
+        // another, the eata read below would be the wrong one, and an empty
+        // one is skipped, so the real balance would never come home.
+        if token::mint_of(account)? != mint.address().to_bytes() {
+            return Err(KitError::InvalidAccount.into());
+        }
         let (expected, eata_bump) =
             spl::EphemeralAta::find_pda(listing.address(), mint.address());
         if *eata.address() != expected

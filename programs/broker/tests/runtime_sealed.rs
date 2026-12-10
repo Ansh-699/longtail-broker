@@ -908,6 +908,46 @@ fn listing_and_delegation_take_only_the_listings_own_eatas() {
     send_agent(&mut world, good).expect("delegate_listing with the listing's own eatas");
 }
 
+/// `withdraw_listing` is the only way the listing's eata balances come home,
+/// runs once, and anyone may send it. The mints it is given decide which
+/// eata it reads, and an empty one is skipped: with the wrong mints it
+/// would mark the listing withdrawn without touching the real balances,
+/// leaving the proceeds (or the unsold block) where nothing can reach them.
+#[test]
+fn withdrawal_reads_the_listings_own_mints() {
+    let mut world = private_world(false).unwrap();
+    let (_owner, m, c) = delegated(&mut world);
+    let open = open_ix(&world, &m, &c, false);
+    send_agent(&mut world, open).unwrap();
+    let carol = world.wallet(22, 0, 1_000 * USD);
+    world.env.mint_to(&MINT, &carol.pubkey(), 0);
+    world.env.send(bid_ix(&world, &carol.pubkey(), &c, 1_200_000, BLOCK), &[&carol]).unwrap();
+    world.env.set_time(world.listing_state(&c.listing).deadline);
+    world.clear(&m, &c.listing).unwrap();
+    world.env.send_payer(settle_ix(&world, &m, &c, &carol.pubkey())).unwrap();
+    world.env.leave_rollup(&[c.listing]);
+    let n = 0u32.to_le_bytes();
+    world.env.mock_undelegate(&c.listing, &[LISTING_SEED, m.as_ref(), &n]).unwrap();
+    // The whole block sold: its eata is empty, the proceeds' holds 480.
+    install_eata(&mut world, &c.listing, &MINT, 0);
+    install_eata(&mut world, &c.listing, &USDC, 480 * USD);
+
+    let good = withdraw_ix(&world, &m, &c);
+    // The token's mint in the USDC slot points both reads at the empty
+    // block eata; the USDC mint in the token slot reads the proceeds' eata
+    // for the block.
+    for swaps in [[(10, r(MINT)), (14, w(eata(&c.listing, &MINT)))], [(9, r(USDC)), (11, w(eata(&c.listing, &USDC)))]] {
+        let mut bad = good.clone();
+        for (index, wrong) in swaps {
+            bad.accounts[index] = wrong;
+        }
+        assert_err(world.env.send_payer(bad), KitError::InvalidAccount);
+        assert_eq!(world.listing_state(&c.listing).withdrawn, 0, "not marked withdrawn");
+    }
+    let meta = world.env.send_payer(good).expect("withdraw_listing with the listing's own mints");
+    assert_eq!(recorded_calls(&meta, &ESPL).len(), 1, "the proceeds' eata is paid out");
+}
+
 // --- the client fixture ------------------------------------------------
 //
 // `clients/broker/test/private.test.ts` rebuilds, byte for byte, every
