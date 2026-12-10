@@ -437,7 +437,10 @@ fn delegation_hands_over_the_listing_book_and_token_accounts(real_dlp: bool) {
         assert_eq!(
             seen(call),
             [
-                (world.agent.pubkey(), true, false),
+                // Writable: the deployed program pays the delegation
+                // record's rent from it (the official builder's read-only
+                // payer failed on the local rollup).
+                (world.agent.pubkey(), true, true),
                 (e, false, true),
                 (ESPL, false, false),
                 (buffer, false, true),

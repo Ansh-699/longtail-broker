@@ -83,13 +83,13 @@ export async function depositSplTokens(a: { authority: Address; user: Address; m
   ]);
 }
 
-/** Hands `user`'s eata to the rollup (to `validator` when given). */
+/** Hands `user`'s eata to the rollup (to `validator` when given). The payer is writable: the program pays the delegation record's rent from it. */
 export async function delegateEphemeralAta(a: { payer: Address; user: Address; mint: Address; validator?: Address | null }): Promise<Instruction> {
   const eata = await eataPda(a.user, a.mint);
   const { buffer, record, metadata } = await delegationPdas(eata, EPHEMERAL_SPL_PROGRAM_ID);
   const data = new Data(Espl.DELEGATE_EPHEMERAL_ATA);
   if (a.validator) data.key(a.validator);
-  return instruction(EPHEMERAL_SPL_PROGRAM_ID, data, [rs(a.payer), w(eata), r(EPHEMERAL_SPL_PROGRAM_ID), w(buffer), w(record), w(metadata), r(DELEGATION_PROGRAM_ID), r(SYSTEM_PROGRAM_ID)]);
+  return instruction(EPHEMERAL_SPL_PROGRAM_ID, data, [ws(a.payer), w(eata), r(EPHEMERAL_SPL_PROGRAM_ID), w(buffer), w(record), w(metadata), r(DELEGATION_PROGRAM_ID), r(SYSTEM_PROGRAM_ID)]);
 }
 
 /** Sent in the rollup: writes the balance at `user`'s associated account back to its eata on mainnet. */

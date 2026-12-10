@@ -112,6 +112,55 @@ fn create_associated(
     )
 }
 
+/// The ephemeral token calls whose official builders (`ephemeral-rollups-
+/// pinocchio` 0.18.2, unchanged in 0.20.1) do not match the program
+/// MagicBlock ships (`SPLxh1…` in `@magicblock-labs/ephemeral-validator`
+/// 2.0.3), as the local rollup showed on 10 Dec 2026. A kit gap: the kit
+/// re-exports those builders.
+pub mod deployed {
+    use super::*;
+
+    /// `DelegateEphemeralAta` with its payer writable: the program pays the
+    /// delegation record's rent from it. The official builder passes the
+    /// payer read-only, and the delegation CPI inside fails with "writable
+    /// privilege escalated".
+    #[allow(clippy::too_many_arguments)]
+    pub fn delegate_eata(
+        payer: &AccountView,
+        eata: &AccountView,
+        espl_program: &AccountView,
+        buffer: &AccountView,
+        record: &AccountView,
+        metadata: &AccountView,
+        delegation_program: &AccountView,
+        system_program: &AccountView,
+        validator: &[u8; 32],
+    ) -> ProgramResult {
+        let metas = [
+            InstructionAccount::writable_signer(payer.address()),
+            InstructionAccount::writable(eata.address()),
+            InstructionAccount::readonly(espl_program.address()),
+            InstructionAccount::writable(buffer.address()),
+            InstructionAccount::writable(record.address()),
+            InstructionAccount::writable(metadata.address()),
+            InstructionAccount::readonly(delegation_program.address()),
+            InstructionAccount::readonly(system_program.address()),
+        ];
+        let mut data = [0u8; 33];
+        data[0] = spl::EphemeralSplDiscriminator::DelegateEphemeralAta as u8;
+        data[1..].copy_from_slice(validator);
+        invoke_signed(
+            &InstructionView {
+                program_id: &spl::ESPL_TOKEN_PROGRAM_ID,
+                accounts: &metas,
+                data: &data,
+            },
+            &[payer, eata, espl_program, buffer, record, metadata, delegation_program, system_program],
+            &[],
+        )
+    }
+}
+
 /// `list_block` with ephemeral custody (mainnet). After the fixed accounts:
 /// `[espl_program, ata_program, block_eata (w), proceeds_eata (w),
 /// escrow_eata (w), global_vault, global_vault_token (w)]`, the last two
@@ -195,18 +244,17 @@ pub fn delegate_custody<'a>(
     for (group, (owner, mint)) in head[1..].as_chunks::<4>().0.iter().zip(owners) {
         let [eata, buffer, record, metadata] = group;
         check_eata(eata, owner, mint)?;
-        spl::DelegateEphemeralAta {
-            payer: agent,
+        deployed::delegate_eata(
+            agent,
             eata,
-            espl_token_program: espl_program,
-            delegation_buffer: buffer,
-            delegation_record: record,
-            delegation_metadata: metadata,
+            espl_program,
+            buffer,
+            record,
+            metadata,
             delegation_program,
             system_program,
-            validator: Some(Address::new_from_array(*validator)),
-        }
-        .invoke()?;
+            validator,
+        )?;
     }
     Ok(tails)
 }
