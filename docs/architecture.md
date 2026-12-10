@@ -23,7 +23,8 @@ Prices are USDC atoms per 1e9 token atoms (`PX_SCALE`). Sizes are asserted at co
 | `Listing` | `"listing", mandate, n u32` | 224 | delegated for the auction |
 | `Book` | `"book", listing` | 1,664 | delegated; sealed in the private rollup (`sealed` = 1) |
 | block, proceeds, escrow (SPL custody) | `"block"` / `"proceeds"` / `"escrow"`, listing | token accounts | with the listing |
-| block, proceeds, escrow (ephemeral custody) | associated token accounts of the listing, the listing, the book | token accounts backed by eata accounts of the ephemeral SPL token program | mainnet, delegated through their eata |
+| custodians (ephemeral custody) | `"custody", listing` and `"custody", book` | never created | never delegated: they own the three accounts below and sign for them |
+| block, proceeds, escrow (ephemeral custody) | associated token accounts of the listing's custodian (block, proceeds) and the book's (escrow) | token accounts backed by eatas of the ephemeral SPL token program | mainnet, delegated through their eata |
 | `RefBoard` | `"ref"` | 1,424 | rollup only (ephemeral) |
 
 `Mandate.status`: Open, Listed, Working, Cancelled, Closed. `Listing.status`: Open, Cleared, Unsold, Settled.
@@ -36,18 +37,18 @@ Prices are USDC atoms per 1e9 token atoms (`PX_SCALE`). Sizes are asserted at co
 | 2 | `create_mandate` | mainnet | owner | `min_px > 0`, expiry within 30 days, classic SPL mints, not paused |
 | 3 | `cancel_mandate` | mainnet | owner | always available, also when paused |
 | 4 | `close_mandate` | mainnet | owner; anyone after expiry | no block out; pays only the owner's associated token accounts |
-| 5 | `list_block` | mainnet | agent | Open or Working, before expiry, block within what is left, auction can clear before expiry and within 24 h. Ephemeral custody: the three accounts are the canonical associated accounts, the eata accounts are created and the block deposited |
+| 5 | `list_block` | mainnet | agent | Open or Working, before expiry, block within what is left, auction can clear before expiry and within 24 h. Ephemeral custody: the three accounts are the custodians' associated accounts, their eatas are created and the block deposited |
 | 6 | `delegate_listing` | mainnet | agent | auction not opened; a check only in local mode. Ephemeral custody also delegates the three eata accounts |
 | 7, 8 | `init_ref`, `post_ref` | rollup | reporter | the kit's `check_post` with 5% confidence and a move cap; a slot changes token only when stale |
 | 9 | `open_auction` | rollup | agent | reference at most 120 s old; reserve `max(min_px, dump_px(block))`. Private rollup: seals the book first, in the same instruction, and optionally schedules `clear` on a Hydra crank |
 | 10 | `place_bid` | rollup | bidder | a private listing's book must be sealed (`NotSealed`); before the deadline, one bid each, at or above `min_px` and a sixteenth of the block; locks the full cost |
 | 17 | `reveal_bid` | rollup | anyone with the opening | commit-and-reveal only, between the deadline and the end of the reveal window; hash, minimums and lock must fit |
 | 11 | `clear` | rollup | anyone (no signer) | from the deadline (or reveal end); cancelled or expired mandates clear unsold |
-| 12 | `settle` | rollup | anyone | pays only the winner's own accounts; commits and undelegates (with action 14 in SPL custody; ephemeral custody also sends the two eata accounts back and schedules no action); repeatable after 60 s if the commit did not land |
-| 13 | `claim_refund` | rollup | anyone | after clearing; paid to the bidder |
+| 12 | `settle` | rollup | anyone | pays only the winner's own accounts; commits and undelegates (with action 14 in SPL custody; ephemeral custody also sends the two eatas back, signed by the listing's custodian, and schedules no action); repeatable after 60 s if the commit did not land |
+| 13 | `claim_refund` | rollup | anyone | after clearing; paid to the bidder; in ephemeral custody the book's custodian signs |
 | 14 | `withdraw_listing` | mainnet | anyone, or the action | settled or unsold; idempotent. Ephemeral custody first withdraws the eata balances |
 | 15 | `slice_swap` | mainnet | agent | Working, before expiry, within `max_slice_qty` and what is left, gap respected, the configured swap program; vaults checked afterwards |
-| 16 | `close_book` | rollup then mainnet | anyone | cleared and empty |
+| 16 | `close_book` | rollup then mainnet | anyone | cleared and empty; in ephemeral custody the book's custodian sends the escrow's eata back (the sink and the agent go read-only in that call) and closes the escrow on mainnet |
 
 ```
 dump_px(q) = r_usdc*q/(r_token+q) * (10000-fee_bps)/10000 * PX_SCALE / q     (each division rounded down)
@@ -68,7 +69,9 @@ Invariant, tested after every step of the property test: `vault + block out + so
 Token custody is decided once per listing, in `list_block`:
 
 * **SPL**: token accounts at the program's own PDAs. Local mode, and any build without the `per` feature. In a real rollup this cannot work: the rollup writes only delegated accounts, and these are not.
-* **Ephemeral** (`sealed.rs`, a `per` build in rollup mode): the listing's and the book's associated token accounts, backed by eata accounts of MagicBlock's ephemeral SPL token program, delegated with the listing. The book is sealed by a permission with no members before the reserve is written, and `place_bid` refuses an unsealed book. `runtime_sealed.rs` runs all of it in LiteSVM with recorders at the permission program, Hydra and the ephemeral token program; `scripts/local-e2e.mjs` is written to run it on a local private rollup and has not run.
+* **Ephemeral** (`sealed.rs`, a `per` build in rollup mode): associated token accounts of two custodian PDAs, `["custody", listing]` for the block and the proceeds and `["custody", book]` for the escrow, backed by eatas of MagicBlock's ephemeral SPL token program and delegated with the listing. The book is sealed by a permission with no members before the reserve is written, and `place_bid` refuses an unsealed book. `runtime_sealed.rs` runs it in LiteSVM with recorders at the permission program, Hydra and the ephemeral token program; `scripts/local-e2e.mjs` runs it on a local private rollup of MagicBlock's own validators (49 of 49 checks, 51 of 51 with the Hydra crank).
+
+  What that run showed about ephemeral tokens, and why the custodians exist: a delegated eata's balance shows in the rollup at its owner's associated token account, if that account exists on mainnet when the rollup first loads it, and ordinary SPL transfers move it there. Only the eata's owner may undelegate it (the program derives the eata from the signer), and the undelegation, a commit, fails in the Magic program when that owner is itself delegated: the rollup takes a delegated payer's commit for a paid one and wants a fee vault the token program does not pass. So the owners are PDAs the rollup never holds, as a wallet is. Undelegating writes the balance into the eata on mainnet (80 bytes: owner, mint, amount, bump), from where the owner withdraws it through the token program's vault for the mint, whose token account is the vault PDA's associated one. The official `ephemeral-rollups-pinocchio` builders disagree with the deployed program on two calls (the delegation's payer must be writable; a withdrawal takes the owner first), so `sealed::deployed` makes those two itself.
 
 Bids likewise: `bid_mode::DIRECT` for a sealed book, `bid_mode::COMMIT_REVEAL` for a ledger everyone reads. Direct bids on a public ledger are a test configuration: everything in the book is readable there.
 
@@ -80,7 +83,7 @@ Bids likewise: `bid_mode::DIRECT` for a sealed book, `bid_mode::COMMIT_REVEAL` f
 | The reserve | **no**: the book holds it sealed, but it is `max(min_px, dump_px(block))` over the listing's `min_px` and `block_qty` and the reference board's reserves and fee, and neither account is sealed. Anyone who reads the board when the auction opens can work it out | `runtime_sealed.rs` (the reserve is that formula over the quote posted) |
 | A bid's instruction data | yes: `getTransaction` returns no instructions to another caller (spike 2) | `local-e2e.mjs` |
 | That a wallet sent a transaction, and when | **no**: a wallet's rollup signatures are listed to others | spike 2; the app never claims who bid is hidden |
-| Token balances (the escrow, a bidder's dollar account) | not by Broker: they are ordinary accounts in the rollup. A bid's lock is its exact cost, so a watcher of balances learns `px * qty` | `local-e2e.mjs` prints what it sees, as an observation. The ephemeral token program has its own permission instructions (`CreateEphemeralAtaPermission`); Broker does not use them yet |
+| Token balances (the escrow, a bidder's dollar account) | **no**: they are ordinary token accounts in the rollup, readable through the door by any wallet and by a caller with no token. On the local run an outsider read the escrow's 810 dollars (both locks) and bob's 670 left after his 330 lock. A bid's lock is its exact cost, so a watcher of balances learns `px * qty` | `local-e2e.mjs` records it. The ephemeral token program has its own permission instructions (`CreateEphemeralAtaPermission`); Broker does not use them |
 
 ## Trust boundaries
 
@@ -109,10 +112,10 @@ The agent drives local mode and SPL custody. It does not drive the private path 
 
 | | LiteSVM | local validator | live API | devnet, rollup, mainnet |
 | --- | --- | --- | --- | --- |
-| Program, local mode | every instruction, refusals, property test, 59 mutants | whole mandates (client script; agent binary) | | no |
+| Program, local mode | every instruction, refusals, property test, 60 mutants | whole mandates (client script; agent binary) | | no |
 | Program, rollup mode, SPL custody | delegation against the real delegation program; commits against a mock Magic program | no | | no |
-| Program, `per` build, private path | listing, delegation, seal, crank, bids, settlement, withdrawal and close against recorders; 14 mutants | no | | no |
-| TypeScript client | byte-for-byte fixtures, SPL and private path | 26 transactions | | no |
+| Program, `per` build, private path | listing, delegation, seal, crank, bids, settlement, withdrawal and close against recorders; 21 mutants | | | local private rollup of MagicBlock's validators: the whole sale, with and without the crank. Devnet and the TEE endpoint: no |
+| TypeScript client | byte-for-byte fixtures, SPL and private path | 26 transactions | | the private path's builders on the local private rollup |
 | Agent: seller and buyers | pure rules and builders | unattended run with made-up market data | measurement and trades on BONK's pools | no |
 | Agent: house, rollup mode, Jupiter, Privy, Workers AI | pure parts only | no | | no |
 | Worker | handler tests with the outside world injected | | token, pools, chart through the handler | not deployed |
@@ -120,10 +123,11 @@ The agent drives local mode and SPL custody. It does not drive the private path 
 
 ## Open
 
-1. The private path on a real rollup: `scripts/local-e2e.mjs` (local) and then the TEE endpoint. Until then the working configuration is local mode with commit and reveal.
-2. The ephemeral token program's behaviour assumed in `sealed.rs`: balances shown at associated accounts in the rollup, undelegation writing them back, the vault's token account being its associated account.
+1. The private path on MagicBlock's TEE endpoint (devnet): it ran end to end only on a local private rollup, where the operator's own port is open.
+2. Liveness: `settle` pays the winner at its associated accounts in the rollup, so a winner that undelegates its token account after bidding blocks settlement (its own lock stays in the escrow too). A fallback that pays the winner on mainnet in `withdraw_listing` is not built.
 3. Hiding token balances in the private rollup (eata permissions), or locking a round amount per bid.
-4. Jupiter through a program-signed route with vault accounts.
-5. Privy server wallet policies on the plan in use; owner-keyed wallets need an authorization signature that is not built.
-6. Whether CoinGecko accepts reference values in rollup accounts and a 24 hour decision log for hackathon entries.
-7. `close_mandate` and `settle` need the recipient's associated token accounts to exist; the app creates the owner's, bidders create their own.
+4. The three eatas of a listing stay on mainnet with their rent, and tokens a stranger sends to the escrow in the rollup end in its eata, which nothing withdraws.
+5. Jupiter through a program-signed route with vault accounts.
+6. Privy server wallet policies on the plan in use; owner-keyed wallets need an authorization signature that is not built.
+7. Whether CoinGecko accepts reference values in rollup accounts and a 24 hour decision log for hackathon entries.
+8. `close_mandate` and `settle` need the recipient's associated token accounts to exist; the app creates the owner's, bidders create their own (in the private rollup on mainnet, before their eatas go in).
