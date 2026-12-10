@@ -76,7 +76,8 @@ Bids likewise: `bid_mode::DIRECT` for a sealed book, `bid_mode::COMMIT_REVEAL` f
 
 | | Hidden from other wallets | Shown by |
 | --- | --- | --- |
-| The reserve and every bid (price, quantity) in the book | yes, by the seal (spike 2 showed a sealed account is answered as missing to every wallet) | `runtime_sealed.rs` (the seal call); `local-e2e.mjs` checks it through the door |
+| Every bid's price and quantity in the book | yes, by the seal (spike 2 showed a sealed account is answered as missing to every wallet) | `runtime_sealed.rs` (the seal call); `local-e2e.mjs` checks it through the door |
+| The reserve | **no**: the book holds it sealed, but it is `max(min_px, dump_px(block))` over the listing's `min_px` and `block_qty` and the reference board's reserves and fee, and neither account is sealed. Anyone who reads the board when the auction opens can work it out | `runtime_sealed.rs` (the reserve is that formula over the quote posted) |
 | A bid's instruction data | yes: `getTransaction` returns no instructions to another caller (spike 2) | `local-e2e.mjs` |
 | That a wallet sent a transaction, and when | **no**: a wallet's rollup signatures are listed to others | spike 2; the app never claims who bid is hidden |
 | Token balances (the escrow, a bidder's dollar account) | not by Broker: they are ordinary accounts in the rollup. A bid's lock is its exact cost, so a watcher of balances learns `px * qty` | `local-e2e.mjs` prints what it sees, as an observation. The ephemeral token program has its own permission instructions (`CreateEphemeralAtaPermission`); Broker does not use them yet |
@@ -89,7 +90,7 @@ Bids likewise: `bid_mode::DIRECT` for a sealed book, `bid_mode::COMMIT_REVEAL` f
 | Agent key | list a block, open the auction, slice through the allowed program | sell below `min_px`, exceed `max_slice_qty` or the gap, act after expiry or cancel, send funds anywhere but the vaults |
 | Swap program (the configured one) | move the vaults during a slice as the mandate | leave with more than the slice, pay less than the minimum, keep a delegate or authority on a vault |
 | Reporter | post reference values inside the caps; top up the fee payer | touch funds. A wrong reference can only set the reserve too low (never below `min_px`) or too high (the block goes unsold and slices follow) |
-| Bidder | bid, reveal, claim its refund | probe the reserve (a bid below it is accepted and simply loses), take another's refund, bid before the book is sealed in the private rollup |
+| Bidder | bid, reveal, claim its refund; work out the reserve from the public reference board | learn the reserve from a refusal (a bid below it is accepted and simply loses), take another's refund, bid before the book is sealed in the private rollup |
 | Anyone | clear at the deadline, settle, withdraw, refund others, close an empty book | redirect any payment: destinations are derived from the accounts, not passed in |
 | Language model | suggest a form, an auction length and wording | set any number without a rule checking it, or sign anything |
 | Admin | pause new exposure, change reporter, swap program, bid mode | stop cancels, clearing, settlement, refunds or payouts; change the validator or the USDC mint |

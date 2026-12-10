@@ -155,6 +155,17 @@ describe("depth and the report", () => {
     for (const custody of [Custody.Ephemeral, Custody.Spl]) for (const mode of [BidMode.Direct, BidMode.CommitReveal]) expect(biddingNote({ custody, mode })).not.toMatch(/who bid is hidden|number of bid/i);
   });
 
+  it("says what the seal leaves readable in the private rollup", () => {
+    // The reserve is max(min_px, dump_px(block)) over the listing and the
+    // reference board, neither of them sealed; and a bid's lock, its exact
+    // cost, sits in token balances anyone can watch.
+    const note = biddingNote({ custody: Custody.Ephemeral, mode: BidMode.Direct });
+    expect(note).not.toMatch(/reserve until|read a bid or/);
+    expect(note).toMatch(/read a bid's price or quantity/);
+    expect(note).toMatch(/reserve can be worked out/);
+    expect(note).toMatch(/price times quantity/);
+  });
+
   it("titles a decision and links its transaction", () => {
     expect(decisionTitle("slice")).toBe("Sold a slice");
     expect(decisionTitle("withdraw")).toBe("Returned tokens and proceeds to the vault");

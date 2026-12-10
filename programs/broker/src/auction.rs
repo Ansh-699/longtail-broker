@@ -1,4 +1,4 @@
-//! The block sale: open with a hidden reserve, take bids, clear, settle,
+//! The block sale: open with a reserve, take bids, clear, settle,
 //! refund, close.
 //!
 //! One winner: the highest price at or above the reserve takes up to its
@@ -98,7 +98,7 @@ fn sha256(parts: &[&[u8]]) -> [u8; 32] {
 /// listing, book (w), ref]`, data `index u8` (the token's slot on the
 /// reference board).
 ///
-/// Sets the hidden reserve to `max(min_px, dump_px(block))` from a
+/// Sets the reserve to `max(min_px, dump_px(block))` from a
 /// reference at most `REF_MAX_AGE` seconds old. Bids are taken from now to
 /// the deadline. In the private rollup the book is sealed first, in this
 /// same instruction, so nothing derived from the reference is ever in an

@@ -14,7 +14,7 @@
 //! | `Mandate` | `"mandate", owner, id u64` | mainnet, never delegated | the owner's limits and the running totals |
 //! | vaults | `"vault", mandate, mint` | mainnet | token accounts owned by the mandate |
 //! | `Listing` | `"listing", mandate, n u32` | delegated | one block sale and its outcome |
-//! | `Book` | `"book", listing` | delegated, sealed | the hidden reserve and up to 16 bids |
+//! | `Book` | `"book", listing` | delegated, sealed | the reserve and up to 16 bids |
 //! | block, proceeds, escrow | `"block" / "proceeds" / "escrow", listing` | with the listing | token accounts owned by the listing and the book |
 //! | `RefBoard` | `"ref"` | rollup only | per token: mid price, pool reserves, fee |
 //!

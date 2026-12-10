@@ -355,7 +355,7 @@ impl Seller {
                 let index = self.reference(&m.mint, &measurement).await?;
                 let signature = self.submit(venue(*on_mainnet), &self.wallet, c.open_auction(agent, key, l_key, index)).await?;
                 let facts = vec![("block", tokens(l.block_qty)), ("bids close at unix time", l.deadline.to_string())];
-                done("open", "Open the auction; the program sets the hidden reserve to the higher of the owner's minimum and the dump price", json!({"action": "open", "listing": b58(l_key)}), facts, signature)
+                done("open", "Open the auction; the program sets the reserve to the higher of the owner's minimum and the dump price", json!({"action": "open", "listing": b58(l_key)}), facts, signature)
             }
             Action::Clear => {
                 let (l_key, _, on_mainnet, _) = on_listing()?;

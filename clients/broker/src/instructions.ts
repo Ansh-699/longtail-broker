@@ -180,7 +180,7 @@ export async function postRef(program: Address, a: PostRef): Promise<Instruction
   return instruction(program, data, [rs(a.reporter), r(config), w(board)]);
 }
 
-/** 9 `open_auction` (rollup; the agent): sets the hidden reserve from the reference in slot `index`. */
+/** 9 `open_auction` (rollup; the agent): sets the reserve from the reference in slot `index`. */
 export async function openAuction(program: Address, a: { agent: Address; mandate: Address; listing: Address; index: number }): Promise<Instruction> {
   const [config, book, board] = await Promise.all([configPda(program), bookPda(program, a.listing), refPda(program)]);
   return instruction(program, new Data(Opcode.OPEN_AUCTION).u8(a.index), [rs(a.agent), r(config), r(a.mandate), r(a.listing), w(book), r(board)]);

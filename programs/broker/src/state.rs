@@ -275,7 +275,7 @@ impl Entry {
     }
 }
 
-/// The bids of one listing and its hidden reserve. Delegated; in the private
+/// The bids of one listing and its reserve. Delegated; in the private
 /// rollup it is sealed (a private permission with no members), so only this
 /// program reads it. It is committed to mainnet once, empty, to be closed.
 #[repr(C)]
