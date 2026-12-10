@@ -102,6 +102,11 @@ PER_MUTANTS = [
     ("withdraw: any eata", "sealed.rs", "        if *eata.address() != expected\n            || !eata.owned_by", "        if !eata.owned_by"),
     ("withdraw: an eata of any program", "sealed.rs", "            || !eata.owned_by(&spl::ESPL_TOKEN_PROGRAM_ID)\n", "\n"),
     ("withdraw: an empty eata is withdrawn too", "sealed.rs", "        if amount == 0 {\n            continue;\n        }\n", ""),
+    ("withdraw: the caller's mints pick the eata", "sealed.rs", "        if token::mint_of(account)? != mint.address().to_bytes() {\n            return Err(KitError::InvalidAccount.into());\n        }\n", ""),
+    ("custody: the block is deposited into any eata", "sealed.rs", "        check_eata(eata, user.address(), mint.address())?;\n", ""),
+    ("delegate: any eata is delegated", "sealed.rs", "        check_eata(eata, owner, mint)?;\n        spl::DelegateEphemeralAta", "        spl::DelegateEphemeralAta"),
+    ("release: any token account is undelegated", "sealed.rs", "        if *account.address() != token::canonical(&owner.to_bytes(), &mint.to_bytes()) {\n            return Err(KitError::InvalidAccount.into());\n        }\n", ""),
+    ("release: any eata is undelegated", "sealed.rs", "        check_eata(eata, owner, mint)?;\n        spl::UndelegateEphemeralAta", "        spl::UndelegateEphemeralAta"),
 ]
 
 
