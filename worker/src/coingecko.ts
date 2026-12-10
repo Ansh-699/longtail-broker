@@ -71,14 +71,34 @@ export interface Depth {
   feeBps: number;
   /** USDC atoms per 1e9 token atoms. */
   midPx: string;
-  pools: { address: string; name: string | null; dex: string | null; tokens: number; dollars: number; feeBps: number }[];
+  /** The pools that went in: the dollars on their other side and their own price for the token. */
+  pools: { address: string; name: string | null; dex: string | null; dollars: number; priceUsd: number; feeBps: number }[];
   attribution: string;
 }
 
+/** Pools whose composition is asked for: as `agent/src/depth.rs`. */
+export const CANDIDATES = 10;
+
 /**
- * The pools of `mint` as one constant-product pool: the same sum the agent
- * makes (`agent/src/depth.rs`). `null` when no pool has both sides. The
- * other side of each pool is counted in dollars as if it were USDC.
+ * The addresses to ask `pools/multi` for, largest reserve first, from a
+ * token's pool list (`tokens/{mint}/pools`). That list carries no
+ * composition, whatever the query says (live test, 10 Dec 2026).
+ */
+export function candidates(body: Json): string[] {
+  const listed = (Array.isArray(body?.data) ? body.data : [])
+    .map((resource: Json) => ({ address: resource?.attributes?.address, reserve: number(resource?.attributes?.reserve_in_usd) ?? 0 }))
+    .filter((pool: { address: unknown }) => typeof pool.address === "string" && pool.address !== "");
+  listed.sort((x: { reserve: number }, y: { reserve: number }) => y.reserve - x.reserve);
+  return listed.slice(0, CANDIDATES).map((pool: { address: string }) => pool.address);
+}
+
+/**
+ * The pools of `mint` (a `pools/multi?include_composition=true` answer) as
+ * one constant-product pool at the market's price: the model of
+ * `agent/src/depth.rs`. The price is the pools' own price for the token,
+ * weighted by the dollars on their other side; the dollar side is those
+ * dollars, the token side what they buy at the price. `null` when no pool
+ * has both sides. The other side of each pool is counted as if it were USDC.
  */
 export function depth(mint: string, decimals: number, body: Json): Depth | null {
   const usable = [];
@@ -93,16 +113,16 @@ export function depth(mint: string, decimals: number, body: Json): Depth | null 
       address: typeof a.address === "string" ? a.address : String(resource.id ?? ""),
       name: typeof a.name === "string" ? a.name : null,
       dex: related(resource, "dex"),
-      tokens: side.token / side.price,
       dollars: side.other,
+      priceUsd: side.price,
       feeBps: percent !== null && percent >= 0 && percent < 100 ? Math.round(percent * 100) : DEFAULT_FEE_BPS,
     });
   }
   usable.sort((x, y) => y.dollars - x.dollars);
   const pools = usable.slice(0, MAX_POOLS);
-  const tokens = pools.reduce((sum, p) => sum + p.tokens, 0);
   const dollars = pools.reduce((sum, p) => sum + p.dollars, 0);
-  const [rToken, rUsdc] = [Math.floor(tokens * 10 ** decimals), Math.floor(dollars * 1_000_000)];
+  const price = pools.reduce((sum, p) => sum + p.priceUsd * p.dollars, 0) / dollars;
+  const [rToken, rUsdc] = [Math.floor((dollars / price) * 10 ** decimals), Math.floor(dollars * 1_000_000)];
   if (!(rToken >= 1) || !(rUsdc >= 1)) return null;
   const [token, usdc] = [BigInt(rToken), BigInt(rUsdc)];
   return {
@@ -113,4 +133,28 @@ export function depth(mint: string, decimals: number, body: Json): Depth | null 
     pools,
     attribution: ATTRIBUTION,
   };
+}
+
+export interface Chart {
+  /** The pool the candles are from: the largest reserve in the token's pool list. */
+  pool: string;
+  /** `[unix seconds, close in dollars]`, oldest first. */
+  points: [number, number][];
+  attribution: string;
+}
+
+/**
+ * A pool's OHLCV answer (`pools/{pool}/ohlcv/{timeframe}`,
+ * `data.attributes.ohlcv_list` rows of `[time, open, high, low, close,
+ * volume]`, newest first) as the report's market line.
+ */
+export function chart(pool: string, body: Json): Chart {
+  const rows = body?.data?.attributes?.ohlcv_list;
+  const points: [number, number][] = [];
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const [time, close] = [number(row?.[0]), number(row?.[4])];
+    if (time !== null && close !== null && close > 0) points.push([time, close]);
+  }
+  points.sort((x, y) => x[0] - y[0]);
+  return { pool, points, attribution: ATTRIBUTION };
 }

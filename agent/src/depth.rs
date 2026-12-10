@@ -2,9 +2,11 @@
 //! constant-product pool, and how much buying there has been.
 //!
 //! Both come from CoinGecko's onchain endpoints (through the Worker's
-//! proxy): the token's pools with their composition, and each pool's recent
-//! trades. Nothing here is stored: the result goes to the reference board
-//! in the rollup, which is overwritten on every post.
+//! proxy): the token's pool list, the composition of its deepest pools
+//! (`pools/multi` with `include_composition`: the token list has none,
+//! whatever the query says), and the deepest pool's recent trades. Nothing
+//! here is stored: the result goes to the reference board in the rollup,
+//! which is overwritten on every post.
 
 use broker::state::{PX_SCALE, REF_CAPS};
 use feed_kit::client::{unix_from_rfc3339, Pool as CgPool, Trade};
@@ -14,6 +16,9 @@ use crate::rules::{self, FLOW_WINDOW_S};
 
 /// Pools taken into the estimate: the deepest five.
 pub const MAX_POOLS: usize = 5;
+/// Pools whose composition is asked for: the ten with the largest reserve
+/// in the token's pool list (`pools/multi` takes up to thirty a call).
+pub const CANDIDATES: usize = 10;
 /// Used for a pool that does not state its fee: 0.30%.
 pub const DEFAULT_FEE_BPS: u16 = 30;
 const USDC_ATOMS: f64 = 1_000_000.0;
@@ -45,7 +50,14 @@ fn atoms(units: f64, scale: f64) -> Option<u64> {
     (atoms.is_finite() && atoms >= 1.0 && atoms < u64::MAX as f64).then_some(atoms as u64)
 }
 
-/// A pool's fee in bps, from `pool_fee_percentage` when the API sends it.
+/// The addresses to ask `pools/multi` for, largest reserve first.
+pub fn candidates(listed: &[CgPool]) -> Vec<&str> {
+    let mut deepest: Vec<&CgPool> = listed.iter().filter(|p| !p.address.is_empty()).collect();
+    deepest.sort_by(|a, b| b.reserve_usd.unwrap_or(0.0).total_cmp(&a.reserve_usd.unwrap_or(0.0)));
+    deepest.into_iter().take(CANDIDATES).map(|p| p.address.as_str()).collect()
+}
+
+/// A pool's fee in bps, from `pool_fee_percentage` (in `pools/multi`).
 fn fee_bps(pool: &CgPool) -> u16 {
     let value = &pool.attributes["pool_fee_percentage"];
     value
@@ -55,9 +67,9 @@ fn fee_bps(pool: &CgPool) -> u16 {
         .map_or(DEFAULT_FEE_BPS, |percent| (percent * 100.0).round() as u16)
 }
 
-/// The token's side of a pool, in whole tokens, the dollars on the other
-/// side, and the pool's own price for the token.
-fn sides(pool: &CgPool, mint: &str) -> Option<(f64, f64, f64)> {
+/// The dollars on the other side of a pool from `mint`, and the pool's own
+/// price for the token. `None` unless the pool holds both sides.
+fn sides(pool: &CgPool, mint: &str) -> Option<(f64, f64)> {
     let (token_usd, other_usd, price) = if pool.base_token.as_deref() == Some(mint) {
         (pool.base_liquidity_usd?, pool.quote_liquidity_usd?, pool.base_price_usd?)
     } else if pool.quote_token.as_deref() == Some(mint) {
@@ -65,36 +77,41 @@ fn sides(pool: &CgPool, mint: &str) -> Option<(f64, f64, f64)> {
     } else {
         return None;
     };
-    (token_usd > 0.0 && other_usd > 0.0 && price > 0.0).then(|| (token_usd / price, other_usd, price))
+    (token_usd > 0.0 && other_usd > 0.0 && price > 0.0).then_some((other_usd, price))
 }
 
-/// The pools of `mint` as one constant-product pool. The other side of
-/// every pool is counted in dollars, as if it were USDC. `None` when no
-/// pool has both sides.
+/// The pools of `mint` as one constant-product pool at the market's price.
+/// `None` when no pool holds both sides.
 ///
-/// Summing reserves is exact for constant-product pools at one price. For
-/// concentrated liquidity it understates depth near the price, so the dump
-/// estimate built on it is low: the report says so.
+/// The price is the pools' own price for the token, weighted by the dollars
+/// on their other side (counted as if they were USDC). The pool's dollar
+/// side is those dollars summed, and its token side is what they buy at the
+/// price. A seller is paid out of the other side, so that is the depth that
+/// counts; for a balanced constant-product pool this is exactly its
+/// reserves. Summing the token sides instead, as round 1 did, priced real
+/// concentrated pools 40% under the market (live test, 10 Dec 2026). Their
+/// composition says little about depth near the price either way: the
+/// estimate is rough there, and the report says so.
 pub fn measure(pools: &[CgPool], mint: &str, decimals: u32) -> Option<Measurement> {
-    let mut usable: Vec<(f64, f64, f64, u16)> = pools
+    let mut usable: Vec<(f64, f64, u16)> = pools
         .iter()
-        .filter_map(|pool| sides(pool, mint).map(|(t, o, p)| (t, o, p, fee_bps(pool))))
+        .filter_map(|pool| sides(pool, mint).map(|(dollars, price)| (dollars, price, fee_bps(pool))))
         .collect();
-    usable.sort_by(|a, b| b.1.total_cmp(&a.1));
+    usable.sort_by(|a, b| b.0.total_cmp(&a.0));
     usable.truncate(MAX_POOLS);
-    let tokens: f64 = usable.iter().map(|p| p.0).sum();
-    let dollars: f64 = usable.iter().map(|p| p.1).sum();
-    let r_token = atoms(tokens, 10f64.powi(decimals as i32))?;
+    let dollars: f64 = usable.iter().map(|p| p.0).sum();
+    let price = usable.iter().map(|p| p.1 * p.0).sum::<f64>() / dollars;
     let r_usdc = atoms(dollars, USDC_ATOMS)?;
+    let r_token = atoms(dollars / price, 10f64.powi(decimals as i32))?;
     let mid_px = u64::try_from(u128::from(r_usdc) * u128::from(PX_SCALE) / u128::from(r_token)).ok()?;
     // A dollar price as USDC atoms per PX_SCALE token atoms.
     let px = |price: f64| price * USDC_ATOMS * PX_SCALE as f64 / 10f64.powi(decimals as i32);
     let confidence = usable
         .iter()
-        .map(|p| (px(p.2) - mid_px as f64).abs())
+        .map(|p| (px(p.1) - mid_px as f64).abs())
         .fold(0.0, f64::max)
         .ceil() as u64;
-    let fee = usable.iter().map(|p| f64::from(p.3) * p.1).sum::<f64>() / dollars;
+    let fee = usable.iter().map(|p| f64::from(p.2) * p.0).sum::<f64>() / dollars;
     Some(Measurement {
         pool: rules::Pool {
             r_token,
@@ -162,6 +179,24 @@ mod tests {
     }
 
     #[test]
+    fn composition_is_asked_for_the_ten_largest_reserves() {
+        let mut listed: Vec<CgPool> = (1..=12).map(|i| pool(MINT, USDC, f64::from(i), 1.0, f64::from(i))).collect();
+        for (i, p) in listed.iter_mut().enumerate() {
+            p.address = format!("pool-{i}");
+        }
+        listed[3].reserve_usd = Some(1e9);
+        listed[5].address = String::new();
+        listed[5].reserve_usd = Some(2e9);
+        listed[7].reserve_usd = None;
+        let picked = candidates(&listed);
+        assert_eq!(picked.len(), CANDIDATES);
+        assert_eq!(picked[0], "pool-3", "largest reserve first");
+        assert!(!picked.contains(&""), "a pool without an address is never asked for");
+        assert!(!picked.contains(&"pool-7"), "nor one without a reserve, while others have one");
+        assert!(candidates(&[]).is_empty());
+    }
+
+    #[test]
     fn one_balanced_pool_is_measured_as_itself() {
         let m = measure(&[pool(MINT, USDC, 10_000.0, 1.0, 10_000.0)], MINT, 9).unwrap();
         assert_eq!(m.pool, rules::Pool { r_token: 10_000 * TOKEN, r_usdc: 10_000 * USD, fee_bps: 30 });
@@ -176,12 +211,13 @@ mod tests {
         let mut second = pool(MINT, USDC, 5_000.0, 1.02, 5_100.0);
         second.attributes = json!({"pool_fee_percentage": "1"});
         let m = measure(&[pool(MINT, USDC, 10_000.0, 1.0, 10_000.0), second], MINT, 9).unwrap();
-        assert_eq!(m.pool.r_token, 15_000 * TOKEN);
         assert_eq!(m.pool.r_usdc, 15_100 * USD);
-        // 15,100 / 15,000 = 1.006666...
-        assert_eq!(m.mid_px, 1_006_666);
-        // The second pool says 1.02: 13,334 away, rounded up.
-        assert_eq!(m.confidence, 13_334);
+        // (1.00 * 10,000 + 1.02 * 5,100) / 15,100 = 1.0067549...
+        assert!((1_006_754..=1_006_755).contains(&m.mid_px), "{}", m.mid_px);
+        // 15,100 dollars at that price: 14,998.68 tokens.
+        assert!(m.pool.r_token.abs_diff(14_998_684_383_000) < 1_000_000, "{}", m.pool.r_token);
+        // The second pool says 1.02: about 13,245 away, rounded up.
+        assert!((13_245..=13_246).contains(&m.confidence), "{}", m.confidence);
         // (30 * 10,000 + 100 * 5,100) / 15,100 = 53.6 bps, rounded down.
         assert_eq!(m.pool.fee_bps, 53);
         assert!(m.postable());
@@ -221,9 +257,25 @@ mod tests {
     fn pools_that_disagree_by_more_than_the_program_allows_are_not_posted() {
         // 1.00 and 1.30: the reserves imply 1.10, and each pool is about 9% and 18% away.
         let m = measure(&[pool(MINT, USDC, 10_000.0, 1.0, 10_000.0), pool(MINT, USDC, 5_000.0, 1.3, 6_500.0)], MINT, 9).unwrap();
-        assert_eq!(m.mid_px, 1_100_000);
+        // (10,000 + 1.3 * 6,500) / 16,500 = 1.1181818...
+        assert!((1_118_181..=1_118_182).contains(&m.mid_px), "{}", m.mid_px);
         assert!(m.confidence > m.mid_px * 5 / 100);
         assert!(!m.postable());
+    }
+
+    #[test]
+    fn an_unbalanced_pool_is_priced_at_its_own_price_with_its_dollars_as_depth() {
+        // A concentrated pool at 1.00 holding 8,000 dollars of the token and
+        // 2,000 of USDC. Summing the token side would price it at 0.25.
+        let mut lopsided = pool(MINT, USDC, 8_000.0, 1.0, 2_000.0);
+        lopsided.base_liquidity_usd = Some(8_000.0);
+        let m = measure(&[lopsided], MINT, 9).unwrap();
+        assert_eq!((m.mid_px, m.confidence), (1_000_000, 0));
+        assert_eq!(m.pool, rules::Pool { r_token: 2_000 * TOKEN, r_usdc: 2_000 * USD, fee_bps: 30 });
+        assert!(m.postable());
+        // And the other way round: the dollars are the depth, whatever the token side holds.
+        let heavy = pool(MINT, USDC, 500.0, 1.0, 9_500.0);
+        assert_eq!(measure(&[heavy], MINT, 9).unwrap().pool.r_usdc, 9_500 * USD);
     }
 
     /// The shape of `.../pools/{pool}/trades` (field names confirmed by

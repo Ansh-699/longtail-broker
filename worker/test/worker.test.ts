@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { sameSecret, verifyPrivyToken } from "../src/auth.ts";
-import { ATTRIBUTION, depth, isMint, proxyPath, tokenDisplay } from "../src/coingecko.ts";
+import { ATTRIBUTION, CANDIDATES, candidates, chart, depth, isMint, proxyPath, tokenDisplay } from "../src/coingecko.ts";
 import { handle, type Deps, type Env } from "../src/index.ts";
 
 const MINT = "So11111111111111111111111111111111111111112";
@@ -11,8 +11,9 @@ const APP_ID = "app-123";
 const NOW_MS = 1_800_000_000_000;
 
 /**
- * A pool as the onchain endpoints describe it. Hand-written from the
- * documented shape: those endpoints need a key, and none exists.
+ * A pool as `pools/multi?include_composition=true` describes it: the field
+ * names were checked against the live API on 10 Dec 2026
+ * (`test/live.test.ts`); every value is invented.
  */
 function pool(base: string, quote: string, tokens: number, price: number, dollars: number, extra: Record<string, unknown> = {}) {
   return {
@@ -24,6 +25,8 @@ function pool(base: string, quote: string, tokens: number, price: number, dollar
       quote_token_price_usd: "1.0",
       base_token_liquidity_usd: String(tokens * price),
       quote_token_liquidity_usd: String(dollars),
+      reserve_in_usd: String(tokens * price + dollars),
+      pool_fee_percentage: null,
       ...extra,
     },
     relationships: { base_token: { data: { id: `solana_${base}` } }, quote_token: { data: { id: `solana_${quote}` } }, dex: { data: { id: "raydium" } } },
@@ -60,7 +63,27 @@ describe("the CoinGecko side", () => {
     expect(one?.pools).toHaveLength(1);
 
     const two = depth(MINT, 9, { data: [pool(MINT, USDC, 10_000, 1, 10_000), pool(MINT, USDC, 5_000, 1.02, 5_100, { pool_fee_percentage: "1" })] });
-    expect(two).toMatchObject({ rToken: "15000000000000", rUsdc: "15100000000", feeBps: 53, midPx: "1006666" });
+    // Priced at (1.00 * 10,000 + 1.02 * 5,100) / 15,100; 15,100 dollars buy 14,998.68 tokens there.
+    expect(two).toMatchObject({ rUsdc: "15100000000", feeBps: 53 });
+    expect(Math.abs(Number(two!.midPx) - 1_006_754.97)).toBeLessThan(1);
+    expect(Math.abs(Number(two!.rToken) - 14_998_684_383_000)).toBeLessThan(1_000_000);
+  });
+
+  it("prices a lopsided pool at its own price, with its dollars as the depth", () => {
+    // 8,000 dollars of the token against 2,000 of USDC at 1.00: summing the token side would say 0.25.
+    const lopsided = pool(MINT, USDC, 8_000, 1, 2_000);
+    expect(depth(MINT, 9, { data: [lopsided] })).toMatchObject({ rToken: "2000000000000", rUsdc: "2000000000", midPx: "1000000" });
+  });
+
+  it("asks for the composition of the ten largest reserves the pool list names", () => {
+    const listed = Array.from({ length: 12 }, (_, i) => ({ attributes: { address: `pool-${i}`, reserve_in_usd: String(i) } }));
+    listed[3].attributes.reserve_in_usd = "1e9";
+    listed[5].attributes.address = "";
+    const picked = candidates({ data: listed });
+    expect(picked).toHaveLength(CANDIDATES);
+    expect(picked[0]).toBe("pool-3");
+    expect(picked).not.toContain("");
+    expect(candidates({})).toEqual([]);
   });
 
   it("reads the token from either side, keeps the five deepest and skips empty pools", () => {
@@ -238,15 +261,40 @@ describe("the Worker", () => {
   });
 
   it("serves the pools as one pool for the dumping-now panel", async () => {
-    const w = world(() => reply({ data: [pool(MINT, USDC, 10_000, 1, 10_000)] }));
+    const one = pool(MINT, USDC, 10_000, 1, 10_000);
+    // The pool list has no composition; pools/multi has it.
+    const listed = { data: [{ ...one, attributes: { address: one.attributes.address, reserve_in_usd: "20000" } }] };
+    const w = world((url) => reply(url.includes("/pools/multi/") ? { data: [one] } : listed));
     const shown = await handle(get(`/v1/pools/${MINT}?decimals=9`), ENV, w.deps);
     expect(await shown.json()).toMatchObject({ rToken: "10000000000000", rUsdc: "10000000000", feeBps: 30, midPx: "1000000", attribution: "Powered by CoinGecko" });
-    expect(w.calls[0].url).toBe(`https://pro-api.coingecko.com/api/v3/onchain/networks/solana/tokens/${MINT}/pools?include_composition=true&page=1`);
+    expect(w.calls.map((call) => call.url)).toEqual([
+      `https://pro-api.coingecko.com/api/v3/onchain/networks/solana/tokens/${MINT}/pools?page=1`,
+      `https://pro-api.coingecko.com/api/v3/onchain/networks/solana/pools/multi/${one.attributes.address}?include_composition=true`,
+    ]);
     for (const bad of [`/v1/pools/${MINT}`, `/v1/pools/${MINT}?decimals=19`, `/v1/pools/${MINT}?decimals=1.5`, "/v1/pools/x?decimals=9"]) {
       expect((await handle(get(bad), ENV, w.deps)).status, bad).toBe(400);
     }
     const empty = world(() => reply({ data: [] }));
     expect((await handle(get(`/v1/pools/${MINT}?decimals=9`), ENV, empty.deps)).status).toBe(404);
+  });
+
+  it("draws the market line from the deepest pool's candles, priced in the token", async () => {
+    // The shape of `ohlcv_list` (checked live); values invented, newest first as the API sends them.
+    const candles = { data: { attributes: { ohlcv_list: [[1_800_000_900, 1.1, 1.2, 1.0, 1.15, 10], [1_800_000_000, 1.0, 1.1, 0.9, 1.05, 12], [1_799_999_100, 0, 0, 0, 0, 0], ["x"]] } } };
+    expect(chart("PoolA", candles)).toEqual({ pool: "PoolA", points: [[1_800_000_000, 1.05], [1_800_000_900, 1.15]], attribution: ATTRIBUTION });
+    expect(chart("PoolA", {}).points).toEqual([]);
+
+    const listed = { data: [{ attributes: { address: "Small", reserve_in_usd: "10" } }, { attributes: { address: "Deep", reserve_in_usd: "1000" } }] };
+    const w = world((url) => reply(url.includes("/ohlcv/") ? candles : listed));
+    const shown = await handle(get(`/v1/chart/${MINT}`), ENV, w.deps);
+    expect(await shown.json()).toMatchObject({ pool: "Deep", points: [[1_800_000_000, 1.05], [1_800_000_900, 1.15]] });
+    expect(w.calls[1].url).toBe(`https://pro-api.coingecko.com/api/v3/onchain/networks/solana/pools/Deep/ohlcv/minute?aggregate=15&limit=100&currency=usd&token=${MINT}`);
+    // Cached like every display read; a token with no pool, or a bad address, is refused.
+    await handle(get(`/v1/chart/${MINT}`), ENV, w.deps);
+    expect(w.calls).toHaveLength(2);
+    expect((await handle(get(`/v1/chart/${MINT}`), ENV, world(() => reply({ data: [] })).deps)).status).toBe(404);
+    expect((await handle(get("/v1/chart/nope"), ENV, w.deps)).status).toBe(400);
+    expect((await handle(get(`/v1/chart/${MINT}`), ENV, world(() => reply({}, 500)).deps)).status).toBe(502);
   });
 
   it("forwards a sentence to the agent only for a logged-in person", async () => {

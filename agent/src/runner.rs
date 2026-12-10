@@ -106,15 +106,22 @@ impl Seller {
         Ok(decimals)
     }
 
-    /// The token's pools and its net buying, at most 30 seconds old.
+    /// The token's pools and its net buying, at most 30 seconds old: the
+    /// pool list, the composition of the deepest candidates, and the trades
+    /// of the deepest one.
     async fn measure(&self, mint: &Pubkey) -> Result<(Measurement, u64)> {
         if let Some(cached) = self.market.get(mint) {
             return Ok(cached);
         }
         let (address, decimals) = (b58(mint), self.token_decimals(mint).await?);
+        let listed = self.coingecko.onchain_token_pools(&self.network, &address, 1, &[]).await?;
+        let addresses = depth::candidates(&listed);
+        if addresses.is_empty() {
+            bail!("CoinGecko lists no pool of this token");
+        }
         let pools = self
             .coingecko
-            .onchain_token_pools(&self.network, &address, 1, &[("include_composition", "true")])
+            .onchain_pools_multi(&self.network, &addresses, &[("include_composition", "true")])
             .await?;
         let measurement = depth::measure(&pools, &address, decimals).ok_or_else(|| anyhow!("no pool has both sides"))?;
         // The flow of the deepest pool stands for the token's.

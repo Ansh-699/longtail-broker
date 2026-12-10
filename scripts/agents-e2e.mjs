@@ -67,16 +67,18 @@ const server = createServer(async (request, response) => {
   if (url.pathname.startsWith("/v1/cg/")) {
     // What the Worker checks: the agent's CoinGecko client carries the service token as its key.
     if (request.headers["x-cg-pro-api-key"] !== SERVICE_TOKEN) return (requests.unauthorised++, reply({ error: "unauthorised" }, 401));
+    // As the real API answers (checked live on 10 Dec 2026): the token's pool
+    // list has no composition and no fee, pools/multi has both.
+    const relationships = { base_token: { data: { id: `solana_${T}` } }, quote_token: { data: { id: `solana_${U}` } }, dex: { data: { id: "made-up" } } };
+    const listed = { address: POOL, name: "TEST / USDC (made up)", base_token_price_usd: "1.0", quote_token_price_usd: "1.0", reserve_in_usd: "200000" };
     if (url.pathname === `/v1/cg/onchain/networks/solana/tokens/${T}/pools`) {
       requests.pools++;
-      return reply({
-        data: [{
-          id: `solana_${POOL}`,
-          type: "pool",
-          attributes: { address: POOL, name: "TEST / USDC (made up)", base_token_price_usd: "1.0", quote_token_price_usd: "1.0", reserve_in_usd: "200000", base_token_liquidity_usd: "100000", quote_token_liquidity_usd: "100000", pool_fee_percentage: "0.3" },
-          relationships: { base_token: { data: { id: `solana_${T}` } }, quote_token: { data: { id: `solana_${U}` } }, dex: { data: { id: "made-up" } } },
-        }],
-      });
+      return reply({ data: [{ id: `solana_${POOL}`, type: "pool", attributes: listed, relationships }] });
+    }
+    if (url.pathname === `/v1/cg/onchain/networks/solana/pools/multi/${POOL}` && url.searchParams.get("include_composition") === "true") {
+      requests.pools++;
+      const composition = { base_token_liquidity_usd: "100000", quote_token_liquidity_usd: "100000", base_token_balance: "100000", quote_token_balance: "100000", pool_fee_percentage: "0.3" };
+      return reply({ data: [{ id: `solana_${POOL}`, type: "pool", attributes: { ...listed, ...composition }, relationships }] });
     }
     if (url.pathname === `/v1/cg/onchain/networks/solana/pools/${POOL}/trades`) {
       requests.trades++;

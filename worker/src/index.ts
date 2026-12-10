@@ -5,13 +5,14 @@
  * | Route | Who | What |
  * | --- | --- | --- |
  * | `GET /v1/token/:mint` | anyone | name, symbol, decimals, price |
- * | `GET /v1/pools/:mint?decimals=` | anyone | the token's pools as one pool, for the "dumping now" panel |
+ * | `GET /v1/pools/:mint?decimals=` | anyone | the token's pools as one pool, for the "dumping now" panel (two upstream reads) |
+ * | `GET /v1/chart/:mint` | anyone | the market line of the report: 15-minute closes of the token's deepest pool, about a day |
  * | `GET /v1/cg/*` | the agent (service token) | CoinGecko's onchain endpoints |
  * | `POST /v1/parse` | a logged-in person (Privy token) | the agent reads a sentence into the mandate form |
  * | `GET /v1/mandates/:id/decisions`, `.../report` | anyone | the agent's log and report for a mandate |
  */
 import { sameSecret, verifyPrivyToken } from "./auth.ts";
-import { DISPLAY_TTL_MS, PRO_BASE, depth, isMint, proxyPath, tokenDisplay } from "./coingecko.ts";
+import { DISPLAY_TTL_MS, PRO_BASE, candidates, chart, depth, isMint, proxyPath, tokenDisplay } from "./coingecko.ts";
 
 export interface Env {
   COINGECKO_API_KEY: string;
@@ -45,16 +46,26 @@ async function coingecko(path: string, search: string, env: Env, deps: Deps): Pr
   return deps.fetch(`${PRO_BASE}${path}${search}`, { headers: { "x-cg-pro-api-key": env.COINGECKO_API_KEY, accept: "application/json" } });
 }
 
-/** A display read: reused for 30 seconds, then asked again. Upstream trouble is passed on as 502, never cached. */
-async function display(key: string, path: string, search: string, shape: (body: any) => unknown, env: Env, deps: Deps): Promise<Response> {
+/** An upstream read for display: the body, or the refusal to pass on. */
+async function read(path: string, search: string, env: Env, deps: Deps): Promise<any> {
+  const upstream = await coingecko(path, search, env, deps);
+  if (upstream.status === 404) return refuse(404, "CoinGecko does not know this token");
+  if (!upstream.ok) return refuse(502, `the data source answered ${upstream.status}`);
+  return upstream.json();
+}
+
+/**
+ * A display answer: reused for 30 seconds, then built again by `build`,
+ * which returns the shaped body, `null` for nothing to show, or a refusal.
+ * Refusals are passed on and never cached.
+ */
+async function display(key: string, build: () => Promise<unknown>, deps: Deps): Promise<Response> {
   const headers = { "cache-control": `public, max-age=${DISPLAY_TTL_MS / 1000}` };
   const cached = deps.cache.get(key);
   if (cached && deps.now() - cached.at < DISPLAY_TTL_MS) return new Response(cached.body, { headers: { "content-type": "application/json", ...headers } });
   deps.cache.delete(key);
-  const upstream = await coingecko(path, search, env, deps);
-  if (upstream.status === 404) return refuse(404, "CoinGecko does not know this token");
-  if (!upstream.ok) return refuse(502, `the data source answered ${upstream.status}`);
-  const shaped = shape(await upstream.json());
+  const shaped = await build();
+  if (shaped instanceof Response) return shaped;
   if (shaped === null) return refuse(404, "no pool of this token has liquidity on both sides");
   const body = JSON.stringify(shaped);
   deps.cache.set(key, { at: deps.now(), body });
@@ -94,14 +105,40 @@ async function route(request: Request, env: Env, deps: Deps): Promise<Response> 
   if (resource === "token" && id && !tail) {
     if (request.method !== "GET") return refuse(405, "method not allowed");
     if (!isMint(id)) return refuse(400, "not a token address");
-    return display(`token:${id}`, `onchain/networks/${NETWORK}/tokens/${id}`, "", (body) => tokenDisplay(id, body), env, deps);
+    return display(`token:${id}`, async () => {
+      const body = await read(`onchain/networks/${NETWORK}/tokens/${id}`, "", env, deps);
+      return body instanceof Response ? body : tokenDisplay(id, body);
+    }, deps);
   }
 
   if (resource === "pools" && id && !tail) {
     if (request.method !== "GET") return refuse(405, "method not allowed");
     const decimals = Number(url.searchParams.get("decimals"));
     if (!isMint(id) || !Number.isInteger(decimals) || decimals < 0 || decimals > 18 || url.searchParams.get("decimals") === null) return refuse(400, "a token address and its decimals are needed");
-    return display(`pools:${id}:${decimals}`, `onchain/networks/${NETWORK}/tokens/${id}/pools`, "?include_composition=true&page=1", (body) => depth(id, decimals, body), env, deps);
+    // Two reads: the token's pool list names the pools, `pools/multi` has
+    // their composition (the list has none).
+    return display(`pools:${id}:${decimals}`, async () => {
+      const listed = await read(`onchain/networks/${NETWORK}/tokens/${id}/pools`, "?page=1", env, deps);
+      if (listed instanceof Response) return listed;
+      const addresses = candidates(listed);
+      if (addresses.length === 0) return null;
+      const detailed = await read(`onchain/networks/${NETWORK}/pools/multi/${addresses.join(",")}`, "?include_composition=true", env, deps);
+      return detailed instanceof Response ? detailed : depth(id, decimals, detailed);
+    }, deps);
+  }
+
+  if (resource === "chart" && id && !tail) {
+    if (request.method !== "GET") return refuse(405, "method not allowed");
+    if (!isMint(id)) return refuse(400, "not a token address");
+    return display(`chart:${id}`, async () => {
+      const listed = await read(`onchain/networks/${NETWORK}/tokens/${id}/pools`, "?page=1", env, deps);
+      if (listed instanceof Response) return listed;
+      const [deepest] = candidates(listed);
+      if (!deepest) return refuse(404, "CoinGecko lists no pool of this token");
+      // `token=<mint>` prices the candles in this token whichever side of the pool it is.
+      const body = await read(`onchain/networks/${NETWORK}/pools/${deepest}/ohlcv/minute`, `?aggregate=15&limit=100&currency=usd&token=${id}`, env, deps);
+      return body instanceof Response ? body : chart(deepest, body);
+    }, deps);
   }
 
   if (resource === "parse" && !id) {

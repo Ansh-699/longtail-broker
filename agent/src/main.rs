@@ -120,6 +120,7 @@ async fn main() -> Result<()> {
             // Refuses to start when polling this many tokens would outrun the month's quota.
             budget.plan(&[
                 Poll::new("token pools", Duration::from_secs(30), tokens),
+                Poll::new("pool composition", Duration::from_secs(30), tokens),
                 Poll::new("pool trades", Duration::from_secs(30), tokens),
             ])?;
             let model = match WorkersAi::from_env() {
