@@ -45,9 +45,36 @@
 // Exit code 1 if any check fails. Refuses anything but local endpoints.
 // Without --send it builds every instruction for placeholder wallets and
 // prints them.
-import { address, generateKeyPairSigner, getBase58Decoder, getUtf8Encoder, lamports, signBytes } from "@solana/kit";
-import { DELEGATION_PROGRAM_ID, Data, EPHEMERAL_SPL_PROGRAM_ID, SYSTEM_PROGRAM_ID, TOKEN_PROGRAM_ID, addressBytes, ataPda, createAtaInstruction, createMintInstructions, mintToInstruction, pda, r, rs, topUp, topUpRentPoolPda, transferInstruction, w } from "rollup-kit-web";
-import { accountBytes, banner, options, rpcFor, send } from "rollup-kit-web/scripts";
+import { address, generateKeyPairSigner, lamports } from "@solana/kit";
+import {
+  DELEGATION_PROGRAM_ID,
+  Data,
+  EPHEMERAL_SPL_PROGRAM_ID,
+  SYSTEM_PROGRAM_ID,
+  TOKEN_PROGRAM_ID,
+  addressBytes,
+  ataPda,
+  createAtaInstruction,
+  createMintInstructions,
+  delegateEphemeralAta,
+  depositSplTokens,
+  eataPda,
+  globalVaultPda,
+  globalVaultTokenPda,
+  initializeEphemeralAta,
+  initializeGlobalVault,
+  mintToInstruction,
+  pda,
+  r,
+  rs,
+  topUp,
+  topUpRentPoolPda,
+  transferInstruction,
+  undelegateEphemeralAta,
+  w,
+  withdrawSplTokens,
+} from "rollup-kit-web";
+import { accountBytes, banner, login, options, rpcFor, send } from "rollup-kit-web/scripts";
 import * as broker from "../clients/broker/src/index.ts";
 
 const TOKEN = 1_000_000_000n;
@@ -121,14 +148,6 @@ const decoded = async (rpc, account, decode) => {
 };
 
 // --- the door: login tokens and what another wallet can read -------------------
-async function login(signer) {
-  const challenge = await (await fetch(`${o.door}/auth/challenge?pubkey=${signer.address}`)).json();
-  const signature = getBase58Decoder().decode(await signBytes(signer.keyPair.privateKey, getUtf8Encoder().encode(challenge.challenge)));
-  const response = await fetch(`${o.door}/auth/login`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ pubkey: signer.address, challenge: challenge.challenge, signature }) });
-  const body = await response.json().catch(() => ({}));
-  if (!body.token) throw new Error(`login refused for ${signer.address}: ${response.status} ${JSON.stringify(body)}`);
-  return body.token;
-}
 async function door(method, params, token) {
   const response = await fetch(token ? `${o.door}/?token=${token}` : o.door, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
   const text = await response.text();
@@ -152,29 +171,15 @@ const tokens = {};
 /** A rollup transaction, through the door with the sender's token. */
 const viaDoor = (signer) => (o.send ? rpcFor(`${o.door}/?token=${tokens[signer.address]}`) : er);
 const onL1 = (label, instructions, payer, extra) => send(o, l1, `L1 ${label}`, instructions, payer, extra);
-/** The logs and accounts of `payer`'s latest rollup transaction, read on the rollup's own port: the door gives every caller none. */
-async function rollupLogs(payer) {
-  const [latest] = await er.getSignaturesForAddress(payer, { limit: 1 }).send().catch(() => []);
-  const tx = latest ? await er.getTransaction(latest.signature, { encoding: "json", maxSupportedTransactionVersion: 0, commitment: "confirmed" }).send().catch(() => null) : null;
-  const keys = tx?.transaction?.message?.accountKeys ?? [];
-  return [...(tx?.meta?.logMessages ?? []), `accounts: ${keys.join(" ")}`];
-}
-async function inRollup(label, instructions, payer, extra = []) {
-  try {
-    return await send(o, viaDoor(payer), `ER ${label}`, instructions, payer, extra);
-  } catch (error) {
-    if (o.send) error.message += `\n(its logs, from the rollup's own port)\n${(await rollupLogs(payer.address)).join("\n")}`;
-    throw error;
-  }
-}
+/** A rollup transaction through the door; a failure's logs are read on the rollup's own port, since the door gives every caller none. */
+const inRollup = (label, instructions, payer, extra = []) => send(o, viaDoor(payer), `ER ${label}`, instructions, payer, extra, console.log, er);
 async function refused(label, sendIt, code) {
   if (!o.send) return console.log(`[dry-run] ${label}: must be refused with 0x${code.toString(16)}`);
   try {
     await sendIt();
     return check(label, false, "it was accepted");
   } catch (error) {
-    const text = String(error.message);
-    return check(label, text.includes(`"Custom":${code}`) || text.includes(`0x${code.toString(16)}`), broker.explain(text) ?? text.split("\n")[0]);
+    return check(label, error.code === code, broker.explain(String(error.message)) ?? String(error.message).split("\n")[0]);
   }
 }
 
@@ -206,13 +211,13 @@ await onL1("1,000 tokens to the owner, 1,000 dollars to each bidder", [
 if (pool) {
   await onL1("the mock venue's pool: 1,000 dollars", [await createAtaInstruction(admin.address, pool, T), await createAtaInstruction(admin.address, pool, U), await mintToInstruction(U, pool, admin.address, 1_000n * USD)], admin);
 }
-await onL1("the ephemeral token program's vaults for both mints", [await broker.initializeGlobalVault({ payer: admin.address, mint: T }), await broker.initializeGlobalVault({ payer: admin.address, mint: U })], admin);
+await onL1("the ephemeral token program's vaults for both mints", [await initializeGlobalVault({ payer: admin.address, mint: T }), await initializeGlobalVault({ payer: admin.address, mint: U })], admin);
 if (o.send) {
-  check("both vaults exist on L1, owned by the ephemeral token program", (await owner(l1, await broker.globalVaultPda(T))) === EPHEMERAL_SPL_PROGRAM_ID && (await owner(l1, await broker.globalVaultPda(U))) === EPHEMERAL_SPL_PROGRAM_ID);
+  check("both vaults exist on L1, owned by the ephemeral token program", (await owner(l1, await globalVaultPda(T))) === EPHEMERAL_SPL_PROGRAM_ID && (await owner(l1, await globalVaultPda(U))) === EPHEMERAL_SPL_PROGRAM_ID);
   // A vault is 65 bytes: its mint, its token account, its bump.
   const records = async (mint) => {
-    const vault = await accountBytes(l1, await broker.globalVaultPda(mint));
-    const account = addressBytes(await broker.globalVaultTokenPda(mint));
+    const vault = await accountBytes(l1, await globalVaultPda(mint));
+    const account = addressBytes(await globalVaultTokenPda(mint));
     return vault?.data.length === 65 && account.every((byte, i) => vault.data[32 + i] === byte);
   };
   check("each vault's token account is the vault PDA's associated one (assumption 3)", (await records(T)) && (await records(U)));
@@ -236,7 +241,7 @@ if (o.send) {
   measure("top-up of the fee payer", `${toppedUp.ms} ms to confirm on L1, in the rollup ${since(started)} later`);
 }
 
-if (o.send) for (const wallet of [admin, agent, bob, carol, outsider]) tokens[wallet.address] = await login(wallet);
+if (o.send) for (const wallet of [admin, agent, bob, carol, outsider]) tokens[wallet.address] = await login(o.door, wallet);
 if (o.send) check("five wallets logged in to the door with a signed challenge", Object.keys(tokens).length === 5);
 
 const board = await broker.refPda(program);
@@ -263,12 +268,12 @@ if (o.send) check("the vault holds the 1,000 tokens on L1", (await balance(l1, v
 // for the token being sold (empty) before its eata goes in.
 for (const b of [bob, carol]) {
   await onL1(`${b === bob ? "bob" : "carol"}: dollars into the rollup, and a token account there to be paid in`, [
-    await broker.initializeEphemeralAta({ payer: b.address, user: b.address, mint: U }),
-    await broker.depositSplTokens({ authority: b.address, user: b.address, mint: U, source: await ataPda(b.address, U), amount: 1_000n * USD }),
-    await broker.delegateEphemeralAta({ payer: b.address, user: b.address, mint: U, validator }),
+    await initializeEphemeralAta({ payer: b.address, owner: b.address, mint: U }),
+    await depositSplTokens({ authority: b.address, owner: b.address, mint: U, source: await ataPda(b.address, U), amount: 1_000n * USD }),
+    await delegateEphemeralAta({ payer: b.address, owner: b.address, mint: U, validator }),
     await createAtaInstruction(b.address, b.address, T),
-    await broker.initializeEphemeralAta({ payer: b.address, user: b.address, mint: T }),
-    await broker.delegateEphemeralAta({ payer: b.address, user: b.address, mint: T, validator }),
+    await initializeEphemeralAta({ payer: b.address, owner: b.address, mint: T }),
+    await delegateEphemeralAta({ payer: b.address, owner: b.address, mint: T, validator }),
   ], b);
 }
 if (o.send) {
@@ -288,7 +293,7 @@ if (o.send) {
   const listing = await decoded(l1, p.listing, broker.decodeListing);
   check("the listing holds the block in ephemeral custody", listing?.custody === broker.Custody.Ephemeral && listing?.blockQty === BLOCK);
   check("400 left the mandate's vault", (await balance(l1, vaultT)) === 600n * TOKEN);
-  check("and sit in the ephemeral token program's vault token account (assumption 3)", (await balance(l1, await broker.globalVaultTokenPda(T))) === BLOCK);
+  check("and sit in the ephemeral token program's vault token account (assumption 3)", (await balance(l1, await globalVaultTokenPda(T))) === BLOCK);
   check("the listing's token accounts belong to its custodians, never created", (await accountBytes(l1, p.seller)) === null && (await accountBytes(l1, p.keeper)) === null);
 }
 const agentListed = o.send ? await agentNow() : 0n;
@@ -435,20 +440,20 @@ if (swap) {
 // --- 14. everyone takes their tokens out of the rollup ------------------------------------------------------------
 // (a) Only an eata's owner may undelegate it: the token program derives the eata from the signer.
 if (o.send) {
-  const ix = await broker.undelegateEphemeralAta({ owner: bob.address, mint: U });
+  const ix = await undelegateEphemeralAta({ owner: bob.address, mint: U });
   const forged = { ...ix, accounts: [rs(outsider.address), ...ix.accounts.slice(1)] };
   const error = await inRollup("bob's dollars undelegated by the outsider", [forged], outsider).then(() => null, (e) => String(e.message));
   check("an undelegation signed by anyone but the eata's owner is refused", /InvalidSeeds/.test(error ?? ""), error ? error.split("\n")[0] : "it was accepted");
 }
 for (const [who, b, mint, amount] of [["carol's tokens", carol, T, BLOCK], ["carol's change", carol, U, 520n * USD], ["bob's dollars", bob, U, 1_000n * USD]]) {
-  await inRollup(`${who}: back to L1`, [await broker.undelegateEphemeralAta({ owner: b.address, mint })], b);
-  const eata = await broker.eataPda(b.address, mint);
+  await inRollup(`${who}: back to L1`, [await undelegateEphemeralAta({ owner: b.address, mint })], b);
+  const eata = await eataPda(b.address, mint);
   const sent = Date.now();
   if (o.send) {
     await until(async () => (await owner(l1, eata)) === EPHEMERAL_SPL_PROGRAM_ID && u64((await accountBytes(l1, eata)).data, 64) === amount);
     measure(`${who}: undelegation to the eata on L1 holding it`, since(sent));
   }
-  await onL1(`${who}: withdrawn to the wallet`, [await createAtaInstruction(b.address, b.address, mint), await broker.withdrawSplTokens({ owner: b.address, mint, amount })], b);
+  await onL1(`${who}: withdrawn to the wallet`, [await createAtaInstruction(b.address, b.address, mint), await withdrawSplTokens({ owner: b.address, mint, amount })], b);
 }
 
 // --- 15. the owner closes and is paid --------------------------------------------------------------------------------------

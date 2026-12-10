@@ -3,7 +3,7 @@
  * mode, the private rollup. The block and the proceeds are the associated
  * token accounts of the listing's custodian, the escrow the book's
  * custodian's (`custodianPda`), backed by eatas of the ephemeral token
- * program (`espl.ts`). The custodians are never created or delegated: the
+ * program (rollup-kit-web's `espl` builders). The custodians are never created or delegated: the
  * token program lets only an eata's owner undelegate it, and an owner the
  * rollup holds as delegated could not (seen on the local rollup). Each
  * builder is checked byte for byte against an instruction the program
@@ -27,6 +27,9 @@ import {
   commitTail,
   delegationPdas,
   delegationTail,
+  eataPda,
+  globalVaultPda,
+  globalVaultTokenPda,
   instruction,
   pda,
   r,
@@ -36,7 +39,6 @@ import {
   type Int,
 } from "rollup-kit-web";
 import { Opcode } from "./constants.ts";
-import { eataPda, globalVaultPda, globalVaultTokenPda } from "./espl.ts";
 import type { ListBlock } from "./instructions.ts";
 import { bookPda, configPda, listingPda, payerPda, refPda, vaultPda } from "./pda.ts";
 

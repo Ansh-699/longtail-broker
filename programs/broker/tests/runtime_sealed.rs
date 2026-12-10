@@ -1283,14 +1283,14 @@ fn record_private_sale() -> String {
     let ix = list_ix(&world, &m, BLOCK, deadline);
     let meta = send_agent(&mut world, ix).unwrap();
     tape.ix(&world, "listBlockPrivate", &with(&[("agent", q(agent)), ("mandate", q(m)), ("n", "0".into()), ("blockQty", q(BLOCK)), ("deadline", q(deadline))]));
-    let init = |user: Address, mint: Address| ("initializeEphemeralAta", vec![("payer", q(agent)), ("user", q(user)), ("mint", q(mint))]);
+    let init = |owner: Address, mint: Address| ("initializeEphemeralAta", vec![("payer", q(agent)), ("owner", q(owner)), ("mint", q(mint))]);
     tape.espl(
         &meta,
         &[
             init(c.seller, MINT),
             init(c.seller, USDC),
             init(c.keeper, USDC),
-            ("depositSplTokens", vec![("authority", q(m)), ("user", q(c.seller)), ("mint", q(MINT)), ("source", q(vault(&m, &MINT))), ("amount", q(BLOCK))]),
+            ("depositSplTokens", vec![("authority", q(m)), ("owner", q(c.seller)), ("mint", q(MINT)), ("source", q(vault(&m, &MINT))), ("amount", q(BLOCK))]),
         ],
     );
     set_balance(&mut world, &vault(&m, &MINT), 1_000 * TOKEN - BLOCK);
@@ -1299,7 +1299,7 @@ fn record_private_sale() -> String {
     let ix = delegate_ix(&world, &m, &c);
     let meta = send_agent(&mut world, ix).unwrap();
     tape.ix(&world, "delegateListingPrivate", &with(&[("agent", q(agent)), ("mandate", q(m)), ("n", "0".into())]));
-    let delegate = |user: Address, mint: Address| ("delegateEphemeralAta", vec![("payer", q(agent)), ("user", q(user)), ("mint", q(mint)), ("validator", q(validator))]);
+    let delegate = |owner: Address, mint: Address| ("delegateEphemeralAta", vec![("payer", q(agent)), ("owner", q(owner)), ("mint", q(mint)), ("validator", q(validator))]);
     tape.espl(&meta, &[delegate(c.seller, MINT), delegate(c.seller, USDC), delegate(c.keeper, USDC)]);
     world.env.enter_rollup(&[c.listing, c.book]);
     world.post(Quote::new());

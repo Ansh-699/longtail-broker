@@ -157,96 +157,6 @@ fn create_associated(
     )
 }
 
-/// The ephemeral token calls whose official builders (`ephemeral-rollups-
-/// pinocchio` 0.18.2, unchanged in 0.20.1) do not match the program
-/// MagicBlock ships (`SPLxh1…` in `@magicblock-labs/ephemeral-validator`
-/// 2.0.3), as the local rollup showed on 10 Dec 2026. A kit gap: the kit
-/// re-exports those builders.
-pub mod deployed {
-    use super::*;
-
-    /// `DelegateEphemeralAta` with its payer writable: the program pays the
-    /// delegation record's rent from it. The official builder passes the
-    /// payer read-only, and the delegation CPI inside fails with "writable
-    /// privilege escalated".
-    #[allow(clippy::too_many_arguments)]
-    pub fn delegate_eata(
-        payer: &AccountView,
-        eata: &AccountView,
-        espl_program: &AccountView,
-        buffer: &AccountView,
-        record: &AccountView,
-        metadata: &AccountView,
-        delegation_program: &AccountView,
-        system_program: &AccountView,
-        validator: &[u8; 32],
-    ) -> ProgramResult {
-        let metas = [
-            InstructionAccount::writable_signer(payer.address()),
-            InstructionAccount::writable(eata.address()),
-            InstructionAccount::readonly(espl_program.address()),
-            InstructionAccount::writable(buffer.address()),
-            InstructionAccount::writable(record.address()),
-            InstructionAccount::writable(metadata.address()),
-            InstructionAccount::readonly(delegation_program.address()),
-            InstructionAccount::readonly(system_program.address()),
-        ];
-        let mut data = [0u8; 33];
-        data[0] = spl::EphemeralSplDiscriminator::DelegateEphemeralAta as u8;
-        data[1..].copy_from_slice(validator);
-        invoke_signed(
-            &InstructionView {
-                program_id: &spl::ESPL_TOKEN_PROGRAM_ID,
-                accounts: &metas,
-                data: &data,
-            },
-            &[payer, eata, espl_program, buffer, record, metadata, delegation_program, system_program],
-            &[],
-        )
-    }
-
-    /// `WithdrawSplTokens` in the deployed program's order, the eata's
-    /// owner first and signing: `[owner (s), eata (w), vault, mint,
-    /// vault_token (w), destination (w), token_program]`. The official
-    /// builder puts the owner sixth and the program refused it: "require!
-    /// (owner.is_signer()) failed, token_vault.rs:98". It pays `amount` of
-    /// the eata's balance from the program's vault into `destination`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn withdraw(
-        owner: &AccountView,
-        eata: &AccountView,
-        vault: &AccountView,
-        mint: &AccountView,
-        vault_token: &AccountView,
-        destination: &AccountView,
-        token_program: &AccountView,
-        amount: u64,
-        signers: &[Signer],
-    ) -> ProgramResult {
-        let metas = [
-            InstructionAccount::readonly_signer(owner.address()),
-            InstructionAccount::writable(eata.address()),
-            InstructionAccount::readonly(vault.address()),
-            InstructionAccount::readonly(mint.address()),
-            InstructionAccount::writable(vault_token.address()),
-            InstructionAccount::writable(destination.address()),
-            InstructionAccount::readonly(token_program.address()),
-        ];
-        let mut data = [0u8; 9];
-        data[0] = spl::EphemeralSplDiscriminator::WithdrawSplTokens as u8;
-        data[1..].copy_from_slice(&amount.to_le_bytes());
-        invoke_signed(
-            &InstructionView {
-                program_id: &spl::ESPL_TOKEN_PROGRAM_ID,
-                accounts: &metas,
-                data: &data,
-            },
-            &[owner, eata, vault, mint, vault_token, destination, token_program],
-            signers,
-        )
-    }
-}
-
 /// `list_block` with ephemeral custody (mainnet). After the fixed accounts:
 /// `[listing_custodian, book_custodian, espl_program, ata_program,
 /// block_eata (w), proceeds_eata (w), escrow_eata (w), global_vault,
@@ -337,17 +247,18 @@ pub fn delegate_custody<'a>(
     for (group, (owner, mint)) in head[1..].as_chunks::<4>().0.iter().zip(owners) {
         let [eata, buffer, record, metadata] = group;
         check_eata(eata, owner, mint)?;
-        deployed::delegate_eata(
-            agent,
+        spl::DelegateEphemeralAta {
+            payer: agent,
             eata,
-            espl_program,
-            buffer,
-            record,
-            metadata,
+            espl_token_program: espl_program,
+            delegation_buffer: buffer,
+            delegation_record: record,
+            delegation_metadata: metadata,
             delegation_program,
             system_program,
-            validator,
-        )?;
+            validator: Some(Address::new_from_array(*validator)),
+        }
+        .invoke()?;
     }
     Ok(tails)
 }
@@ -380,14 +291,7 @@ pub fn open_auction(
     let payer_seeds = seeds!(PAYER_SEED, &pb);
     let listing_key = listing.address().to_bytes();
     let crank_accounts = match cranks {
-        [crank_account, hydra_program, ..] => {
-            if *hydra_program.address() != crank::HYDRA_EPHEMERAL_PROGRAM_ID
-                || *crank_account.address() != crank::crank_address(payer.address(), &listing_key)
-            {
-                return Err(KitError::MagicBlockInvalidAccount.into());
-            }
-            Some(crank_account)
-        }
+        [crank_account, hydra_program, ..] => Some((crank_account, hydra_program)),
         [_] => return Err(ProgramError::NotEnoughAccountKeys),
         [] => None,
     };
@@ -406,7 +310,7 @@ pub fn open_auction(
         permission_program,
         &[Signer::from(&payer_seeds), Signer::from(&book_seeds)],
     )?;
-    let Some(crank_account) = crank_accounts else {
+    let Some((crank_account, hydra_program)) = crank_accounts else {
         return Ok(());
     };
     let clock = Clock::get()?;
@@ -418,27 +322,26 @@ pub fn open_auction(
         crank::SchedMeta::writable(listing_key),
         crank::SchedMeta::writable(book.address().to_bytes()),
     ];
-    crank::ephemeral::create::<{ crank::SCHEDULE_DATA_MAX }>(
+    // `schedule_at` checks the vault, the Magic and Hydra programs and the
+    // crank's address. Its authority is zero: nobody can cancel it.
+    crank::schedule_at(
         payer,
         crank_account,
         magic_vault,
         magic_program,
-        &crank::CreateArgs {
-            seed: listing_key,
-            authority: [0; 32],
-            // One second late rather than one slot early.
-            start_slot: clock
-                .slot
-                .saturating_add(wait.saturating_add(1).saturating_mul(SLOTS_PER_SECOND)),
-            interval_slots: CLEAR_RETRY_SLOTS,
-            remaining: CLEAR_ATTEMPTS,
-            priority_tip: 0,
-            cu_limit: 0,
-            scheduled: &[crank::ScheduledIx {
-                program_id: program_id.to_bytes(),
-                metas: &metas,
-                data: &[opcode::CLEAR],
-            }],
+        hydra_program,
+        listing_key,
+        [0; 32],
+        // One second late rather than one slot early.
+        clock
+            .slot
+            .saturating_add(wait.saturating_add(1).saturating_mul(SLOTS_PER_SECOND)),
+        CLEAR_RETRY_SLOTS,
+        CLEAR_ATTEMPTS,
+        crank::ScheduledIx {
+            program_id: program_id.to_bytes(),
+            metas: &metas,
+            data: &[opcode::CLEAR],
         },
         &[Signer::from(&payer_seeds)],
     )
@@ -527,32 +430,28 @@ pub fn exit_custody(
             return Err(KitError::InvalidAccount.into());
         }
         let expected = spl::EphemeralAta::find_pda(custodian.account.address(), mint.address()).0;
-        // The deployed program's eata is 80 bytes (`owner, mint, amount`,
-        // then its bump and padding), not the crate's 72: the amount is
-        // what is read.
+        // The deployed program's eata is exactly 80 bytes.
         if *eata.address() != expected
             || !eata.owned_by(&spl::ESPL_TOKEN_PROGRAM_ID)
-            || eata.data_len() < spl::EphemeralAta::LEN
+            || eata.data_len() != spl::EphemeralAta::LEN
         {
             return Err(KitError::InvalidAccount.into());
         }
-        let mut raw = [0u8; 8];
-        raw.copy_from_slice(&bytes(eata)[64..72]);
-        let amount = u64::from_le_bytes(raw);
+        let amount = spl::EphemeralAta::try_from_bytes(bytes(eata))?.amount;
         if amount == 0 {
             continue;
         }
-        deployed::withdraw(
-            custodian.account,
+        spl::WithdrawSplTokens {
+            owner: custodian.account,
             eata,
             vault,
             mint,
-            vault_token,
-            account,
+            vault_ata: vault_token,
+            destination: account,
             token_program,
             amount,
-            &signer,
-        )?;
+        }
+        .invoke_signed(&signer)?;
     }
     Ok(())
 }

@@ -72,7 +72,7 @@ async function refused(label, instructions, payer, code) {
     await send(o, rpc, label, instructions, payer);
     check(label, false, "the program accepted it");
   } catch (error) {
-    check(label, String(error.message).includes(`"Custom":${code}`) || String(error.message).includes(`0x${code.toString(16)}`), broker.explain(error.message) ?? "refused");
+    check(label, error.code === code, broker.explain(error.message) ?? "refused");
   }
 }
 

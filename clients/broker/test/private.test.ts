@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { AccountRole, address, type AccountMeta, type Address, type Instruction } from "@solana/kit";
-import { EPHEMERAL_SPL_PROGRAM_ID, addressBytes } from "rollup-kit-web";
+import { EPHEMERAL_SPL_PROGRAM_ID, addressBytes, delegateEphemeralAta, depositSplTokens, eataPda, initializeEphemeralAta, undelegateEphemeralAta, withdrawSplTokens } from "rollup-kit-web";
 import { describe, expect, it } from "vitest";
 
 import * as broker from "../src/index.ts";
@@ -34,12 +34,13 @@ const programBuilders: Record<string, (a: Args) => Promise<Instruction>> = {
   closeBookPrivate: (a) => broker.closeBookPrivate(program, a as Parameters<typeof broker.closeBookPrivate>[1]),
 };
 
+// The kit's builders: the program's calls must be the ones the kit's client makes.
 const esplBuilders: Record<string, (a: Args) => Promise<Instruction>> = {
-  initializeEphemeralAta: (a) => broker.initializeEphemeralAta(a as Parameters<typeof broker.initializeEphemeralAta>[0]),
-  depositSplTokens: (a) => broker.depositSplTokens(a as Parameters<typeof broker.depositSplTokens>[0]),
-  delegateEphemeralAta: (a) => broker.delegateEphemeralAta(a as Parameters<typeof broker.delegateEphemeralAta>[0]),
-  undelegateEphemeralAta: (a) => broker.undelegateEphemeralAta(a as Parameters<typeof broker.undelegateEphemeralAta>[0]),
-  withdrawSplTokens: (a) => broker.withdrawSplTokens(a as Parameters<typeof broker.withdrawSplTokens>[0]),
+  initializeEphemeralAta: (a) => initializeEphemeralAta(a as Parameters<typeof initializeEphemeralAta>[0]),
+  depositSplTokens: (a) => depositSplTokens(a as Parameters<typeof depositSplTokens>[0]),
+  delegateEphemeralAta: (a) => delegateEphemeralAta(a as Parameters<typeof delegateEphemeralAta>[0]),
+  undelegateEphemeralAta: (a) => undelegateEphemeralAta(a as Parameters<typeof undelegateEphemeralAta>[0]),
+  withdrawSplTokens: (a) => withdrawSplTokens(a as Parameters<typeof withdrawSplTokens>[0]),
 };
 
 describe("the private path's client against the per build", () => {
@@ -70,14 +71,14 @@ describe("the private path's client against the per build", () => {
 
   it("a bidder moves its own dollars in and out with the same builders", async () => {
     const [bidder, usdc, validator] = [address("8qbHbw2BbbTHBW1sbeqakYXVKRQM8Ne7pLK7m6CVfeR"), address("CktRuQ2mttgRGkXJtyksdKHjUdc2C4TgDzyB98oEzy8"), address("GDgYcjcHU6KjJjwTGbwm8nhuB1FJ4nwfkGcFr3G9kaMZ")];
-    const eata = await broker.eataPda(bidder, usdc);
-    const deposit = plain(await broker.depositSplTokens({ authority: bidder, user: bidder, mint: usdc, source: bidder, amount: 5n }));
+    const eata = await eataPda(bidder, usdc);
+    const deposit = plain(await depositSplTokens({ authority: bidder, owner: bidder, mint: usdc, source: bidder, amount: 5n }));
     expect(deposit.data).toBe("020500000000000000");
     expect(deposit.accounts[0]).toEqual([eata, false, true]);
     expect(deposit.accounts[5]).toEqual([bidder, true, false]);
-    const delegate = await broker.delegateEphemeralAta({ payer: bidder, user: bidder, mint: usdc, validator });
+    const delegate = await delegateEphemeralAta({ payer: bidder, owner: bidder, mint: usdc, validator });
     expect(hex(delegate.data!)).toBe(`04${hex(addressBytes(validator))}`);
     // Without a validator the delegation names none.
-    expect(hex((await broker.delegateEphemeralAta({ payer: bidder, user: bidder, mint: usdc })).data!)).toBe("04");
+    expect(hex((await delegateEphemeralAta({ payer: bidder, owner: bidder, mint: usdc })).data!)).toBe("04");
   });
 });
