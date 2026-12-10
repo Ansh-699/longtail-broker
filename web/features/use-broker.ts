@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Address, Instruction } from "@solana/kit";
 import type { SigningWallet } from "rollup-kit-web";
-import { fetchDecisions, fetchDepth, fetchMandate, fetchMandates, fetchReport, fetchToken, send } from "./chain.ts";
+import { fetchChart, fetchDecisions, fetchDepth, fetchMandate, fetchMandates, fetchReport, fetchToken, send } from "./chain.ts";
 
 /** Calls `read` now and every `intervalMs`; a change of `key` drops the old value. */
 function usePolled<T>(read: () => Promise<T>, intervalMs: number, key: string) {
@@ -53,6 +53,7 @@ export const useDecisions = (mandate: string) => usePolled(() => fetchDecisions(
 export const useReport = (mandate: string) => usePolled(() => fetchReport(mandate), 15_000, mandate);
 /** `null` while no token is chosen. Asked every 30 seconds, which is how long the Worker keeps an answer. */
 export const useToken = (mint: string | null) => usePolled(async () => (mint ? fetchToken(mint) : null), 30_000, mint ?? "");
+export const useChart = (mint: string | null) => usePolled(async () => (mint ? fetchChart(mint) : null), 60_000, mint ?? "");
 export const useDepth = (mint: string | null, decimals: number | null) => usePolled(async () => (mint && decimals !== null ? fetchDepth(mint, decimals) : null), 30_000, `${mint ?? ""}:${decimals ?? ""}`);
 
 export interface ActionState {

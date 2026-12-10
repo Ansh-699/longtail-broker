@@ -226,7 +226,7 @@ describe("the Worker", () => {
     const w = world(() => reply({ data: { attributes: { name: "Thin", symbol: "THIN", decimals: 9, price_usd: "0.5" } } }));
     const first = await handle(get(`/v1/token/${MINT}`), ENV, w.deps);
     expect(first.status).toBe(200);
-    expect(await first.json()).toMatchObject({ symbol: "THIN", decimals: 9, priceUsd: 0.5, attribution: "Powered by CoinGecko" });
+    expect(await first.json()).toMatchObject({ symbol: "THIN", decimals: 9, priceUsd: 0.5, attribution: ATTRIBUTION });
     expect(first.headers.get("cache-control")).toBe("public, max-age=30");
     expect(first.headers.get("access-control-allow-origin")).toBe("https://broker.example");
     w.advance(29_999);
@@ -266,7 +266,7 @@ describe("the Worker", () => {
     const listed = { data: [{ ...one, attributes: { address: one.attributes.address, reserve_in_usd: "20000" } }] };
     const w = world((url) => reply(url.includes("/pools/multi/") ? { data: [one] } : listed));
     const shown = await handle(get(`/v1/pools/${MINT}?decimals=9`), ENV, w.deps);
-    expect(await shown.json()).toMatchObject({ rToken: "10000000000000", rUsdc: "10000000000", feeBps: 30, midPx: "1000000", attribution: "Powered by CoinGecko" });
+    expect(await shown.json()).toMatchObject({ rToken: "10000000000000", rUsdc: "10000000000", feeBps: 30, midPx: "1000000", attribution: ATTRIBUTION });
     expect(w.calls.map((call) => call.url)).toEqual([
       `https://pro-api.coingecko.com/api/v3/onchain/networks/solana/tokens/${MINT}/pools?page=1`,
       `https://pro-api.coingecko.com/api/v3/onchain/networks/solana/pools/multi/${one.attributes.address}?include_composition=true`,

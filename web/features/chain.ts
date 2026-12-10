@@ -92,6 +92,8 @@ export interface TokenInfo {
 
 export const fetchToken = (mint: string) => worker<TokenInfo>(`/v1/token/${mint}`);
 export const fetchDepth = (mint: string, decimals: number) => worker<Depth & { attribution: string }>(`/v1/pools/${mint}?decimals=${decimals}`);
+/** The report's market line: 15-minute closes of the token's deepest pool, in dollars per whole token. */
+export const fetchChart = (mint: string) => worker<{ pool: string; points: [number, number][] }>(`/v1/chart/${mint}`);
 export const fetchDecisions = async (mandate: string) => (await worker<{ decisions: Decision[] }>(`/v1/mandates/${mandate}/decisions`)).decisions;
 export const fetchReport = async (mandate: string) => (await worker<{ report: Report }>(`/v1/mandates/${mandate}/report`)).report;
 

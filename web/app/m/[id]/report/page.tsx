@@ -5,8 +5,9 @@ import { useParams } from "next/navigation";
 import { address, isAddress } from "@solana/kit";
 import { PX_SCALE } from "../../../../../clients/broker/src/index.ts";
 import { CONFIG } from "../../../../features/chain.ts";
-import { decisionTitle, explorerTx, formatPx, formatUnits, formatUsdc, reportFigures, type Report } from "../../../../features/model.ts";
-import { useDecisions, useMandate, useReport, useToken } from "../../../../features/use-broker.ts";
+import { decisionTitle, explorerTx, formatPx, formatUnits, formatUsdc, marketLine, reportFigures, type Report } from "../../../../features/model.ts";
+import { useChart, useDecisions, useMandate, useReport, useToken } from "../../../../features/use-broker.ts";
+import { Attribution } from "../../../attribution.tsx";
 
 /** The report: the price achieved against the estimate of dumping it all at once, and every decision behind it. */
 export default function ReportPage() {
@@ -15,18 +16,21 @@ export default function ReportPage() {
   return <ReportView id={id} />;
 }
 
-/** Each fill's price over time, with the dump estimate as a line. */
-function FillsChart({ report, decimals }: { report: Report; decimals: number }) {
+/** Each fill's price over time, against the market (the deepest pool's closes) and the dump estimate. */
+function FillsChart({ report, decimals, line }: { report: Report; decimals: number; line: [number, number][] }) {
   const fills = report.fills.filter((f) => BigInt(f.qty) > 0n).map((f) => ({ ...f, px: (BigInt(f.usdc) * PX_SCALE) / BigInt(f.qty) }));
-  if (fills.length === 0) return <p className="muted">No sales yet.</p>;
-  const levels = [...fills.map((f) => Number(f.px)), ...(report.dump_px === null ? [] : [Number(report.dump_px)])];
+  const market = marketLine(line, decimals);
+  if (fills.length === 0 && market.length === 0) return <p className="muted">No sales yet.</p>;
+  const levels = [...fills.map((f) => Number(f.px)), ...market.map(([, px]) => px), ...(report.dump_px === null ? [] : [Number(report.dump_px)])];
   const [low, high] = [Math.min(...levels) * 0.98, Math.max(...levels) * 1.02];
-  const [first, last] = [fills[0].ts, fills[fills.length - 1].ts];
+  const times = [...fills.map((f) => f.ts), ...market.map(([time]) => time)];
+  const [first, last] = [Math.min(...times), Math.max(...times)];
   const x = (ts: number) => 40 + (last === first ? 260 : ((ts - first) / (last - first)) * 520);
   const y = (px: number) => 170 - ((px - low) / (high - low || 1)) * 150;
   return (
-    <svg viewBox="0 0 600 200" role="img" aria-label="Price of each sale over time, against the dump estimate" style={{ width: "100%" }}>
+    <svg viewBox="0 0 600 200" role="img" aria-label="Price of each sale over time, against the market and the dump estimate" style={{ width: "100%" }}>
       <line x1="40" y1="170" x2="580" y2="170" stroke="var(--line)" />
+      {market.length > 1 && <polyline points={market.map(([time, px]) => `${x(time)},${y(px)}`).join(" ")} fill="none" stroke="var(--muted)" strokeWidth="1.5" />}
       {report.dump_px !== null && (
         <>
           <line x1="40" x2="580" y1={y(Number(report.dump_px))} y2={y(Number(report.dump_px))} stroke="var(--bad)" strokeDasharray="4 4" />
@@ -47,6 +51,7 @@ function ReportView({ id }: { id: string }) {
   const { data: report, error } = useReport(id);
   const { data: decisions } = useDecisions(id);
   const { data: token } = useToken(view?.mandate.mint ?? null);
+  const { data: chart } = useChart(view?.mandate.mint ?? null);
   const decimals = token?.decimals ?? null;
 
   if (error && !report) return <p className="error">{error}</p>;
@@ -63,6 +68,7 @@ function ReportView({ id }: { id: string }) {
         <div className="figure"><span className="muted">Dump estimate at listing</span><strong>{figures.estimate}</strong></div>
         <div className="figure"><span className="muted">Difference</span><strong className={figures.better === null ? "" : figures.better ? "good" : "bad"}>{figures.difference}</strong></div>
       </div>
+      <Attribution />
       <p>
         {formatUnits(BigInt(report.qty_sold), decimals)} of {formatUnits(BigInt(report.qty_total), decimals)} tokens sold for {formatUsdc(BigInt(report.proceeds))}: {formatUnits(BigInt(report.sold_in_auction), decimals)} in the auction and {formatUnits(BigInt(report.sold_in_slices), decimals)} in slices.
       </p>
@@ -71,8 +77,9 @@ function ReportView({ id }: { id: string }) {
 
       <h2>Sales</h2>
       <div className="card">
-        <FillsChart report={report} decimals={decimals} />
-        <p className="muted">Large dots: the auction. Small dots: slices. Powered by CoinGecko.</p>
+        <FillsChart report={report} decimals={decimals} line={chart?.points ?? []} />
+        <p className="muted">Large dots: the auction. Small dots: slices. Grey line: the market, 15-minute closes of the token's deepest pool over the last day.</p>
+        <Attribution />
       </div>
 
       <h2>Every decision</h2>

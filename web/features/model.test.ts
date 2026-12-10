@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
-import { MandateStatus } from "../../clients/broker/src/index.ts";
-import { countdown, decisionTitle, dumpNow, explorerTx, formatPx, formatUnits, formatUsdc, inputFromParsed, minPxFromPrice, parseUnits, progress, readForm, reportFigures, statusChip, type Report } from "./model.ts";
+import { BidMode, Custody, MandateStatus } from "../../clients/broker/src/index.ts";
+import { biddingNote, countdown, decisionTitle, dumpNow, explorerTx, formatPx, formatUnits, formatUsdc, inputFromParsed, marketLine, minPxFromPrice, parseUnits, progress, readForm, reportFigures, statusChip, type Report } from "./model.ts";
 
 const TOKEN = 1_000_000_000n;
 const USD = 1_000_000n;
@@ -135,6 +135,24 @@ describe("depth and the report", () => {
     // A day after the listing the estimate is no longer kept: no number rather than a wrong one.
     expect(reportFigures({ ...report, dump_px: null, difference_bps: null }, 9)).toEqual({ achieved: "$1.168888", estimate: "–", difference: "–", better: null });
     expect(reportFigures({ ...report, achieved_px: null, dump_px: null, difference_bps: null }, 9).achieved).toBe("–");
+  });
+
+  it("draws the market line in the program's prices, oldest first", () => {
+    // A dollar for a 9-decimal token is 1e6 USDC atoms per 1e9 token atoms; for a 6-decimal one, 1e9.
+    expect(marketLine([[200, 1.5], [100, 1]], 9)).toEqual([[100, 1_000_000], [200, 1_500_000]]);
+    expect(marketLine([[100, 1]], 6)).toEqual([[100, 1_000_000_000]]);
+    expect(marketLine([[100, 0], [200, -1], [300, Number.NaN], [Number.NaN, 1]], 9)).toEqual([]);
+    // The line and the fills share one scale: a fill at 1.20 sits on a close of 1.20.
+    expect(marketLine([[1, 1.2]], 9)[0][1]).toBe(Number(formatPx(1_200_000n, 9).slice(1)) * 1_000_000);
+  });
+
+  it("promises bid privacy only where the listing has it", () => {
+    expect(biddingNote({ custody: Custody.Ephemeral, mode: BidMode.Direct })).toMatch(/^Bids sealed/);
+    for (const listing of [{ custody: Custody.Spl, mode: BidMode.CommitReveal }, { custody: Custody.Spl, mode: BidMode.Direct }]) {
+      expect(biddingNote(listing)).not.toMatch(/sealed:|cannot|can read a bid/);
+    }
+    // Never that the number of bidders or who bid is hidden.
+    for (const custody of [Custody.Ephemeral, Custody.Spl]) for (const mode of [BidMode.Direct, BidMode.CommitReveal]) expect(biddingNote({ custody, mode })).not.toMatch(/who bid is hidden|number of bid/i);
   });
 
   it("titles a decision and links its transaction", () => {

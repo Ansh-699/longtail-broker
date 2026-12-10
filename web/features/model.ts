@@ -2,7 +2,7 @@
  * What the pages show, as pure functions of what the chain, the Worker and
  * the agent returned. No React and no network here, so all of it is tested.
  */
-import { MandateStatus, PX_SCALE, dumpOut, dumpPx, type Mandate } from "../../clients/broker/src/index.ts";
+import { BidMode, Custody, MandateStatus, PX_SCALE, dumpOut, dumpPx, type Listing, type Mandate } from "../../clients/broker/src/index.ts";
 
 const USDC_DECIMALS = 6;
 
@@ -223,3 +223,31 @@ export const decisionTitle = (kind: string) => TITLES[kind] ?? kind;
 
 /** A transaction on the explorer for the cluster in use. */
 export const explorerTx = (signature: string, cluster: string) => `https://explorer.solana.com/tx/${encodeURIComponent(signature)}${cluster === "mainnet" ? "" : `?cluster=${encodeURIComponent(cluster)}`}`;
+
+/**
+ * The report's market line: the Worker's `[unix seconds, dollars per whole
+ * token]` closes as program prices (USDC atoms per 1e9 token atoms), oldest
+ * first, dropping anything that is not a positive price.
+ */
+export function marketLine(points: [number, number][], decimals: number): [number, number][] {
+  const scale = (1_000_000 * Number(PX_SCALE)) / 10 ** decimals;
+  return points
+    .filter(([time, close]) => Number.isFinite(time) && Number.isFinite(close) && close > 0)
+    .map(([time, close]): [number, number] => [time, close * scale])
+    .sort((a, b) => a[0] - b[0]);
+}
+
+/**
+ * What the auction card says about who can see the bids: exactly what this
+ * listing's custody and bid mode give, and no more. A wallet's own rollup
+ * signatures are visible to others, so who bid is never claimed hidden.
+ */
+export function biddingNote(listing: Pick<Listing, "mode" | "custody">): string {
+  if (listing.custody === Custody.Ephemeral) {
+    return "Bids sealed: no wallet, the agent and the seller included, can read a bid or the reserve until the auction clears. That a wallet sent a bid is not hidden.";
+  }
+  if (listing.mode === BidMode.CommitReveal) {
+    return "Bids are hashes until the deadline, then opened. This ledger is public: anyone can read the reserve, the opened bids and who bid.";
+  }
+  return "Bids are in the clear on this ledger: a test configuration, not a sealed auction.";
+}

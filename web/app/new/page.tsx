@@ -1,12 +1,13 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { address, isAddress } from "@solana/kit";
 import { mandatePda } from "../../../clients/broker/src/index.ts";
 import { CONFIG, createMandateInstructions, parseSentence } from "../../features/chain.ts";
 import { dumpNow, formatPx, formatUnits, formatUsdc, inputFromParsed, readForm, type FormInput, type FormProblem } from "../../features/model.ts";
 import { useAction, useDepth, useToken } from "../../features/use-broker.ts";
+import { Attribution } from "../attribution.tsx";
 import { useSession } from "../providers.tsx";
 
 const EMPTY: FormInput = { quantity: "", minPrice: "", deadlineHours: "", maxSlice: "", minGapSeconds: "" };
@@ -28,6 +29,11 @@ export default function NewMandate() {
   const [reading, setReading] = useState(false);
   const [note, setNote] = useState<string | null>(null);
   const action = useAction(wallet);
+  // `/new?mint=<address>` starts with that token chosen.
+  useEffect(() => {
+    const given = new URLSearchParams(window.location.search).get("mint");
+    if (given && isAddress(given)) setMint(given);
+  }, []);
 
   const validMint = isAddress(mint) ? mint : null;
   const { data: token, error: tokenError } = useToken(validMint);
@@ -75,7 +81,8 @@ export default function NewMandate() {
           <div className="card">
             <label htmlFor="mint">Token (mint address)</label>
             <input id="mint" className="mono" value={mint} onChange={(e) => setMint(e.target.value.trim())} aria-invalid={mint !== "" && !validMint} />
-            {token && <p className="muted">{token.name ?? "Unknown"} ({token.symbol ?? "?"}), {token.decimals ?? "?"} decimals{token.priceUsd !== null ? `, about $${token.priceUsd}` : ""}. {token.attribution}</p>}
+            {token && <p className="muted">{token.name ?? "Unknown"} ({token.symbol ?? "?"}), {token.decimals ?? "?"} decimals{token.priceUsd !== null ? `, about $${token.priceUsd}` : ""}.</p>}
+            {token && <Attribution />}
             {tokenError && validMint && <p className="error">{tokenError}</p>}
 
             <label htmlFor="sentence">Say what you want in plain words</label>
@@ -127,7 +134,7 @@ export default function NewMandate() {
                 <p className="muted">Enter a quantity to see what dumping it at once would return.</p>
               )}
               <p className="muted">The estimate treats the pools as constant-product. Concentrated liquidity pays more near the current price, so a real dump would likely return somewhat more than this.</p>
-              <p className="muted">{depth.attribution}</p>
+              <Attribution />
             </>
           )}
         </aside>

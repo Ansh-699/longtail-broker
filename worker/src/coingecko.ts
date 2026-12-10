@@ -6,7 +6,8 @@
  * 30 seconds, and every display answer carries the attribution line.
  */
 
-export const ATTRIBUTION = "Powered by CoinGecko";
+/** CoinGecko's attribution, on every display answer. All of it comes from the onchain endpoints, hence both lines. */
+export const ATTRIBUTION = "Data by CoinGecko API (https://www.coingecko.com/en/api). On-chain data provided by GeckoTerminal (https://www.geckoterminal.com)";
 export const PRO_BASE = "https://pro-api.coingecko.com/api/v3/";
 /** How long a display answer is reused, in milliseconds. */
 export const DISPLAY_TTL_MS = 30_000;

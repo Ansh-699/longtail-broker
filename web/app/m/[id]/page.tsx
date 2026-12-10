@@ -5,8 +5,9 @@ import { useParams } from "next/navigation";
 import { address, isAddress } from "@solana/kit";
 import { ListingStatus, MandateStatus } from "../../../../clients/broker/src/index.ts";
 import { CONFIG, cancelInstructions, closeInstructions } from "../../../features/chain.ts";
-import { countdown, decisionTitle, explorerTx, formatPx, formatUnits, formatUsdc, progress, statusChip } from "../../../features/model.ts";
+import { biddingNote, countdown, decisionTitle, explorerTx, formatPx, formatUnits, formatUsdc, progress, statusChip } from "../../../features/model.ts";
 import { useAction, useDecisions, useMandate, useNow, useReport, useToken } from "../../../features/use-broker.ts";
+import { Attribution } from "../../attribution.tsx";
 import { useSession } from "../../providers.tsx";
 
 /** One mandate: where it stands, the live auction as a countdown only, and every decision the agent took. */
@@ -82,7 +83,7 @@ function MandateView({ id }: { id: string }) {
             {tokens(listing.blockQty)} tokens are on offer. Bids close in <strong>{countdown(listing.deadline, now)}</strong>
             {listing.revealUntil > listing.deadline ? `, and are opened by ${countdown(listing.revealUntil, now)} from now` : ""}.
           </p>
-          <p className="muted">Bids hidden. Nobody, including the agent, sees a bid or the reserve price until the auction clears.</p>
+          <p className="muted">{biddingNote(listing)}</p>
         </div>
       )}
       {listing && listing.status !== ListingStatus.Open && listing.clearQty > 0n && (
@@ -112,7 +113,8 @@ function MandateView({ id }: { id: string }) {
           {d.tx_sig && <a href={explorerTx(d.tx_sig, CONFIG.cluster)}>Transaction {d.tx_sig.slice(0, 12)}…</a>}
         </div>
       ))}
-      <p className="muted">Market figures in the inputs are kept for 24 hours. Powered by CoinGecko.</p>
+      <p className="muted">Market figures in the inputs are kept for 24 hours.</p>
+      <Attribution />
     </>
   );
 }

@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import "./globals.css";
+import { Attribution } from "./attribution.tsx";
 import { Providers } from "./providers.tsx";
 import { SessionButton } from "./session-button.tsx";
 
@@ -23,7 +24,9 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
             <SessionButton />
           </header>
           <main>{children}</main>
-          <footer className="site muted">Market data: Powered by CoinGecko</footer>
+          <footer className="site">
+            <Attribution />
+          </footer>
         </Providers>
       </body>
     </html>
