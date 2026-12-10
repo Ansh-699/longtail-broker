@@ -10,6 +10,7 @@ tests. The source is restored after every mutant.
     pnpm build:program && pnpm build:mock-swap
     python3 scripts/mutate.py            # every mutant
     python3 scripts/mutate.py slice      # only the ones whose name contains "slice"
+    python3 scripts/mutate.py --per      # the private-rollup build's mutants, against its suites
 """
 import json, os, shutil, subprocess, sys
 from pathlib import Path
@@ -19,6 +20,7 @@ SRC = ROOT / "programs/broker/src"
 OUT = ROOT / "target/deploy-mutant"
 FAST = ["runtime_auction", "runtime_mandate", "runtime_slice", "runtime_rollup"]
 SLOW = ["runtime_property"]
+PER_FAST = ["runtime_sealed", "runtime_auction", "runtime_mandate", "runtime_slice"]
 
 # (name, file, original text (must occur exactly once), replacement)
 MUTANTS = [
@@ -43,7 +45,7 @@ MUTANTS = [
     ("bid: before the auction opened", "auction.rs", "if l.status != listing_status::OPEN || b.phase != 0 || b.reserve_px == 0 || now >= l.deadline {", "if l.status != listing_status::OPEN || b.phase != 0 || now >= l.deadline {"),
     ("bid: twice by one bidder", "auction.rs", "if b.find(&key).is_some() {", "if false {"),
     ("bid: a sealed bid may lock too little", "auction.rs", "if locked < cost(l.min_bid_qty, l.min_px).ok_or(overflow)? {", "if false {"),
-    ("bid: someone else's escrow", "auction.rs", "if b.listing != listing.address().to_bytes() || escrow.address().to_bytes() != b.escrow {\n        return Err(KitError::InvalidAccount.into());\n    }\n    let now = now()?;\n    if l.status != listing_status::OPEN || b.phase != 0 || b.reserve_px == 0", "if b.listing != listing.address().to_bytes() {\n        return Err(KitError::InvalidAccount.into());\n    }\n    let now = now()?;\n    if l.status != listing_status::OPEN || b.phase != 0 || b.reserve_px == 0"),
+    ("bid: someone else's escrow", "auction.rs", "if b.listing != listing.address().to_bytes() || escrow.address().to_bytes() != b.escrow {\n        return Err(KitError::InvalidAccount.into());\n    }\n    // An unsealed book", "if b.listing != listing.address().to_bytes() {\n        return Err(KitError::InvalidAccount.into());\n    }\n    // An unsealed book"),
     ("cost: rounded down, against the seller", "auction.rs", "u64::try_from(product.div_ceil(u128::from(PX_SCALE))).ok()", "u64::try_from(product / u128::from(PX_SCALE)).ok()"),
     ("reveal: any opening matches", "auction.rs", "if entry.px != 0 || commitment(&listing_key, &bidder, px, qty, &salt) != entry.commitment {", "if entry.px != 0 {"),
     ("reveal: a bid may cost more than it locked", "auction.rs", "if cost(qty, px).is_none_or(|cost| cost > entry.locked) {", "if false {"),
@@ -83,14 +85,33 @@ MUTANTS = [
     ("token: a new owner goes unnoticed", "token.rs", "Ok(data[32..64] == *authority.as_ref() && data[72..76] == [0; 4] && data[129..133] == [0; 4])", "Ok(data[72..76] == [0; 4] && data[129..133] == [0; 4])"),
 ]
 
+# The `per` build's private path (`sealed.rs` and what calls it), against
+# `runtime_sealed` first.
+PER_MUTANTS = [
+    ("bid: on an unsealed private book", "auction.rs", "    if l.needs_seal() && b.sealed == 0 {\n        return Err(Error::NotSealed.into());\n    }\n", ""),
+    ("open: the book is not recorded as sealed", "auction.rs", "        b.sealed = 1;\n", ""),
+    ("open: the book is not sealed at all", "auction.rs", "        crate::sealed::open_auction(program_id, mandate, listing, book, bump, clear_at, rest)?;\n", "        let _ = (mandate, listing, bump, clear_at, rest);\n"),
+    ("open: any permission account", "sealed.rs", "    if *permission.address() != acl::permission_pda_from_permissioned_account(book.address()) {\n        return Err(KitError::InvalidAccount.into());\n    }\n", ""),
+    ("open: any crank address", "sealed.rs", "                || *crank_account.address() != crank::crank_address(payer.address(), &listing_key)\n", "\n"),
+    ("open: any Hydra program", "sealed.rs", "            if *hydra_program.address() != crank::HYDRA_EPHEMERAL_PROGRAM_ID\n                ||", "            if"),
+    ("open: a lone crank account is taken as none", "sealed.rs", "        [_] => return Err(ProgramError::NotEnoughAccountKeys),\n        [] => None,", "        _ => None,"),
+    ("open: the crank fires a second early", "sealed.rs", "wait.saturating_add(1).saturating_mul(SLOTS_PER_SECOND)", "wait.saturating_mul(SLOTS_PER_SECOND)"),
+    ("custody: any program as the ephemeral token program", "sealed.rs", "    if *program.address() != spl::ESPL_TOKEN_PROGRAM_ID {", "    if false {"),
+    ("custody: any account holds the block", "sealed.rs", "        || *a.block_t.address() != token::canonical(&listing_key, &mint_key)\n", "\n"),
+    ("custody: any account takes the escrow", "sealed.rs", "        || *a.escrow.address() != token::canonical(&book_key, &usdc_key)\n", "\n"),
+    ("withdraw: any eata", "sealed.rs", "        if *eata.address() != expected\n            || !eata.owned_by", "        if !eata.owned_by"),
+    ("withdraw: an eata of any program", "sealed.rs", "            || !eata.owned_by(&spl::ESPL_TOKEN_PROGRAM_ID)\n", "\n"),
+    ("withdraw: an empty eata is withdrawn too", "sealed.rs", "        if amount == 0 {\n            continue;\n        }\n", ""),
+]
+
 
 def run(command, env=None, quiet=True):
     return subprocess.run(command, cwd=ROOT, env=env, capture_output=quiet, text=True)
 
 
-def test_binaries():
+def test_binaries(features, names):
     """The built test executables, by test name."""
-    result = run(["cargo", "test", "-p", "broker", "--features", "runtime-tests", "--no-run", "--message-format=json"])
+    result = run(["cargo", "test", "-p", "broker", "--features", features, "--no-run", "--message-format=json"])
     if result.returncode != 0:
         sys.exit("the tests do not build:\n" + result.stderr[-2000:])
     found = {}
@@ -99,9 +120,9 @@ def test_binaries():
             message = json.loads(line)
         except ValueError:
             continue
-        if message.get("reason") == "compiler-artifact" and message.get("executable") and message["target"]["name"] in FAST + SLOW:
+        if message.get("reason") == "compiler-artifact" and message.get("executable") and message["target"]["name"] in names:
             found[message["target"]["name"]] = message["executable"]
-    missing = [name for name in FAST + SLOW if name not in found]
+    missing = [name for name in names if name not in found]
     if missing:
         sys.exit(f"no test binary for {missing}")
     return found
@@ -115,15 +136,19 @@ def killed_by(binaries, names, env):
 
 
 def main():
-    only = sys.argv[1] if len(sys.argv) > 1 else ""
-    binaries = test_binaries()
+    per = "--per" in sys.argv
+    args = [arg for arg in sys.argv[1:] if arg != "--per"]
+    only = args[0] if args else ""
+    fast, slow = (PER_FAST, []) if per else (FAST, SLOW)
+    binaries = test_binaries("runtime-tests,per" if per else "runtime-tests", fast + slow)
+    program_features = "bpf-entrypoint,per" if per else "bpf-entrypoint"
     OUT.mkdir(parents=True, exist_ok=True)
     shutil.copy(ROOT / "target/deploy/mock_swap.so", OUT / "mock_swap.so")
     env = {**os.environ, "SBF_OUT_DIR": str(OUT)}
     env.pop("DLP_SO", None)
 
     survivors, broken = [], []
-    chosen = [m for m in MUTANTS if only in m[0]]
+    chosen = [m for m in (PER_MUTANTS if per else MUTANTS) if only in m[0]]
     for index, (name, file, original, replacement) in enumerate(chosen, 1):
         path = SRC / file
         source = path.read_text()
@@ -133,12 +158,12 @@ def main():
             continue
         try:
             path.write_text(source.replace(original, replacement))
-            build = run(["cargo", "build-sbf", "--manifest-path", "programs/broker/Cargo.toml", "--features", "bpf-entrypoint", "--sbf-out-dir", str(OUT)])
+            build = run(["cargo", "build-sbf", "--manifest-path", "programs/broker/Cargo.toml", "--features", program_features, "--sbf-out-dir", str(OUT)])
             if build.returncode != 0:
                 broken.append(name)
                 print(f"[{index}/{len(chosen)}] NO BUILD  {name}")
                 continue
-            by = killed_by(binaries, FAST, env) or killed_by(binaries, SLOW, env)
+            by = killed_by(binaries, fast, env) or killed_by(binaries, slow, env)
         finally:
             path.write_text(source)
         if by:

@@ -699,6 +699,12 @@ fn the_whole_private_sale_from_listing_to_closed_book() {
     let mut wrong = good.clone();
     wrong.accounts[11] = w(eata(&c.book, &USDC));
     assert_err(world.env.send_payer(wrong), KitError::InvalidAccount);
+    // Another real eata of the ephemeral token program, the right size,
+    // holding a balance: still not the listing's, so not read.
+    install_eata(&mut world, &c.book, &USDC, 480 * USD);
+    let mut wrong = good.clone();
+    wrong.accounts[14] = w(eata(&c.book, &USDC));
+    assert_err(world.env.send_payer(wrong), KitError::InvalidAccount);
     let owner_before = world.env.owner(&eata(&c.listing, &USDC));
     world.env.set_owner(eata(&c.listing, &USDC), SWAP);
     assert_err(world.env.send_payer(good.clone()), KitError::InvalidAccount);
