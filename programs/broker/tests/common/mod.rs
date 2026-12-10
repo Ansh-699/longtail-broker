@@ -11,7 +11,7 @@ pub use broker::{
     state::*,
     Error, ID,
 };
-pub use rollup_kit::{pinocchio::error::ProgramError, reference::Slot, Error as KitError};
+pub use rollup_kit::{account::program_data_address, pinocchio::error::ProgramError, reference::Slot, Error as KitError};
 pub use rollup_kit_test::*;
 
 pub const LOCAL: [u8; 32] = [0; 32];
@@ -141,6 +141,10 @@ impl World {
         env.create_mint(USDC, 6);
         let reporter = env.funded(Keypair::new_from_array([4; 32]));
         let agent = env.funded(Keypair::new_from_array([5; 32]));
+        // LiteSVM loads the program with no upgrade authority; the admin
+        // deployed it.
+        let admin = env.payer.pubkey();
+        env.set_upgrade_authority(Some(admin));
         Self {
             env,
             reporter,
@@ -188,10 +192,15 @@ impl World {
         data
     }
 
+    /// `init_config`'s accounts before the delegation tail.
+    pub fn init_accounts(&self) -> Vec<AccountMeta> {
+        vec![ws(self.admin()), w(config()), w(payer_pda()), r(SYSTEM), r(self.env.program_data())]
+    }
+
     pub fn init(&mut self, validator: [u8; 32], mode: u8, reveal_secs: u32) -> Sent {
         self.validator = validator;
         let data = Self::init_data(validator, &self.reporter.pubkey(), mode, reveal_secs);
-        let mut accounts = vec![ws(self.admin()), w(config()), w(payer_pda()), r(SYSTEM)];
+        let mut accounts = self.init_accounts();
         if self.rollup() {
             accounts.extend(self.env.delegation_tail(&payer_pda()));
         }

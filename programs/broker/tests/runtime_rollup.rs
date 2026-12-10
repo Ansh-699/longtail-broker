@@ -135,7 +135,7 @@ fn init_delegates_the_payer_to_the_mock_delegation_program() {
 fn init_in_rollup_mode_needs_the_delegation_tail() {
     let Some(mut world) = world(Dlp::Mock) else { return };
     let data = World::init_data(VALIDATOR, &world.reporter.pubkey(), bid_mode::DIRECT, 0);
-    let head = vec![ws(world.admin()), w(config()), w(payer_pda()), r(SYSTEM)];
+    let head = world.init_accounts();
     assert_err(
         world.env.send_payer(world.env.ix(data.clone(), head.clone())),
         ProgramError::NotEnoughAccountKeys,

@@ -3,10 +3,15 @@
 // build in rollup mode: sealed book, ephemeral token custody).
 //
 //   ID=$(solana-keygen pubkey <a throwaway keypair>); SWAP=$(solana-keygen pubkey <another>)
+//   AUTHORITY=<a third throwaway keypair file>   # the upgrade authority, which init_config requires
 //   BROKER_PROGRAM_ID=$ID cargo build-sbf --manifest-path programs/broker/Cargo.toml --features bpf-entrypoint,per --sbf-out-dir <dir>
 //   cargo build-sbf --manifest-path programs/broker/tests/mock_swap/Cargo.toml --sbf-out-dir <dir>
-//   LOCAL_ROLLUP_PRIVATE=1 ../rollup-kit/scripts/local-rollup.sh "$ID=<dir>/broker.so" "$SWAP=<dir>/mock_swap.so" -- \
-//     node scripts/local-e2e.mjs --program $ID --swap $SWAP --send [--crank]
+//   LOCAL_ROLLUP_PRIVATE=1 ../rollup-kit/scripts/local-rollup.sh "$ID=<dir>/broker.so@$AUTHORITY" "$SWAP=<dir>/mock_swap.so" -- \
+//     node scripts/local-e2e.mjs --program $ID --swap $SWAP --authority $AUTHORITY --send [--crank]
+//
+// The program is loaded upgradeable with that authority, which signs
+// init_config as the admin: loaded without one ("$ID=<dir>/broker.so"),
+// upgrades are disabled and init_config is refused.
 //
 // Local services it needs beyond the two validators (L1 on 8899, the rollup
 // on 7799, identity mAGicPQYBMvcYveUZA5F5UNNwyHvfYh5xkLS2Fr1mev):
@@ -74,7 +79,7 @@ import {
   w,
   withdrawSplTokens,
 } from "rollup-kit-web";
-import { accountBytes, banner, login, options, rpcFor, send } from "rollup-kit-web/scripts";
+import { accountBytes, banner, loadSigner, login, options, rpcFor, send } from "rollup-kit-web/scripts";
 import * as broker from "../clients/broker/src/index.ts";
 
 const TOKEN = 1_000_000_000n;
@@ -162,7 +167,9 @@ async function readAs(account, token) {
 const shown = (read) => (read.data ? `${read.data.length} bytes returned` : read.missing ? "answered as if it did not exist" : `refused: ${read.refused}`);
 
 // --- wallets ---------------------------------------------------------------------
-const [admin, ownerKey, agent, bob, carol, outsider, tokenMint, usdcMint] = await Promise.all(Array.from({ length: 8 }, () => generateKeyPairSigner()));
+if (o.send && !o.get("authority")) throw new Error("--authority <keypair file>: the upgrade authority the program was loaded with, which signs init_config");
+const admin = o.send ? await loadSigner(o.get("authority")) : await generateKeyPairSigner();
+const [ownerKey, agent, bob, carol, outsider, tokenMint, usdcMint] = await Promise.all(Array.from({ length: 7 }, () => generateKeyPairSigner()));
 if (!o.send) console.log("(dry run: every instruction is built for placeholder wallets and printed)");
 const T = tokenMint.address;
 const U = usdcMint.address;

@@ -33,7 +33,7 @@ fn init_config_refuses_bad_settings_addresses_and_short_data() {
     let mut world = World::new();
     let admin = world.admin();
     let reporter = world.reporter.pubkey();
-    let accounts = vec![ws(admin), w(config()), w(payer_pda()), r(SYSTEM)];
+    let accounts = world.init_accounts();
     // An unknown bid mode, and commit-and-reveal without a usable window.
     for (mode, reveal) in [
         (2u8, 60u32),
@@ -55,7 +55,7 @@ fn init_config_refuses_bad_settings_addresses_and_short_data() {
     );
     // The two accounts the other way round.
     let data = World::init_data(LOCAL, &reporter, bid_mode::DIRECT, 0);
-    let swapped = vec![ws(admin), w(payer_pda()), w(config()), r(SYSTEM)];
+    let swapped = vec![ws(admin), w(payer_pda()), w(config()), r(SYSTEM), r(world.env.program_data())];
     assert_err(
         world.env.send_payer(world.env.ix(data.clone(), swapped)),
         KitError::InvalidAccount,
@@ -68,7 +68,8 @@ fn init_config_refuses_bad_settings_addresses_and_short_data() {
     );
     // An admin who is named but did not sign.
     let other = stranger(&mut world);
-    let unsigned = vec![w(admin), w(config()), w(payer_pda()), r(SYSTEM)];
+    let mut unsigned = accounts.clone();
+    unsigned[0] = w(admin);
     assert_err(
         world.env.send(world.env.ix(data.clone(), unsigned), &[&other]),
         ProgramError::MissingRequiredSignature,
@@ -78,6 +79,50 @@ fn init_config_refuses_bad_settings_addresses_and_short_data() {
         .env
         .send_payer(world.env.ix(data, accounts))
         .expect("init_config");
+}
+
+#[test]
+fn only_the_upgrade_authority_inits() {
+    let mut world = World::new();
+    let data = World::init_data(LOCAL, &world.reporter.pubkey(), bid_mode::DIRECT, 0);
+    let good = world.init_accounts();
+    let admin = world.env.payer.insecure_clone();
+    let send = |world: &mut World, accounts: Vec<AccountMeta>, signer: &Keypair| {
+        let ix = world.env.ix(data.clone(), accounts);
+        world.env.send(ix, &[signer])
+    };
+
+    // Not this program's ProgramData account: the program account itself,
+    // another program's ProgramData, an account of another owner.
+    for wrong in [ID, program_data_address(&SWAP), config()] {
+        let mut accounts = good.clone();
+        accounts[4] = r(wrong);
+        assert_err(send(&mut world, accounts, &admin), KitError::InvalidAccount);
+    }
+    // Missing altogether.
+    assert_err(
+        send(&mut world, good[..4].to_vec(), &admin),
+        ProgramError::NotEnoughAccountKeys,
+    );
+    // Another key that signs, and the authority named but not signing.
+    let squatter = stranger(&mut world);
+    let mut accounts = good.clone();
+    accounts[0] = ws(squatter.pubkey());
+    assert_err(send(&mut world, accounts, &squatter), KitError::Unauthorized);
+    let mut accounts = good.clone();
+    accounts[0] = w(admin.pubkey());
+    assert_err(
+        send(&mut world, accounts, &squatter),
+        ProgramError::MissingRequiredSignature,
+    );
+    // A program whose upgrades are disabled: nobody inits it.
+    world.env.set_upgrade_authority(None);
+    assert_err(send(&mut world, good.clone(), &admin), KitError::Unauthorized);
+    assert!(!world.env.exists(&config()), "nothing was created");
+
+    world.env.set_upgrade_authority(Some(admin.pubkey()));
+    send(&mut world, good, &admin).expect("init_config by the upgrade authority");
+    assert_eq!(world.env.get::<Config>(&config()).admin, admin.pubkey().to_bytes());
 }
 
 #[test]

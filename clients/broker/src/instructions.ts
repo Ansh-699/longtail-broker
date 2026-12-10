@@ -16,6 +16,7 @@ import {
   commitTail,
   delegationTail,
   instruction,
+  programDataPda,
   r,
   rs,
   w,
@@ -38,13 +39,13 @@ export interface InitConfig {
   revealSecs: number;
 }
 
-/** 0 `init_config` (mainnet; first come). */
+/** 0 `init_config` (mainnet; once, signed by the program's upgrade authority as `admin`). */
 export async function initConfig(program: Address, a: InitConfig): Promise<Instruction> {
-  const [config, payer] = await Promise.all([configPda(program), payerPda(program)]);
+  const [config, payer, programData] = await Promise.all([configPda(program), payerPda(program), programDataPda(program)]);
   const validator = a.validator ?? ZERO_ADDRESS;
   const data = new Data(Opcode.INIT_CONFIG).key(validator).key(a.reporter).key(a.usdcMint).key(a.swapProgram).u8(a.bidMode).u32(a.revealSecs);
   const tail = rollup(validator) ? await delegationTail(payer, program) : [];
-  return instruction(program, data, [ws(a.admin), w(config), w(payer), r(SYSTEM_PROGRAM_ID), ...tail]);
+  return instruction(program, data, [ws(a.admin), w(config), w(payer), r(SYSTEM_PROGRAM_ID), r(programData), ...tail]);
 }
 
 export interface SetConfig {

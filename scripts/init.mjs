@@ -5,6 +5,11 @@
 //     [--validator <rollup validator>] [--bid-mode direct|commit-reveal] [--reveal 60] \
 //     [--topup <lamports>] [--keypair <admin file>] [--reporter-keypair <file>] --send
 //
+// --keypair is the program's upgrade authority: init_config takes the
+// program's ProgramData account and refuses any other signer, so nobody can
+// init a fresh deploy first. The script reads the ProgramData account and
+// stops before sending if the key is not the one it names.
+//
 // Without --validator the program runs in local mode: nothing is delegated
 // and there is no fee payer to fund. With it, init_config delegates the
 // payer, and a payer holding only its rent cannot commit
@@ -14,8 +19,8 @@
 //
 // A dry run unless --send: it builds every instruction for placeholder
 // wallets and reads no key file.
-import { address, generateKeyPairSigner } from "@solana/kit";
-import { ZERO_ADDRESS, topUp, topUpRentPoolPda, transferInstruction } from "rollup-kit-web";
+import { address, generateKeyPairSigner, getAddressDecoder } from "@solana/kit";
+import { ZERO_ADDRESS, programDataPda, topUp, topUpRentPoolPda, transferInstruction } from "rollup-kit-web";
 import { accountBytes, banner, loadSigner, options, rpcFor, send } from "rollup-kit-web/scripts";
 import * as broker from "../clients/broker/src/index.ts";
 
@@ -33,6 +38,12 @@ const admin = o.send ? await loadSigner(o.keypair) : await generateKeyPairSigner
 const reporter = o.send && o.get("reporter-keypair") ? await loadSigner(o.get("reporter-keypair")) : admin;
 if (!o.send) console.log("(dry run: instructions are built for a placeholder admin)");
 if (o.send && (await accountBytes(l1, await broker.configPda(program)))) throw new Error(`${program} is already initialised`);
+if (o.send) {
+  // ProgramData: 4 bytes of state, the slot (8), then the authority as an option (tag at 12, key at 13).
+  const programData = await accountBytes(l1, await programDataPda(program));
+  const authority = programData?.data[12] === 1 ? getAddressDecoder().decode(programData.data.subarray(13, 45)) : null;
+  if (authority !== admin.address) throw new Error(`init_config must be signed by the program's upgrade authority (${authority ?? "none: upgrades are disabled"}), not ${admin.address}`);
+}
 
 await send(o, l1, "init_config", [
   await broker.initConfig(program, {

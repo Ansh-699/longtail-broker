@@ -10,10 +10,15 @@
 // made up and says so.
 //
 //   pnpm build:program && pnpm build:mock-swap && (cd agent && cargo build)
+//   solana-keygen new --no-bip39-passphrase -o target/e2e/authority-keypair.json   # throwaway
 //   solana-test-validator --reset --ledger <dir> \
-//     --bpf-program <broker id> target/deploy/broker.so --bpf-program <swap id> target/deploy/mock_swap.so
+//     --upgradeable-program <broker id> target/deploy/broker.so target/e2e/authority-keypair.json \
+//     --bpf-program <swap id> target/deploy/mock_swap.so
 //   node scripts/agents-e2e.mjs --program <broker id> --swap <swap id> --l1 localnet \
-//     --agent-bin <target dir>/debug/broker-agent --data-dir <an empty directory>
+//     --authority target/e2e/authority-keypair.json --agent-bin <target dir>/debug/broker-agent --data-dir <an empty directory>
+//
+// The authority is the program's upgrade authority, which init_config
+// requires; it is the admin and the reporter here.
 //
 // Local only: it hands freshly generated keys to the agent processes in
 // their environment, which is fine for throwaway keys on a ledger that is
@@ -21,6 +26,7 @@
 // shortest auction the agent's rules allow is five). Exit code 1 if a
 // check fails.
 import { spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { address, createKeyPairSignerFromPrivateKeyBytes, lamports } from "@solana/kit";
 import { ATA_PROGRAM_ID, Data, SYSTEM_PROGRAM_ID, TOKEN_PROGRAM_ID, addressBytes, ataPda, instruction, pda, r, rs, w, ws } from "rollup-kit-web";
@@ -32,9 +38,9 @@ const USD = 1_000_000n;
 const SERVICE_TOKEN = "local-test-token";
 const [DATA_PORT, API_PORT] = [18791, 18790];
 
-const o = options({ program: process.env.BROKER_PROGRAM_ID, swap: "", "agent-bin": "", "data-dir": "" });
+const o = options({ program: process.env.BROKER_PROGRAM_ID, swap: "", "agent-bin": "", "data-dir": "", authority: "" });
 if (!/127\.0\.0\.1|localhost/.test(o.l1)) throw new Error("this script is for a local validator only: --l1 localnet");
-if (!o.program || !o.swap || !o["agent-bin"] || !o["data-dir"]) throw new Error("--program, --swap, --agent-bin and --data-dir are all required");
+if (!o.program || !o.swap || !o["agent-bin"] || !o["data-dir"] || !o.authority) throw new Error("--program, --swap, --authority, --agent-bin and --data-dir are all required");
 o.send = true;
 const [program, swap] = [address(o.program), address(o.swap)];
 const rpc = rpcFor(o.l1);
@@ -47,12 +53,13 @@ function check(name, pass, detail = "") {
 const step = (label, instructions, payer, extra = []) => send(o, rpc, label, instructions, payer, extra, () => console.log(`  ${label}`));
 
 /** A signer whose secret can be handed to a child process as the 64-byte JSON `solana-keygen` writes. */
-async function wallet() {
-  const seed = crypto.getRandomValues(new Uint8Array(32));
+async function wallet(seed = crypto.getRandomValues(new Uint8Array(32))) {
   const signer = await createKeyPairSignerFromPrivateKeyBytes(seed);
   return { signer, address: signer.address, json: JSON.stringify([...seed, ...addressBytes(signer.address)]) };
 }
-const [admin, owner, agent, keen, cautious, tokenMint, usdcMint] = await Promise.all([1, 2, 3, 4, 5, 6, 7].map(wallet));
+// The upgrade authority's throwaway keypair file: its first 32 bytes are the seed.
+const admin = await wallet(Uint8Array.from(JSON.parse(readFileSync(o.authority, "utf8")).slice(0, 32)));
+const [owner, agent, keen, cautious, tokenMint, usdcMint] = await Promise.all([1, 2, 3, 4, 5, 6].map(() => wallet()));
 const [T, U] = [tokenMint.address, usdcMint.address];
 const pool = await pda(swap, ["pool"]);
 

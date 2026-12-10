@@ -3,7 +3,7 @@
 use pinocchio::{cpi::Signer, error::ProgramError, AccountView, Address, ProgramResult};
 use pinocchio_system::instructions::Transfer;
 use rollup_kit::{
-    account::{bytes_mut, create_pda, init_header, load_mut, Layout},
+    account::{bytes_mut, create_pda, init_header, load_mut, require_upgrade_authority, Layout},
     magicblock::{self, DelegationTail},
     seeds, Error as KitError, Reader,
 };
@@ -22,28 +22,29 @@ fn check_bids(mode: u8, reveal_secs: u32) -> ProgramResult {
     Ok(())
 }
 
-/// 0 `init_config` (mainnet; first come, so deploy and initialise in one
-/// script): `[admin (s,w), config (w), payer (w), system_program]`, then in
-/// rollup mode one delegation tail for the payer. Data `validator [32]`
-/// (zero = local mode), `reporter [32]`, `usdc_mint [32]`, `swap_program
-/// [32]`, `bid_mode u8`, `reveal_secs u32`.
+/// 0 `init_config` (mainnet; the program's upgrade authority, once):
+/// `[admin (s,w), config (w), payer (w), system_program, program_data]`,
+/// then in rollup mode one delegation tail for the payer. `program_data` is
+/// this program's ProgramData account, which names the upgrade authority:
+/// only that key may initialise, so nobody can init a fresh deploy first and
+/// own its config. Data `validator [32]` (zero = local mode), `reporter
+/// [32]`, `usdc_mint [32]`, `swap_program [32]`, `bid_mode u8`,
+/// `reveal_secs u32`.
 pub fn init_config(
     program_id: &Address,
     accounts: &[AccountView],
     data: &mut Reader,
 ) -> ProgramResult {
-    let [admin, config, payer, system, tail @ ..] = accounts else {
+    let [admin, config, payer, system, program_data, tail @ ..] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
+    require_upgrade_authority(program_id, program_data, admin)?;
     let validator = data.key()?;
     let reporter = data.key()?;
     let usdc_mint = data.key()?;
     let swap_program = data.key()?;
     let mode = data.u8()?;
     let reveal_secs = data.u32()?;
-    if !admin.is_signer() {
-        return Err(ProgramError::MissingRequiredSignature);
-    }
     check_bids(mode, reveal_secs)?;
     if usdc_mint == [0; 32] {
         return Err(Error::InvalidParameter.into());

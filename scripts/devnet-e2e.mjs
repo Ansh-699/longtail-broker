@@ -4,15 +4,20 @@
 // the loser's refund, a slice through the swap venue, a slice the program
 // must refuse, and the payout, with every balance checked to the atom.
 //
-// Local (fresh keys and a local airdrop; nothing leaves this machine):
+// Local (fresh keys and a local airdrop; nothing leaves this machine). The
+// program is loaded upgradeable, its upgrade authority a throwaway keypair
+// that becomes the admin: init_config takes only that key.
 //
 //   pnpm build:program && pnpm build:mock-swap
+//   solana-keygen new --no-bip39-passphrase -o target/e2e/authority-keypair.json
 //   solana-test-validator --reset --ledger <dir> \
-//     --bpf-program <broker id> target/deploy/broker.so --bpf-program <swap id> target/deploy/mock_swap.so
-//   node scripts/devnet-e2e.mjs --program <broker id> --swap <swap id> --l1 localnet --send
+//     --upgradeable-program <broker id> target/deploy/broker.so target/e2e/authority-keypair.json \
+//     --bpf-program <swap id> target/deploy/mock_swap.so
+//   node scripts/devnet-e2e.mjs --program <broker id> --swap <swap id> --l1 localnet \
+//     --keypair target/e2e/authority-keypair.json --send
 //
-// Devnet (spends SOL from --keypair, which becomes the admin; the program
-// must be deployed and not yet initialised):
+// Devnet (spends SOL from --keypair, the program's upgrade authority, which
+// becomes the admin; the program must be deployed and not yet initialised):
 //
 //   node scripts/devnet-e2e.mjs --program <id> --swap <mock swap id> --keypair <file> --send
 //
@@ -77,7 +82,8 @@ async function refused(label, instructions, payer, code) {
 }
 
 // --- wallets -------------------------------------------------------------
-const admin = !o.send || local ? await generateKeyPairSigner() : await loadSigner(o.keypair);
+if (o.send && !o.get("keypair")) throw new Error("--keypair <the program's upgrade authority>: only that key may send init_config");
+const admin = o.send ? await loadSigner(o.get("keypair")) : await generateKeyPairSigner();
 const [owner, agent, bob, carol, tokenMint, usdcMint] = await Promise.all([1, 2, 3, 4, 5, 6].map(() => generateKeyPairSigner()));
 if (!o.send) console.log("(dry run: instructions are built for placeholder wallets)");
 if (o.send && local) {
