@@ -181,7 +181,9 @@ pnpm check:secrets                   # no key material in the tree
 # live CoinGecko checks, with a key in the environment of one command:
 (cd agent && cargo test --test live -- --ignored)
 COINGECKO_LIVE=1 pnpm vitest run worker/test/live.test.ts
-# no key in the client bundle (after the build above; each must print nothing, or 0):
+# no key in the client bundle (after the build above): the first two print 0; the third prints only
+# "-----BEGIN PUBLIC KEY-----" and "-----BEGIN PRIVATE KEY-----", the prefixes the jose library (via Privy)
+# checks a key string against in importSPKI and importPKCS8, and no CoinGecko key:
 grep -rlE "COINGECKO_API_KEY|PRIVY_APP_SECRET|PRIVY_AUTHORIZATION_KEY|SERVICE_TOKEN|CLOUDFLARE_AI_TOKEN|ANTHROPIC_API_KEY|KEYPAIR_JSON|PRIVY_VERIFICATION_KEY" web/.next/static | wc -l
 grep -rl "x-cg-pro-api-key\|pro-api.coingecko.com" web/.next/static | wc -l
 grep -rhoE "CG-[A-Za-z0-9]{20,}|-----BEGIN [A-Z ]*KEY-----" web/.next/static
