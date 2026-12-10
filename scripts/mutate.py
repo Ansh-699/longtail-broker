@@ -34,6 +34,7 @@ MUTANTS = [
     ("slice: any signer is the agent", "slice.rs", "if !agent.is_signer() || agent.address().to_bytes() != m.agent {", "if !agent.is_signer() {"),
     ("slice: after expiry", "slice.rs", "    if now >= m.expiry {\n        return Err(Error::MandateExpired.into());\n    }\n    if qty == 0 {", "    if qty == 0 {"),
     ("slice: while paused", "slice.rs", "    if state.pause != 0 {\n        return Err(Error::Paused.into());\n    }\n    let m = load_mandate_mut", "    let m = load_mandate_mut"),
+    ("slice: the agent's signature reaches the route", "slice.rs", "            account.is_writable() && !is_mandate,\n            is_mandate,", "            account.is_writable() && !is_mandate,\n            is_mandate || account.is_signer(),"),
     ("slice: other vaults than the mandate's", "slice.rs", "if vault_t.address().to_bytes() != m.vault_t || vault_usdc.address().to_bytes() != m.vault_usdc\n    {", "if false {"),
     ("clear: the reserve is ignored", "auction.rs", "best_bid(&b.entries, b.reserve_px)\n    };", "best_bid(&b.entries, 0)\n    };"),
     ("clear: a cancelled or expired mandate still sells", "auction.rs", "let ended = m.status == mandate_status::CANCELLED || now >= m.expiry;", "let ended = false;"),

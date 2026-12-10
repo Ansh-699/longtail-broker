@@ -257,6 +257,25 @@ fn the_slice_is_measured_on_the_mandate_own_vaults() {
     assert_eq!(balances(&world, &m), (1_000 * TOKEN, 0));
 }
 
+/// The agent signs the transaction, but only the mandate signs the route:
+/// a route that names the agent as the swap's authority, to move the
+/// agent's own tokens, is refused by the swap program for want of that
+/// signature, before any vault check could matter.
+#[test]
+fn a_route_cannot_spend_the_agent_signature() {
+    let (mut world, _owner, m) = setup();
+    let agent = world.agent.insecure_clone();
+    world.env.mint_to(&MINT, &agent.pubkey(), 100 * TOKEN);
+    let extra = world.env.ata(&pool(), &USDC);
+    let mut route = world.route(&m, &extra);
+    route[0] = r(agent.pubkey());
+    route[1] = w(world.env.ata(&agent.pubkey(), &MINT));
+    let ix = world.slice_ix(&agent.pubkey(), &m, 50 * TOKEN, &SWAP, route, &World::swap_data(50 * TOKEN, 45 * USD, 0));
+    assert_err(world.env.send(ix, &[&agent]), ProgramError::MissingRequiredSignature);
+    assert_eq!(world.tokens(&agent.pubkey()), 100 * TOKEN);
+    assert_eq!(balances(&world, &m), (1_000 * TOKEN, 0));
+}
+
 #[test]
 fn a_route_is_at_most_thirty_two_accounts() {
     let (mut world, _owner, m) = setup();
