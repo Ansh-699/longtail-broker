@@ -18,7 +18,7 @@ All three show **fixture data**: account bytes the program wrote in a LiteSVM ru
 
 ## What is verified and what is not
 
-Nothing has touched devnet or mainnet: there are no deploy keys. "Verified" means a command in this README ran and passed on the date given; "local" means on this machine. Counts are from 10 Dec 2026 unless marked 9 Dec.
+Nothing has touched devnet or mainnet: there are no deploy keys. "Verified" means a command in this README ran and passed on the date given; "local" means on this machine. Counts are from 10 Dec 2026.
 
 | Claim | How it was checked |
 | --- | --- |
@@ -32,16 +32,15 @@ Nothing has touched devnet or mainnet: there are no deploy keys. "Verified" mean
 | The TypeScript client matches the program byte for byte, SPL and private path | `pnpm test`: the client rebuilds one accepted instruction of every opcode (`fixtures/broker.json`) and every private-path instruction and ephemeral-token call the `per` build made (`fixtures/private.json`); both fixtures fail their Rust test when stale |
 | The client, the Worker and the web view-model | `pnpm test`: **58 passed**, 3 skipped (the Worker's live tests) |
 | CoinGecko's shapes are the ones the code reads | Live, with the key: `cargo test --test live -- --ignored` in `agent/` (**2 passed**) and `COINGECKO_LIVE=1 pnpm vitest run worker/test/live.test.ts` (**3 passed**), about 25 calls in all. They found two real faults, fixed (see "How CoinGecko API is used") |
-| The agent's rules, form validation, log, report, measurement, top-up status and instruction builders | `cargo test` in `agent/`: **73 passed**; `cargo clippy --all-targets -- -D warnings` clean |
+| The agent's rules, form validation, log, report, measurement, polling plan, top-up status and instruction builders | `cargo test` in `agent/`: **74 passed**; `cargo clippy --all-targets -- -D warnings` clean |
 | The app builds, serves and attributes CoinGecko | `next build` and `next start` against the fixture server; `bash scripts/smoke-web.sh`: **7 of 7** routes with the right status and both attribution links. `web/features/attribution.test.ts` fails if a page that shows CoinGecko data lacks them |
 | No key in the client bundle | the grep in "Verification": no server secret's name, no CoinGecko host or header, no key-shaped value |
-| A whole mandate on a local validator, local mode (9 Dec) | `node scripts/devnet-e2e.mjs ... --send` on solana-test-validator: 26 transactions, 11 of 11 checks, every balance to the atom. `node scripts/agents-e2e.mjs`: the agent binary and two buyers ran a mandate unattended against made-up market data, 13 of 13. **Run on 9 Dec, before this round's changes**: see "Not verified" |
+| A whole mandate on a local validator, local mode | `node scripts/devnet-e2e.mjs ... --send` on solana-test-validator: 26 transactions through the client, **11 of 11** checks, every balance to the atom; on the same ledger `cargo test --test local_validator -- --ignored` in `agent/`: 1 passed. `node scripts/agents-e2e.mjs` on a fresh ledger: the agent binary and two buyer processes ran a mandate unattended against made-up market data, **13 of 13** (listed, opened, cleared, settled, withdrawn, book closed, two slices, the log and the report). Its first run on this round's code failed: the seller refused to start because its polling plan was over the paid plan's monthly calls; fixed by refreshing the pool list every five minutes |
 
 Not verified:
 
 * **Anything on a real rollup.** `scripts/local-e2e.mjs` drives the whole private path on a local private rollup, through the query filtering service on port 6699 with login tokens: bidders' dollars into the rollup, a bid refused before the seal, sealed bids that no other wallet can read from the book or the transaction, clearing by the crank or by hand, settlement, refunds, `withdraw_listing` by hand and its replay, the book's close, a slice, everyone's tokens back on mainnet. It dry-runs (every instruction builds) and **has not run**: `rollup-kit/scripts/local-rollup.sh` is run for each product after the round. It assumes three behaviours of the ephemeral token program that only that run can show (its header lists them).
 * The fee payer top-up against a rollup: the agent runs rollup-kit's tested `TopUp` job and `/status` reads the balance (tested against a JSON-RPC stand-in); `scripts/init.mjs` sends the first top-up (dry-run only).
-* The local-validator runs above were made on 9 Dec. Since then the program gained the `sealed` byte and the `NotSealed` check (neither changes local mode), and the agent's measurement, relist and status changed; `agents-e2e.mjs`'s made-up server was updated to the real API's shapes. Not re-run.
 * Token balances in the private rollup are not hidden by Broker: a bid's lock is its exact cost, so a watcher of the escrow or of a bidder's dollar account learns `px * qty`. Who bid is never hidden (a wallet's rollup signatures are listed to others). The app says neither is hidden.
 * The agent against Jupiter, Privy and Workers AI; the house buyer's loop; the agent driving the private path (the scripts do).
 * The Worker deployed; the app deployed or signed in through Privy (Solana login is switched off in the Privy dashboard).
@@ -77,7 +76,7 @@ cp target/deploy/mock_swap.so target/deploy-per/
 REQUIRE_REAL_DLP=1 cargo test -p broker --features runtime-tests                                              # 103
 SBF_OUT_DIR=$PWD/target/deploy-per REQUIRE_REAL_DLP=1 cargo test -p broker --features runtime-tests,per        # 95
 pnpm test && pnpm typecheck                                                                                   # 58, 3 skipped
-(cd agent && cargo test && cargo clippy --all-targets -- -D warnings)                                         # 73
+(cd agent && cargo test && cargo clippy --all-targets -- -D warnings)                                         # 74
 (cd web && pnpm typecheck)
 ```
 
@@ -134,13 +133,13 @@ CoinGecko's onchain (GeckoTerminal) endpoints are the agent's only view of the m
 
 | Endpoint | Used for | Every |
 | --- | --- | --- |
-| `/onchain/networks/solana/tokens/{mint}/pools` | the token's pools and their reserves: which pools to measure | 30 s per live token (agent); 30 s cache (Worker) |
+| `/onchain/networks/solana/tokens/{mint}/pools` | the token's pools and their reserves: which pools to measure | 5 min per live token (agent); 30 s cache (Worker) |
 | `/onchain/networks/solana/pools/multi/{pools}?include_composition=true` | both sides' liquidity, the pools' own prices and fees: the token's pools seen as one constant-product pool at the market's price. That gives the reference price, the dump estimate, the auction's reserve and a slice's impact | 30 s per live token |
 | `/onchain/networks/solana/pools/{pool}/trades` | net buying over five minutes, which sizes each slice | 30 s per live token |
 | `/onchain/networks/solana/tokens/{mint}` | name, symbol, decimals and price in the mandate form | on demand, 30 s cache |
 | `/onchain/networks/solana/pools/{pool}/ohlcv/minute?aggregate=15&token={mint}` | the report's market line | on demand, 30 s cache |
 
-The key lives only in the Worker (`worker/src`), which proxies the onchain paths for the agent and refuses any other. The agent uses rollup-kit's `feed-kit` client and its decoders through it: a call budget, retries, `Retry-After`, and a refusal to start when its polling plan would outrun the month's quota.
+The key lives only in the Worker (`worker/src`), which proxies the onchain paths for the agent and refuses any other. The agent uses rollup-kit's `feed-kit` client and its decoders through it: a call budget, retries, `Retry-After`, and a refusal to start when its polling plan would outrun the month's quota (two live tokens fit the paid plan's 500,000 calls a month; `runner::polls` is tested).
 
 **What the live tests found** (10 Dec, `agent/tests/live.rs`, `worker/test/live.test.ts`): a token's pool list carries no composition and no fee, even with `include_composition=true`, so round 1's measurement, made from that list, would have measured no real token; it now reads composition from `pools/multi`, which has both sides and `pool_fee_percentage` (null where a venue states no fee: 0.30% is used). And summing the pools' token sides priced BONK at 0.60 of its market price with a 70% spread between pools, which the program's 5% confidence cap refuses; the token is now priced at the pools' own price, weighted by the dollars on their other side, with those dollars as the depth. On BONK's real pools the reference is then within 0.5% of the deepest pool's price with a 0.7% spread. Fixtures keep the confirmed shapes with invented values.
 

@@ -98,7 +98,7 @@ Bids likewise: `bid_mode::DIRECT` for a sealed book, `bid_mode::COMMIT_REVEAL` f
 
 `seller::decide` is a pure function from what the chain says to one next step; `runner.rs` executes it. `rules.rs` holds every number the agent chooses: slices, presets, and at most three auctions per mandate (an auction that sold nothing is run again while one fits before the expiry). `llm.rs` puts the model behind a trait with three guarded uses. `log.rs` is the decision log. `privy.rs` refuses to request a signature for anything but this program and the compute budget. `api.rs` serves the Worker (token required) and `GET /status` (the mode and, in rollup mode, the fee payer's rollup balance against its floor).
 
-Measuring a token (`depth.rs`, live-tested): the token's pool list names the pools (it carries no composition, whatever the query says); `pools/multi` with `include_composition` gives both sides of the ten largest; the five deepest by dollars are seen as one constant-product pool at the pools' own price (weighted by their dollars), with the dollar side as depth. The reference posted is that price, with the pools' disagreement as its confidence.
+Measuring a token (`depth.rs`, live-tested): the token's pool list (asked every five minutes) names the pools (it carries no composition, whatever the query says); `pools/multi` with `include_composition` gives both sides of the ten largest; the five deepest by dollars are seen as one constant-product pool at the pools' own price (weighted by their dollars), with the dollar side as depth. The reference posted is that price, with the pools' disagreement as its confidence.
 
 Slices need a swap venue that takes the mandate's vaults. `jupiter.rs` rewrites Jupiter's swap instruction to use the vaults and refuses a route that needs any signature other than the mandate's. Unproven until mainnet.
 
@@ -108,11 +108,11 @@ The agent drives local mode and SPL custody. It does not drive the private path 
 
 | | LiteSVM | local validator | live API | devnet, rollup, mainnet |
 | --- | --- | --- | --- | --- |
-| Program, local mode | every instruction, refusals, property test, 59 mutants | whole mandates (client script; agent binary), 9 Dec | | no |
+| Program, local mode | every instruction, refusals, property test, 59 mutants | whole mandates (client script; agent binary) | | no |
 | Program, rollup mode, SPL custody | delegation against the real delegation program; commits against a mock Magic program | no | | no |
 | Program, `per` build, private path | listing, delegation, seal, crank, bids, settlement, withdrawal and close against recorders; 14 mutants | no | | no |
-| TypeScript client | byte-for-byte fixtures, SPL and private path | 26 transactions, 9 Dec | | no |
-| Agent: seller and buyers | pure rules and builders | unattended run with made-up market data, 9 Dec | measurement and trades on BONK's pools | no |
+| TypeScript client | byte-for-byte fixtures, SPL and private path | 26 transactions | | no |
+| Agent: seller and buyers | pure rules and builders | unattended run with made-up market data | measurement and trades on BONK's pools | no |
 | Agent: house, rollup mode, Jupiter, Privy, Workers AI | pure parts only | no | | no |
 | Worker | handler tests with the outside world injected | | token, pools, chart through the handler | not deployed |
 | Web app | view-model tests; attribution check | built, served, every route fetched, screenshots (fixture data) | | not deployed |

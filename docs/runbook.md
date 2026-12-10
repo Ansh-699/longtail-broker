@@ -28,7 +28,7 @@ Keys are passed in the environment, never read from files by the services. `.env
 * `GET /status` on the agent: `payer.low` true means the fee payer is under `PAYER_FLOOR_SOL` in the rollup. The top-up job (every 60 s) sends `PAYER_TOPUP_SOL` from the reporter key; if `low` stays true, the reporter key itself is short of SOL on mainnet (the job logs "the keeper ... holds only ...").
 * The agent's log: one line per failed step, with the mandate. A failed step is tried again on the next 15-second tick.
 * The decision log (`BROKER_DB`): every step that sent a transaction, with its signature. Market inputs and reasons are blanked after 24 hours by design.
-* CoinGecko budget: the agent refuses to start when its polling plan (three calls per token every 30 s) would outrun `CG_MONTHLY_BUDGET` or `CG_PER_MINUTE`.
+* CoinGecko budget: the agent refuses to start when its polling plan (per live token: the pool list every five minutes, composition and trades every 30 s) would outrun `CG_MONTHLY_BUDGET` or `CG_PER_MINUTE`. The paid plan's 500,000 calls a month carry two live tokens (`BROKER_MAX_TOKENS`, default 2).
 
 ## Recover
 
