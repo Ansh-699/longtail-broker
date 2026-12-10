@@ -76,7 +76,11 @@ fn fill(d: &Decision) -> Option<Fill> {
 
 pub fn report(totals: &Totals, decisions: &[Decision]) -> Report {
     let fills: Vec<Fill> = decisions.iter().filter_map(fill).collect();
-    let sold = |kind: &str| fills.iter().filter(|f| f.kind == kind).map(|f| f.qty).sum();
+    // Only the agent can slice, and it logs every slice that landed. An
+    // auction's sale may reach the vault through settle's post-commit
+    // action or anyone's withdraw_listing, unlogged here: what the chain
+    // says was sold and is not a slice was sold in an auction.
+    let sold_in_slices: u64 = fills.iter().filter(|f| f.kind == "slice").map(|f| f.qty).sum();
     let achieved_px = (totals.qty_sold > 0)
         .then(|| u128::from(totals.proceeds) * u128::from(PX_SCALE) / u128::from(totals.qty_sold))
         .and_then(|px| u64::try_from(px).ok());
@@ -94,8 +98,8 @@ pub fn report(totals: &Totals, decisions: &[Decision]) -> Report {
         qty_total: totals.qty_total,
         qty_sold: totals.qty_sold,
         proceeds: totals.proceeds,
-        sold_in_auction: sold("auction"),
-        sold_in_slices: sold("slice"),
+        sold_in_auction: totals.qty_sold.saturating_sub(sold_in_slices),
+        sold_in_slices,
         achieved_px,
         dump_px,
         difference_bps,
@@ -165,6 +169,23 @@ mod tests {
         );
         assert_eq!(r.fills[2].qty, 20 * TOKEN, "amounts written as strings count too");
         assert!(r.note.contains("understates"));
+    }
+
+    /// In rollup mode `withdraw_listing` runs as the action `settle`
+    /// schedules (and anyone may send it), so the agent logs no `withdraw`
+    /// for that auction. Slices only the agent can send, and it logs each.
+    #[test]
+    fn an_auction_withdrawn_by_the_action_still_counts_as_sold_in_the_auction() {
+        let mut decisions = history();
+        decisions.retain(|d| d.kind != "withdraw");
+        decisions.push(decision(7, "settle", json!({}), json!({"action": "settle"}), true));
+        let totals = Totals {
+            qty_total: 1_000 * TOKEN,
+            qty_sold: 450 * TOKEN,
+            proceeds: 526 * USD,
+        };
+        let r = report(&totals, &decisions);
+        assert_eq!((r.sold_in_auction, r.sold_in_slices), (400 * TOKEN, 50 * TOKEN));
     }
 
     #[test]
