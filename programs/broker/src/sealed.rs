@@ -290,13 +290,18 @@ pub fn open_auction(
     )
 }
 
-/// Sends the token accounts in `accounts` back to mainnet (rollup). Before
-/// the commit tail: `[espl_program]`, then the `eata` of each account in
-/// order. Returns the commit tail, whose Magic accounts it also uses.
+/// Sends token accounts back to mainnet (rollup): each of `accounts` is
+/// `(token account, its owner, its mint)`. Before the commit tail:
+/// `[espl_program]`, then the `eata` of each account in order. Returns the
+/// commit tail, whose Magic accounts it also uses.
+///
+/// The payer signs, and anyone may send the instructions that come here, so
+/// each account must be `owner`'s associated account and each `eata` its
+/// own: nobody chooses what is undelegated in the listing's name.
 pub fn release_custody<'a>(
     payer: &AccountView,
     payer_signer: &Signer,
-    accounts: &[&AccountView],
+    accounts: &[(&AccountView, &Address, &Address)],
     rest: &'a [AccountView],
 ) -> Result<&'a [AccountView], ProgramError> {
     let (head, tail) = rest
@@ -306,7 +311,12 @@ pub fn release_custody<'a>(
     let [magic_context, _fee_vault, magic_program, ..] = tail else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
-    for (account, eata) in accounts.iter().zip(&head[1..]) {
+    for (&(account, owner, mint), eata) in accounts.iter().zip(&head[1..]) {
+        if *account.address() != token::canonical(&owner.to_bytes(), &mint.to_bytes())
+            || *eata.address() != spl::EphemeralAta::find_pda(owner, mint).0
+        {
+            return Err(KitError::InvalidAccount.into());
+        }
         spl::UndelegateEphemeralAta {
             payer,
             user_ata: account,

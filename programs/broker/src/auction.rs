@@ -424,8 +424,13 @@ pub fn settle(program_id: &Address, accounts: &[AccountView]) -> ProgramResult {
         // The tokens leave the rollup with the listing. The withdrawal on
         // mainnet needs more accounts than an action carries, so it is not
         // scheduled here: see `sealed.rs`.
-        let rest =
-            crate::sealed::release_custody(payer, &payer_signer, &[block_t, proceeds], rest)?;
+        let (mint, usdc) = (Address::new_from_array(m.mint), Address::new_from_array(state.usdc_mint));
+        let rest = crate::sealed::release_custody(
+            payer,
+            &payer_signer,
+            &[(block_t, listing.address(), &mint), (proceeds, listing.address(), &usdc)],
+            rest,
+        )?;
         return Commit::parse(rest, payer, &state.validator)?.commit_and_undelegate(
             listing,
             None,
@@ -540,7 +545,8 @@ pub fn close_book(program_id: &Address, accounts: &[AccountView]) -> ProgramResu
         let payer_signer = Signer::from(&payer_seeds);
         #[cfg(feature = "per")]
         let rest = if load_listing(listing, program_id, true)?.custody == custody_kind::EPHEMERAL {
-            crate::sealed::release_custody(payer, &payer_signer, &[escrow], rest)?
+            let usdc = Address::new_from_array(state.usdc_mint);
+            crate::sealed::release_custody(payer, &payer_signer, &[(escrow, book.address(), &usdc)], rest)?
         } else {
             rest
         };

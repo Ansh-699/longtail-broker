@@ -814,6 +814,64 @@ fn an_unsold_private_listing_comes_home_and_can_be_listed_again() {
     assert_eq!(world.mandate_state(&m).status, mandate_status::LISTED);
 }
 
+/// `settle` and the first `close_book` have the program's payer sign the
+/// undelegation of token accounts in the listing's and the book's name, and
+/// anyone may send both. Only the listing's own associated accounts and
+/// their own eata accounts may be handed over: with a stranger's in their
+/// place, the real ones would stay in the rollup once the listing has left
+/// it, and `withdraw_listing` can never read them back.
+#[test]
+fn only_the_listings_own_token_accounts_are_sent_back_to_mainnet() {
+    let mut world = private_world(false).unwrap();
+    let (_owner, m, c) = delegated(&mut world);
+    let open = open_ix(&world, &m, &c, false);
+    send_agent(&mut world, open).unwrap();
+    let bob = world.wallet(21, 0, 1_000 * USD);
+    // Under the reserve: the auction sells nothing.
+    world.env.send(bid_ix(&world, &bob.pubkey(), &c, 900_000, 100 * TOKEN), &[&bob]).unwrap();
+    world.env.set_time(world.listing_state(&c.listing).deadline);
+    world.clear(&m, &c.listing).unwrap();
+    assert_eq!(world.listing_state(&c.listing).status, listing_status::UNSOLD);
+
+    let strangers = (world.env.ata(&bob.pubkey(), &USDC), eata(&bob.pubkey(), &USDC));
+    let good = settle_ix(&world, &m, &c, &SYSTEM);
+    for (index, wrong) in [
+        // Another token account in place of the block's or the proceeds'.
+        (5, w(strangers.0)),
+        (6, w(c.escrow)),
+        // Another eata in place of the block's or the proceeds'.
+        (12, r(eata(&bob.pubkey(), &MINT))),
+        (13, r(strangers.1)),
+        (13, r(eata(&c.book, &USDC))),
+    ] {
+        let mut bad = good.clone();
+        bad.accounts[index] = wrong;
+        assert_err(world.env.send_payer(bad), KitError::InvalidAccount);
+    }
+    assert_eq!(world.listing_state(&c.listing).status, listing_status::UNSOLD, "a refused settle changes nothing");
+    world.env.send_payer(good.clone()).expect("settle with the listing's own accounts");
+
+    // The commit did not land: a minute later anyone may schedule it again,
+    // still only for the listing's own accounts.
+    world.advance(COMMIT_RETRY_SECONDS);
+    let mut bad = good.clone();
+    bad.accounts[5] = w(strangers.0);
+    assert_err(world.env.send_payer(bad), KitError::InvalidAccount);
+    world.env.send_payer(good).expect("the commit scheduled again");
+
+    world.env.send_payer(refund_ix(&world, &c, &bob.pubkey())).unwrap();
+    let good = close_book_ix(&world, &m, &c, true);
+    for (index, wrong) in [(5, w(strangers.0)), (10, r(strangers.1)), (10, r(eata(&c.listing, &USDC)))] {
+        let mut bad = good.clone();
+        bad.accounts[index] = wrong;
+        assert_err(world.env.send_payer(bad), KitError::InvalidAccount);
+    }
+    assert_eq!(world.book_state(&c.listing).released, 0, "a refused close changes nothing");
+    let meta = world.env.send_payer(good).expect("close_book with the book's own escrow");
+    let released = recorded_calls(&meta, &ESPL);
+    assert_eq!((released[0].accounts[1].address, released[0].accounts[2].address), (c.escrow, eata(&c.book, &USDC)));
+}
+
 // --- the client fixture ------------------------------------------------
 //
 // `clients/broker/test/private.test.ts` rebuilds, byte for byte, every
