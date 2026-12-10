@@ -37,18 +37,22 @@ jobs:
           cargo build-sbf --manifest-path programs/broker/Cargo.toml --features bpf-entrypoint --sbf-out-dir target/deploy
           cargo build-sbf --manifest-path programs/broker/tests/mock_swap/Cargo.toml --sbf-out-dir target/deploy
 
-      # The real delegation program is not fetched here, so the three tests
-      # that need it print a notice and pass; the mock runs the same checks.
-      - name: Unit, encoding and LiteSVM tests; the client fixture must be current
-        working-directory: broker
-        run: cargo test -p broker --features runtime-tests
+      # The real delegation program ships inside MagicBlock's validator
+      # package, where rollup-kit-test finds it; REQUIRE_REAL_DLP makes a
+      # missing binary a failure instead of a skipped test.
+      - name: MagicBlock's validator package (for the real delegation program)
+        run: npm install --global @magicblock-labs/ephemeral-validator@2.0.3
 
-      - name: The private-rollup build compiles and the local suites pass against it
+      - name: Unit and LiteSVM tests; the client fixture must be current
+        working-directory: broker
+        run: REQUIRE_REAL_DLP=1 cargo test -p broker --features runtime-tests
+
+      - name: The private-rollup build, its own suite (runtime_sealed) and the local suites against it
         working-directory: broker
         run: |
           cargo build-sbf --manifest-path programs/broker/Cargo.toml --features bpf-entrypoint,per --sbf-out-dir target/deploy-per
           cp target/deploy/mock_swap.so target/deploy-per/
-          SBF_OUT_DIR=$PWD/target/deploy-per cargo test -p broker --features runtime-tests,per
+          SBF_OUT_DIR=$PWD/target/deploy-per REQUIRE_REAL_DLP=1 cargo test -p broker --features runtime-tests,per
 
   agent:
     runs-on: ubuntu-24.04
@@ -101,3 +105,20 @@ jobs:
         run: |
           pnpm install --frozen-lockfile
           pnpm typecheck
+      - name: Web app build, served against the fixture server, every route fetched
+        working-directory: broker
+        env:
+          NEXT_TELEMETRY_DISABLED: "1"
+          NEXT_PUBLIC_BROKER_PROGRAM_ID: 7dJANDkWDDN93tYiC5N7sfbWZEUWD1kGgky7vPfhjDaw
+          NEXT_PUBLIC_WORKER_URL: http://127.0.0.1:8788
+          NEXT_PUBLIC_L1_RPC_URL: http://127.0.0.1:8788/rpc
+          NEXT_PUBLIC_USDC_MINT: CktRuQ2mttgRGkXJtyksdKHjUdc2C4TgDzyB98oEzy8
+          NEXT_PUBLIC_AGENT_ADDRESS: 8SFqwqnq4whPhs8icwHA2hQg3hUoN1qrCLK1SBx3WKwe
+          NEXT_PUBLIC_CLUSTER: localnet
+        run: |
+          (cd web && pnpm build)
+          node scripts/fixture-server.mjs --port 8788 &
+          (cd web && ./node_modules/.bin/next start -p 3100 -H 127.0.0.1 &)
+          for i in $(seq 60); do curl -s -o /dev/null http://127.0.0.1:3100/ && break; sleep 1; done
+          bash scripts/smoke-web.sh
+          ! grep -rlE "COINGECKO_API_KEY|PRIVY_APP_SECRET|SERVICE_TOKEN|KEYPAIR_JSON|pro-api.coingecko.com" web/.next/static
