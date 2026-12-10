@@ -29,6 +29,8 @@ use rollup_kit::per::{acl, crank, sdk, spl};
 use rollup_kit_test::magic::args::{CommitAndUndelegateArgs, CommitTypeArgs, MagicIntentBundleArgs, UndelegateTypeArgs};
 
 const BLOCK: u64 = 400 * TOKEN;
+/// What every bid on a private listing locks: the whole block at 1.60.
+const LOCK: u64 = 640 * USD;
 const ESPL: Address = spl::ESPL_TOKEN_PROGRAM_ID;
 const HYDRA: Address = crank::HYDRA_EPHEMERAL_PROGRAM_ID;
 const PERMISSION: Address = acl::PERMISSION_PROGRAM_ID;
@@ -80,6 +82,7 @@ fn private_world(real_dlp: bool) -> Option<World> {
         world.env.load_recorder(program);
     }
     world.init(VALIDATOR, bid_mode::DIRECT, 0).expect("init_config in rollup mode");
+    world.bid_lock = LOCK;
     world.env.enter_rollup(&[payer_pda()]);
     world.init_ref().expect("init_ref");
     world.post(Quote::new());
@@ -120,6 +123,7 @@ fn list_ix(world: &World, mandate: &Address, block: u64, deadline: i64) -> Instr
     let mut data = vec![LIST_BLOCK];
     data.extend_from_slice(&block.to_le_bytes());
     data.extend_from_slice(&deadline.to_le_bytes());
+    data.extend_from_slice(&world.bid_lock.to_le_bytes());
     let accounts = vec![
         ws(world.agent.pubkey()),
         r(config()),
@@ -640,7 +644,24 @@ fn a_private_book_takes_no_bid_until_it_is_sealed() {
         .env
         .send(bid_ix(&world, &bob.pubkey(), &c, 1_100_000, 300 * TOKEN), &[&bob])
         .expect("a bid on the sealed book");
-    assert_eq!(world.env.token_balance(&c.escrow), 330 * USD);
+    // The listing's fixed lock, not the bid's 330.
+    assert_eq!(world.env.token_balance(&c.escrow), LOCK);
+}
+
+#[test]
+fn a_private_listing_needs_a_fixed_lock() {
+    let mut world = private_world(false).unwrap();
+    let (_owner, m) = world.owner_with_mandate(11, Terms::default());
+    let deadline = world.now() + 5 * MINUTE;
+    // Bids that locked their exact cost would show it in the escrow's
+    // balance, which the private rollup does not hide.
+    world.bid_lock = 0;
+    let ix = list_ix(&world, &m, BLOCK, deadline);
+    assert_err(send_agent(&mut world, ix), Error::InvalidParameter);
+    world.bid_lock = LOCK;
+    let ix = list_ix(&world, &m, BLOCK, deadline);
+    send_agent(&mut world, ix).expect("list_block with a fixed lock");
+    assert_eq!(world.listing_state(&listing(&m, 0)).bid_lock, LOCK);
 }
 
 #[test]
@@ -655,7 +676,8 @@ fn the_whole_private_sale_from_listing_to_closed_book() {
     world.env.mint_to(&MINT, &carol.pubkey(), 0);
     world.env.send(bid_ix(&world, &bob.pubkey(), &c, 1_100_000, 300 * TOKEN), &[&bob]).unwrap();
     world.env.send(bid_ix(&world, &carol.pubkey(), &c, 1_200_000, BLOCK), &[&carol]).unwrap();
-    assert_eq!(world.env.token_balance(&c.escrow), (330 + 480) * USD);
+    // Both bids locked the same: the escrow shows two bids, not their prices.
+    assert_eq!(world.env.token_balance(&c.escrow), 2 * LOCK);
     world.env.set_time(world.listing_state(&c.listing).deadline);
     world.clear(&m, &c.listing).expect("clear");
     assert_eq!(world.book_state(&c.listing).reserve_px, 0, "the reserve is gone once cleared");
@@ -1283,7 +1305,7 @@ fn record_private_sale() -> String {
 
     let ix = list_ix(&world, &m, BLOCK, deadline);
     let meta = send_agent(&mut world, ix).unwrap();
-    tape.ix(&world, "listBlockPrivate", &with(&[("agent", q(agent)), ("mandate", q(m)), ("n", "0".into()), ("blockQty", q(BLOCK)), ("deadline", q(deadline))]));
+    tape.ix(&world, "listBlockPrivate", &with(&[("agent", q(agent)), ("mandate", q(m)), ("n", "0".into()), ("blockQty", q(BLOCK)), ("deadline", q(deadline)), ("bidLock", q(LOCK))]));
     let init = |owner: Address, mint: Address| ("initializeEphemeralAta", vec![("payer", q(agent)), ("owner", q(owner)), ("mint", q(mint))]);
     tape.espl(
         &meta,

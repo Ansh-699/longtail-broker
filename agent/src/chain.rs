@@ -235,7 +235,9 @@ impl Chain {
         )
     }
 
-    /// 5 `list_block`; `n` is the mandate's `listings`.
+    /// 5 `list_block`; `n` is the mandate's `listings`, `bid_lock` what
+    /// every direct bid locks (0: its exact cost).
+    #[allow(clippy::too_many_arguments)]
     pub fn list_block(
         &self,
         agent: &Pubkey,
@@ -244,11 +246,13 @@ impl Chain {
         mint: &Pubkey,
         block_qty: u64,
         deadline: i64,
+        bid_lock: u64,
     ) -> Instruction {
         let listing = self.listing(mandate, n);
         let mut data = vec![opcode::LIST_BLOCK];
         data.extend_from_slice(&block_qty.to_le_bytes());
         data.extend_from_slice(&deadline.to_le_bytes());
+        data.extend_from_slice(&bid_lock.to_le_bytes());
         self.ix(
             data,
             vec![
@@ -617,6 +621,7 @@ mod tests {
                 &a.key("mint"),
                 a.u64("blockQty"),
                 a.u64("deadline") as i64,
+                0,
             ),
             "delegateListing" => rollup.delegate_listing(&a.key("agent"), &a.key("mandate"), &a.key("listing")),
             "delegateListingLocal" => local.delegate_listing(&a.key("agent"), &a.key("mandate"), &a.key("listing")),

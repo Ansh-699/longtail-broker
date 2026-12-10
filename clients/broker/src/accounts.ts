@@ -39,7 +39,7 @@ export const LAYOUTS = {
     },
   },
   Listing: {
-    size: 224,
+    size: 232,
     disc: "BRKLISTG",
     fields: {
       status: 10,
@@ -61,6 +61,7 @@ export const LAYOUTS = {
       reveal_until: 200,
       n: 208,
       committed_at: 216,
+      bid_lock: 224,
     },
   },
   Book: {
@@ -150,6 +151,8 @@ export function decodeListing(bytes: Uint8Array) {
     revealUntil: v.i64(f.reveal_until),
     n: v.u32(f.n),
     committedAt: v.i64(f.committed_at),
+    /** What every direct bid locks; 0: its exact cost. */
+    bidLock: v.u64(f.bid_lock),
   };
 }
 export type Listing = ReturnType<typeof decodeListing>;

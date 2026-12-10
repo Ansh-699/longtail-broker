@@ -52,6 +52,8 @@ pub enum Error {
     /// A listing in the private rollup takes no bid before its book is
     /// sealed.
     NotSealed = 0x7019,
+    /// A direct bid that costs more than the listing's fixed lock.
+    OverLock = 0x701A,
 }
 
 impl From<Error> for ProgramError {

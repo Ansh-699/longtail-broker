@@ -129,6 +129,8 @@ pub struct World {
     pub reporter: Keypair,
     pub agent: Keypair,
     pub validator: [u8; 32],
+    /// The `bid_lock` the next `list_block` asks for; 0: bids lock their cost.
+    pub bid_lock: u64,
 }
 
 impl World {
@@ -150,6 +152,7 @@ impl World {
             reporter,
             agent,
             validator: LOCAL,
+            bid_lock: 0,
         }
     }
 
@@ -365,6 +368,7 @@ impl World {
         let mut data = vec![LIST_BLOCK];
         data.extend_from_slice(&block_qty.to_le_bytes());
         data.extend_from_slice(&deadline.to_le_bytes());
+        data.extend_from_slice(&self.bid_lock.to_le_bytes());
         let accounts = vec![
             ws(*agent),
             r(config()),

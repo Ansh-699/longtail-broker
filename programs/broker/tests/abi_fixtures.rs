@@ -100,10 +100,11 @@ fn error_name(error: Error) -> &'static str {
         Error::VaultTampered => "VaultTampered",
         Error::BookNotEmpty => "BookNotEmpty",
         Error::NotSealed => "NotSealed",
+        Error::OverLock => "OverLock",
     }
 }
 
-const ERRORS: [Error; 26] = [
+const ERRORS: [Error; 27] = [
     Error::InvalidInstruction,
     Error::Unauthorized,
     Error::Paused,
@@ -130,6 +131,7 @@ const ERRORS: [Error; 26] = [
     Error::VaultTampered,
     Error::BookNotEmpty,
     Error::NotSealed,
+    Error::OverLock,
 ];
 
 const OPCODES: [(&str, u8); 18] = [
@@ -211,6 +213,7 @@ fn listing_values(l: &Listing) -> String {
         ("revealUntil", q(l.reveal_until)),
         ("n", l.n.to_string()),
         ("committedAt", q(l.committed_at)),
+        ("bidLock", q(l.bid_lock)),
     ])
 }
 
@@ -765,7 +768,7 @@ fn build() -> String {
                 [
                     status, withdrawn, mode, custody, delegated, mandate, winner, block_t,
                     proceeds_account, block_qty, min_px, clear_px, clear_qty, proceeds,
-                    min_bid_qty, deadline, reveal_until, n, committed_at
+                    min_bid_qty, deadline, reveal_until, n, committed_at, bid_lock
                 ]
             )
         ),

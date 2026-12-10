@@ -79,7 +79,7 @@ export async function listBlockPrivate(program: Address, a: ListBlock): Promise<
     globalVaultPda(a.mint),
     globalVaultTokenPda(a.mint),
   ]);
-  return instruction(program, new Data(Opcode.LIST_BLOCK).u64(a.blockQty).i64(a.deadline), [
+  return instruction(program, new Data(Opcode.LIST_BLOCK).u64(a.blockQty).i64(a.deadline).u64(a.bidLock ?? 0), [
     ws(a.agent),
     r(config),
     w(a.mandate),

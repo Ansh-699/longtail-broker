@@ -124,12 +124,17 @@ export interface ListBlock {
   blockQty: Int;
   /** Bids are taken before this time (unix seconds). */
   deadline: Int;
+  /**
+   * USDC atoms every direct bid locks, whatever its price and size (at least the cost of the smallest bid
+   * at the minimum price). Required in the private rollup; omit (0) for the exact cost or commit and reveal.
+   */
+  bidLock?: Int;
 }
 
 /** 5 `list_block` (mainnet; the agent). SPL custody. */
 export async function listBlock(program: Address, a: ListBlock): Promise<Instruction> {
   const [config, vaultT, l] = await Promise.all([configPda(program), vaultPda(program, a.mandate, a.mint), listingAccounts(program, a.mandate, a.n)]);
-  const data = new Data(Opcode.LIST_BLOCK).u64(a.blockQty).i64(a.deadline);
+  const data = new Data(Opcode.LIST_BLOCK).u64(a.blockQty).i64(a.deadline).u64(a.bidLock ?? 0);
   return instruction(program, data, [
     ws(a.agent),
     r(config),

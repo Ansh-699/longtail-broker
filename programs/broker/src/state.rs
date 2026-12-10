@@ -237,6 +237,11 @@ pub struct Listing {
     /// When `settle` last scheduled the commit that hands a delegated
     /// listing back to mainnet.
     pub committed_at: i64,
+    /// USDC atoms every direct bid locks, whatever its price and quantity,
+    /// so the escrow's balance, which the private rollup does not hide,
+    /// moves by the same amount for every bid. Zero: a bid locks its exact
+    /// cost (local mode and commit-and-reveal, where it is the bidder's).
+    pub bid_lock: u64,
 }
 
 impl Listing {
@@ -374,7 +379,7 @@ const _: () = {
     assert!(size_of::<Config>() == 256);
     assert!(size_of::<Payer>() == 24);
     assert!(size_of::<Mandate>() == 256);
-    assert!(size_of::<Listing>() == 224);
+    assert!(size_of::<Listing>() == 232);
     assert!(size_of::<Entry>() == 96);
     assert!(size_of::<Book>() == 1664);
     assert!(size_of::<RefSlot>() == 88);

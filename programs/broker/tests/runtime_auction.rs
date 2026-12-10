@@ -750,6 +750,60 @@ fn clear_refusals() {
 }
 
 #[test]
+fn a_fixed_lock_is_what_every_direct_bid_locks() {
+    let (mut world, _owner, m) = {
+        let mut world = World::local();
+        let (owner, m) = world.owner_with_mandate(11, Terms::default());
+        (world, owner, m)
+    };
+    // At least the smallest bid at the minimum price: 25 tokens at 0.80.
+    let deadline = world.now() + 5 * MINUTE;
+    let agent = world.agent.insecure_clone();
+    world.bid_lock = 20 * USD - 1;
+    assert_err(world.list_as(&agent, &m, BLOCK, deadline), Error::InvalidParameter);
+    world.bid_lock = 640 * USD;
+    let l = world.list(&m, BLOCK, 5);
+    world.open(&m, &l);
+    let bob = world.wallet(21, 0, 1_000 * USD);
+    let carol = world.wallet(22, 0, 1_000 * USD);
+    let dave = world.wallet(23, 0, 1_000 * USD);
+    world.bid(&bob, &l, 1_100_000, 300 * TOKEN).unwrap();
+    world.bid(&carol, &l, 1_200_000, BLOCK).unwrap();
+    // 400 at 1.61 costs 644: more than the lock.
+    assert_err(world.bid(&dave, &l, 1_610_000, BLOCK), Error::OverLock);
+    assert_eq!(world.usdc(&dave.pubkey()), 1_000 * USD);
+    // Each bid locked 640, whatever it costs.
+    assert_eq!(world.env.token_balance(&escrow(&l)), 2 * 640 * USD);
+    assert_eq!((world.usdc(&bob.pubkey()), world.usdc(&carol.pubkey())), (360 * USD, 360 * USD));
+    let entries = world.book_state(&l).entries;
+    assert!(entries[..2].iter().all(|e| e.locked == 640 * USD));
+    to_clearing(&mut world, &l);
+    world.clear(&m, &l).unwrap();
+    // Carol pays 480 and gets the other 160 of her lock back; bob all of his.
+    world.settle(&m, &l).unwrap();
+    world.refund(&l, &bob.pubkey()).unwrap();
+    assert_eq!(world.usdc(&carol.pubkey()), 520 * USD);
+    assert_eq!(world.tokens(&carol.pubkey()), BLOCK);
+    assert_eq!(world.usdc(&bob.pubkey()), 1_000 * USD);
+    assert_eq!(world.env.token_balance(&proceeds(&l)), 480 * USD);
+}
+
+#[test]
+fn a_commit_and_reveal_listing_takes_no_fixed_lock() {
+    let mut world = World::new();
+    world.init(LOCAL, bid_mode::COMMIT_REVEAL, 60).unwrap();
+    world.init_ref().unwrap();
+    world.post(Quote::new());
+    let (_owner, m) = world.owner_with_mandate(11, Terms::default());
+    let agent = world.agent.insecure_clone();
+    let deadline = world.now() + 5 * MINUTE;
+    world.bid_lock = 640 * USD;
+    assert_err(world.list_as(&agent, &m, BLOCK, deadline), Error::InvalidParameter);
+    world.bid_lock = 0;
+    world.list_as(&agent, &m, BLOCK, deadline).expect("list_block");
+}
+
+#[test]
 fn the_cranks_quiet_clear_does_nothing_when_nothing_is_due() {
     let (mut world, _owner, m, l) = auction();
     let quiet = |world: &World, flag: u8| {

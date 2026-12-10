@@ -115,11 +115,17 @@ pub mod custody {
 /// 5 `list_block` (mainnet; the agent): `[agent (s,w), config, mandate (w),
 /// listing (w), book (w), vault_t (w), block_t (w), proceeds (w), escrow
 /// (w), mint, usdc_mint, token_program, system_program]`, data `block_qty
-/// u64, deadline i64`.
+/// u64, deadline i64, bid_lock u64`.
 ///
 /// Creates the listing, its book and its token accounts and moves the block
 /// out of the vault. One listing at a time; it must be able to clear before
 /// the mandate expires.
+///
+/// `bid_lock` is what every direct bid locks (`Listing.bid_lock`): at least
+/// the cost of the smallest bid at the minimum price, and required in the
+/// private rollup, where balances are not hidden and a lock of the exact
+/// cost would show every bid's `px * qty`. Zero elsewhere means the exact
+/// cost; a commit-and-reveal listing takes none (its bidders choose).
 pub fn list_block(
     program_id: &Address,
     accounts: &[AccountView],
@@ -132,6 +138,7 @@ pub fn list_block(
     };
     let block_qty = data.u64()?;
     let deadline = data.i64()?;
+    let bid_lock = data.u64()?;
     let state = load_config(config, program_id)?;
     if state.pause != 0 {
         return Err(Error::Paused.into());
@@ -180,6 +187,19 @@ pub fn list_block(
     {
         return Err(KitError::InvalidAccount.into());
     }
+    let kind = custody::kind(state);
+    let min_bid_qty = auction::min_bid_qty(block_qty);
+    let smallest = auction::cost(min_bid_qty, m.min_px).ok_or(KitError::ArithmeticOverflow)?;
+    let lock_ok = match (mode, bid_lock) {
+        (bid_mode::COMMIT_REVEAL, 0) => true,
+        (bid_mode::COMMIT_REVEAL, _) => false,
+        // The private rollup shows balances: the exact cost would give the bids away.
+        (_, 0) => kind != custody_kind::EPHEMERAL,
+        _ => bid_lock >= smallest,
+    };
+    if !lock_ok {
+        return Err(Error::InvalidParameter.into());
+    }
 
     let mandate_key = mandate.address().to_bytes();
     let n = m.listings;
@@ -214,7 +234,6 @@ pub fn list_block(
         &[Signer::from(&seeds!(BOOK_SEED, &listing_key, &bb))],
     )?;
 
-    let kind = custody::kind(state);
     let (owner_key, id, mb) = (m.owner, m.id.to_le_bytes(), [m.bump]);
     let mandate_seeds = seeds!(MANDATE_SEED, &owner_key, &id, &mb);
     custody::open(
@@ -248,7 +267,8 @@ pub fn list_block(
     l.proceeds_account = proceeds.address().to_bytes();
     l.block_qty = block_qty;
     l.min_px = m.min_px;
-    l.min_bid_qty = auction::min_bid_qty(block_qty);
+    l.min_bid_qty = min_bid_qty;
+    l.bid_lock = bid_lock;
     l.deadline = deadline;
     l.reveal_until = reveal_until;
     l.n = n;

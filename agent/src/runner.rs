@@ -334,7 +334,7 @@ impl Seller {
                 };
                 let minutes = rules::choose_preset(pick, now, m.expiry, self.reveal_secs).ok_or_else(|| anyhow!("no auction length fits before the mandate expires"))?;
                 let deadline = now + minutes * 60;
-                let signature = self.submit(&self.l1, &self.wallet, c.list_block(agent, key, m.listings, &m.mint, block_qty, deadline)).await?;
+                let signature = self.submit(&self.l1, &self.wallet, c.list_block(agent, key, m.listings, &m.mint, block_qty, deadline, 0)).await?;
                 let mut facts = facts;
                 facts.push(("chosen auction length in minutes", minutes.to_string()));
                 let rule = if m.listings == 0 {

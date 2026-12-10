@@ -163,9 +163,11 @@ pub fn open_auction(
 ///
 /// Before the deadline, one bid per bidder, at or above the mandate's
 /// minimum price and the listing's minimum quantity, and in the private
-/// rollup only on a sealed book. The bid's whole cost moves into the escrow
-/// now. The reserve is not checked here: a refusal would tell the bidder
-/// where it is.
+/// rollup only on a sealed book. A direct bid locks the listing's
+/// `bid_lock`, the same for every bid, and may cost no more than that
+/// (`OverLock`), or its exact cost where the listing has none. The lock
+/// moves into the escrow now. The reserve is not checked here: a refusal
+/// would tell the bidder where it is.
 pub fn place_bid(program_id: &Address, accounts: &[AccountView], data: &mut Reader) -> ProgramResult {
     let [bidder, config, listing, book, source, escrow, token_program, ..] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
@@ -218,11 +220,17 @@ pub fn place_bid(program_id: &Address, accounts: &[AccountView], data: &mut Read
         if px < l.min_px || qty < l.min_bid_qty {
             return Err(Error::BelowMinimum.into());
         }
+        let cost = cost(qty, px).ok_or(overflow)?;
+        let locked = match l.bid_lock {
+            0 => cost,
+            lock if cost <= lock => lock,
+            _ => return Err(Error::OverLock.into()),
+        };
         Entry {
             bidder: key,
             px,
             qty,
-            locked: cost(qty, px).ok_or(overflow)?,
+            locked,
             at: now,
             ..Entry::EMPTY
         }
