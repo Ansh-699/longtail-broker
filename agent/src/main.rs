@@ -31,7 +31,6 @@ use broker_agent::{
     jupiter::Jupiter,
     llm::WorkersAi,
     log::Log,
-    net,
     privy::{Privy, Wallet},
     runner::Seller,
 };
@@ -39,7 +38,7 @@ use feed_kit::{
     budget::Budget,
     client::Client,
     plan::{Plan, PlanKind},
-    rpc::Rpc,
+    rpc::{door_rpc, Rpc},
     solana::{find_program_address, pubkey, Keypair},
     topup::TopUp,
 };
@@ -84,7 +83,7 @@ async fn main() -> Result<()> {
         let (l1, door) = (l1.clone(), door.clone());
         async move {
             Ok::<_, anyhow::Error>(match (door, key) {
-                (Some(door), Some(key)) => Arc::new(net::door_rpc(&door, &key).await.with_context(|| format!("logging in to the private rollup at {door}"))?),
+                (Some(door), Some(key)) => Arc::new(door_rpc(&door, &key).await.with_context(|| format!("logging in to the private rollup at {door}"))?),
                 (Some(_), None) => bail!("the private rollup's door needs a local key to sign its login: a Privy wallet cannot yet"),
                 (None, _) => l1,
             })

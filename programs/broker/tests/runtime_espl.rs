@@ -1,10 +1,11 @@
 #![cfg(all(feature = "runtime-tests", feature = "per"))]
 //! The private path against the ephemeral token program MagicBlock ships,
 //! not a recorder: its binary from the validator package
-//! (`@magicblock-labs/ephemeral-validator` 2.0.3, `bin/local-dumps`), run in
+//! (`@magicblock-labs/ephemeral-validator` 2.0.3, `bin/local-dumps`, loaded by
+//! rollup-kit-test's `load_espl_programs` with the permission program), run in
 //! LiteSVM with the real delegation program, on its mainnet side. Skipped
-//! when the binary is not found (set `ESPL_SO`); `REQUIRE_REAL_DLP=1` makes
-//! a missing binary a failure.
+//! when a binary is not found (`ESPL_SO`, `PERMISSION_SO`, `DLP_SO` name
+//! others); `REQUIRE_REAL_DLP=1` makes a missing binary a failure.
 //!
 //! ```text
 //! SBF_OUT_DIR=$PWD/target/deploy-per REQUIRE_REAL_DLP=1 cargo test -p broker --features runtime-tests,per --test runtime_espl -- --include-ignored
@@ -21,29 +22,16 @@ const TOKENS: Address = Address::new_from_array(spl::TOKEN_PROGRAM_ID.to_bytes()
 /// A validator nobody runs.
 const NOBODY: [u8; 32] = [0xAB; 32];
 
-fn espl_so() -> Option<std::path::PathBuf> {
-    let dumps = "lib/node_modules/@magicblock-labs/ephemeral-validator/bin/local-dumps/SPLxh1LVZzEkX99H6rqYizhytLWPZVV296zyYDPagv2.so";
-    std::env::var_os("ESPL_SO")
-        .map(Into::into)
-        .or_else(|| std::env::var_os("HOME").map(|home| std::path::Path::new(&home).join(".npm-global").join(dumps)))
-        .filter(|path: &std::path::PathBuf| path.exists())
-}
-
 /// Rollup mode on the `per` build with the real delegation and ephemeral
 /// token programs, and the token program's vault for both mints.
 fn world() -> Option<World> {
     let mut world = World::new();
-    let required = std::env::var_os("REQUIRE_REAL_DLP").is_some();
-    let Some(so) = espl_so() else {
-        assert!(!required, "REQUIRE_REAL_DLP is set and the ephemeral token program's binary was not found: set ESPL_SO");
-        eprintln!("skipped: no ephemeral token program binary (set ESPL_SO)");
-        return None;
-    };
-    if !world.env.load_delegation_program() {
-        eprintln!("skipped: no delegation program binary");
+    // The kit's loader also brings the permission program; REQUIRE_REAL_DLP
+    // makes a missing binary a failure.
+    if !world.env.load_delegation_program() || !world.env.load_espl_programs() {
+        eprintln!("skipped: no delegation, ephemeral token or permission program binary (DLP_SO, ESPL_SO, PERMISSION_SO)");
         return None;
     }
-    world.env.add_program(ESPL, so);
     world.env.load_mock_magic_program();
     world.init(VALIDATOR, bid_mode::DIRECT, 0).expect("init_config in rollup mode");
     world.bid_lock = 640 * USD;

@@ -8,7 +8,7 @@ use anyhow::{anyhow, bail, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use feed_kit::{
     rpc::Rpc,
-    solana::{b58, pubkey, Keypair, Pubkey},
+    solana::{b58, pubkey, Pubkey},
 };
 use serde_json::{json, Value};
 
@@ -88,37 +88,4 @@ pub async fn send(rpc: &Rpc, wire: &[u8]) -> Result<String> {
         tokio::time::sleep(Duration::from_millis(400)).await;
     }
     bail!("transaction {signature} was not confirmed in 45 s")
-}
-
-/// The private rollup's front door (MagicBlock's query filtering service):
-/// a session token for `key`, from its signature over the door's challenge.
-/// Every rollup call of that wallet carries it: `{door}/?token=...`.
-pub async fn door_login(door: &str, key: &Keypair) -> Result<String> {
-    let door = door.trim_end_matches('/');
-    let http = reqwest::Client::new();
-    let me = b58(&key.pubkey());
-    let challenge: Value = http
-        .get(format!("{door}/auth/challenge"))
-        .query(&[("pubkey", &me)])
-        .send()
-        .await?
-        .json()
-        .await?;
-    let text = challenge["challenge"].as_str().ok_or_else(|| anyhow!("the door sent no challenge: {challenge}"))?;
-    let body: Value = http
-        .post(format!("{door}/auth/login"))
-        .json(&json!({"pubkey": me, "challenge": text, "signature": b58(&key.sign_message(text.as_bytes()))}))
-        .send()
-        .await?
-        .json()
-        .await?;
-    Ok(body["token"].as_str().ok_or_else(|| anyhow!("the door refused the login: {body}"))?.to_string())
-}
-
-/// The rollup as `key` sees it through the door.
-// ponytail: logs in once; a token the door expires is not renewed. Restart
-// the process, or log in again on a 401, if a door expires tokens.
-pub async fn door_rpc(door: &str, key: &Keypair) -> Result<Rpc> {
-    let token = door_login(door, key).await?;
-    Rpc::new(&format!("{}/?token={token}", door.trim_end_matches('/')))
 }

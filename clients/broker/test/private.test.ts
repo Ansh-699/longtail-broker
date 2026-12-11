@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { AccountRole, address, type AccountMeta, type Address, type Instruction } from "@solana/kit";
-import { EPHEMERAL_SPL_PROGRAM_ID, addressBytes, delegateEphemeralAta, depositSplTokens, eataPda, initializeEphemeralAta, undelegateEphemeralAta, withdrawSplTokens } from "rollup-kit-web";
+import { EPHEMERAL_SPL_PROGRAM_ID, HYDRA_EPHEMERAL_PROGRAM_ID, addressBytes, closeEphemeralAta, delegateEphemeralAta, depositSplTokens, eataPda, initializeEphemeralAta, undelegateEphemeralAta, withdrawSplTokens } from "rollup-kit-web";
 import { describe, expect, it } from "vitest";
 
 import * as broker from "../src/index.ts";
@@ -41,8 +41,7 @@ const esplBuilders: Record<string, (a: Args) => Promise<Instruction>> = {
   delegateEphemeralAta: (a) => delegateEphemeralAta(a as Parameters<typeof delegateEphemeralAta>[0]),
   undelegateEphemeralAta: (a) => undelegateEphemeralAta(a as Parameters<typeof undelegateEphemeralAta>[0]),
   withdrawSplTokens: (a) => withdrawSplTokens(a as Parameters<typeof withdrawSplTokens>[0]),
-  // Not in the kit (a kit gap): the client's own.
-  closeEphemeralAta: (a) => broker.closeEphemeralAta(a as Parameters<typeof broker.closeEphemeralAta>[0]),
+  closeEphemeralAta: (a) => closeEphemeralAta(a as Parameters<typeof closeEphemeralAta>[0]),
 };
 
 describe("the private path's client against the per build", () => {
@@ -68,7 +67,7 @@ describe("the private path's client against the per build", () => {
     const recorded = (fixture.instructions as Recorded[]).find((ix) => ix.name === "openAuctionPrivate")!;
     const bare = plain(await broker.openAuctionPrivate(program, { ...(recorded.args as Parameters<typeof broker.openAuctionPrivate>[1]), crank: false }));
     expect(bare).toEqual({ data: recorded.data, accounts: recorded.accounts.slice(0, -2) });
-    expect((recorded.accounts.at(-1) as [Address])[0]).toBe(broker.HYDRA_EPHEMERAL_PROGRAM_ID);
+    expect((recorded.accounts.at(-1) as [Address])[0]).toBe(HYDRA_EPHEMERAL_PROGRAM_ID);
   });
 
   it("a bidder moves its own dollars in and out with the same builders", async () => {

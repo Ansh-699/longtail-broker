@@ -23,8 +23,10 @@ import {
   SYSTEM_PROGRAM_ID,
   TOKEN_PROGRAM_ID,
   addressBytes,
+  HYDRA_EPHEMERAL_PROGRAM_ID,
   ataPda,
   commitTail,
+  crankPda,
   delegationPdas,
   delegationTail,
   eataPda,
@@ -43,16 +45,14 @@ import type { ListBlock } from "./instructions.ts";
 import { bookPda, configPda, listingPda, payerPda, refPda, vaultPda } from "./pda.ts";
 
 export const PERMISSION_PROGRAM_ID = address("ACLseoPoyC3cBqoUtkbjZ4aDrkurZW86v19pXz2XQnp1");
-/** Hydra's ephemeral program, which runs scheduled instructions in the rollup. */
-export const HYDRA_EPHEMERAL_PROGRAM_ID = address("eHyd5BU8QffvHi4GnXwxrK4WpS7pM2x9UGKHBWii7mf");
 
 /** Who owns a private listing's token accounts: `["custody", listing]` (block, proceeds) or `["custody", book]` (escrow). */
 export const custodianPda = (program: Address, of: Address) => pda(program, ["custody", addressBytes(of)]);
 
 /** The ephemeral permission that seals `account`. */
 export const permissionPda = (account: Address) => pda(PERMISSION_PROGRAM_ID, ["permission:", addressBytes(account)]);
-/** The crank `open_auction` schedules for a listing: `["crank", payer, listing]` under Hydra. */
-export const crankPda = async (program: Address, listing: Address) => pda(HYDRA_EPHEMERAL_PROGRAM_ID, ["crank", addressBytes(await payerPda(program)), addressBytes(listing)]);
+/** The crank `open_auction` schedules for a listing: the kit's `crankPda` of the program's payer and the listing's address. */
+export const clearCrankPda = async (program: Address, listing: Address) => crankPda(await payerPda(program), addressBytes(listing));
 
 /** Every account of one listing in ephemeral custody. */
 export async function privateAccounts(program: Address, mandate: Address, n: number, mint: Address, usdcMint: Address) {
@@ -143,7 +143,7 @@ export async function delegateListingPrivate(program: Address, a: DelegatePrivat
 export async function openAuctionPrivate(program: Address, a: { agent: Address; mandate: Address; listing: Address; index: number; crank: boolean }): Promise<Instruction> {
   const [config, book, board, payer] = await Promise.all([configPda(program), bookPda(program, a.listing), refPda(program), payerPda(program)]);
   const accounts = [rs(a.agent), r(config), r(a.mandate), r(a.listing), w(book), r(board), w(payer), w(await permissionPda(book)), w(MAGIC_VAULT_ID), r(MAGIC_PROGRAM_ID), r(PERMISSION_PROGRAM_ID)];
-  if (a.crank) accounts.push(w(await crankPda(program, a.listing)), r(HYDRA_EPHEMERAL_PROGRAM_ID));
+  if (a.crank) accounts.push(w(await clearCrankPda(program, a.listing)), r(HYDRA_EPHEMERAL_PROGRAM_ID));
   return instruction(program, new Data(Opcode.OPEN_AUCTION).u8(a.index), accounts);
 }
 
@@ -274,13 +274,3 @@ export async function closeBookPrivate(program: Address, a: { mandate: Address; 
   return instruction(program, new Data(Opcode.CLOSE_BOOK), accounts);
 }
 
-/**
- * The ephemeral token program's `CloseEphemeralAta` as the deployed program
- * takes it: `[owner (s), eata (w), recipient (w)]`, for an empty eata, its
- * rent to `recipient`. Kit gap: rollup-kit-web has no builder, and the
- * official Rust one (0.18.2) names the owner read-only with a payer signing.
- * The program sends it by CPI for its custodians; a wallet closes its own.
- */
-export async function closeEphemeralAta(a: { owner: Address; mint: Address; recipient: Address }): Promise<Instruction> {
-  return instruction(EPHEMERAL_SPL_PROGRAM_ID, new Uint8Array([10]), [rs(a.owner), w(await eataPda(a.owner, a.mint)), w(a.recipient)]);
-}

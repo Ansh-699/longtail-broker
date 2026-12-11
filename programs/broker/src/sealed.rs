@@ -402,28 +402,6 @@ pub fn release_custody<'a>(
     Ok(tail)
 }
 
-/// `CloseEphemeralAta` as the deployed token program takes it: `[owner
-/// (s), eata (w), recipient (w)]`, for an empty eata whose owner signs; the
-/// rent goes to the recipient. The official builder (0.18.2) names the
-/// owner read-only and has a payer sign instead.
-fn close_eata(owner: &Custodian, eata: &AccountView, recipient: &AccountView) -> ProgramResult {
-    let metas = [
-        InstructionAccount::readonly_signer(owner.account.address()),
-        InstructionAccount::writable(eata.address()),
-        InstructionAccount::writable(recipient.address()),
-    ];
-    let seeds = owner.seeds();
-    invoke_signed(
-        &InstructionView {
-            program_id: &spl::ESPL_TOKEN_PROGRAM_ID,
-            accounts: &metas,
-            data: &[spl::EphemeralSplDiscriminator::CloseEphemeralAta as u8],
-        },
-        &[owner.account, eata, recipient],
-        &[Signer::from(&seeds)],
-    )
-}
-
 /// One of a custodian's accounts on its way home (mainnet): whatever its
 /// eata holds is withdrawn into `account` (the custodian's associated token
 /// account for `mint`, checked by the caller), then the empty eata is
@@ -458,8 +436,8 @@ fn empty_eata(
         return Err(KitError::InvalidAccount.into());
     }
     let amount = spl::EphemeralAta::try_from_bytes(bytes(eata))?.amount;
+    let seeds = custodian.seeds();
     if amount > 0 {
-        let seeds = custodian.seeds();
         spl::WithdrawSplTokens {
             owner: custodian.account,
             eata,
@@ -472,7 +450,12 @@ fn empty_eata(
         }
         .invoke_signed(&[Signer::from(&seeds)])?;
     }
-    close_eata(custodian, eata, recipient)
+    spl::CloseEphemeralAta {
+        owner: custodian.account,
+        eata,
+        recipient,
+    }
+    .invoke_signed(&[Signer::from(&seeds)])
 }
 
 /// `withdraw_listing` with ephemeral custody (mainnet). After the fixed

@@ -65,10 +65,12 @@ import {
   DELEGATION_PROGRAM_ID,
   Data,
   EPHEMERAL_SPL_PROGRAM_ID,
+  HYDRA_EPHEMERAL_PROGRAM_ID,
   SYSTEM_PROGRAM_ID,
   TOKEN_PROGRAM_ID,
   addressBytes,
   ataPda,
+  closeEphemeralAta,
   createAtaInstruction,
   createMintInstructions,
   delegateEphemeralAta,
@@ -363,8 +365,8 @@ const opened = await inRollup(`post_ref and open_auction${crank ? " with the cle
 if (o.send) {
   const permission = await accountBytes(er, await broker.permissionPda(p.book));
   check("the book's permission exists in the rollup", permission?.owner === broker.PERMISSION_PROGRAM_ID);
-  const crankAccount = crank ? await accountBytes(er, await broker.crankPda(program, p.listing)) : null;
-  if (crank) check("the clearing crank exists in the rollup, owned by Hydra", crankAccount?.owner === broker.HYDRA_EPHEMERAL_PROGRAM_ID);
+  const crankAccount = crank ? await accountBytes(er, await broker.clearCrankPda(program, p.listing)) : null;
+  if (crank) check("the clearing crank exists in the rollup, owned by Hydra", crankAccount?.owner === HYDRA_EPHEMERAL_PROGRAM_ID);
   measure(
     "open_auction's ephemeral rent, paid by the program's payer",
     `${payerBeforeOpen - (await lamportsOf(er, payer))} lamports (permission ${permission?.data.length} bytes, ${permission?.lamports} lamports${crankAccount ? `; crank ${crankAccount.data.length} bytes, ${crankAccount.lamports} lamports` : ""})`,
@@ -577,9 +579,9 @@ for (const [who, b, amount] of [["bob's dollars", bob, 1_000n * USD], ["carol's 
   await onL1(`${who}: withdrawn to the wallet`, [await withdrawSplTokens({ owner: b.address, mint: U, amount })], b);
 }
 // Their emptied eatas closed, the rent back to each owner: CloseEphemeralAta
-// with the owner first and signing (the client's builder; the kit has none).
+// with the owner first and signing (rollup-kit-web's builder).
 const eatasOf = [[bob, U], [carol, U], [carol, T]];
-await onL1("bob and carol close their three empty eatas", await Promise.all(eatasOf.map(([b, mint]) => broker.closeEphemeralAta({ owner: b.address, mint, recipient: b.address }))), carol, [bob]);
+await onL1("bob and carol close their three empty eatas", await Promise.all(eatasOf.map(([b, mint]) => closeEphemeralAta({ owner: b.address, mint, recipient: b.address }))), carol, [bob]);
 if (o.send) {
   const left = await Promise.all(eatasOf.map(async ([b, mint]) => accountBytes(l1, await eataPda(b.address, mint))));
   check("the bidders' emptied eatas are closed", left.every((account) => account === null));
