@@ -18,34 +18,36 @@ All three show **fixture data**: account bytes the program wrote in a LiteSVM ru
 
 ## What is verified and what is not
 
-Nothing has touched devnet or mainnet: there are no deploy keys. "Verified" means a command in this README ran and passed on the date given; "local" means on this machine. Counts are from 10 Dec 2026. "The local rollup" is MagicBlock's own software run on this machine through `rollup-kit/scripts/local-rollup.sh`: a Solana test validator carrying MagicBlock's delegation, permission, Hydra and ephemeral SPL token programs, the rollup validator (`@magicblock-labs/ephemeral-validator` 2.0.3), its query filtering service (the private rollup's token-gated front door) and, when asked, Hydra's crank runner. Every rollup number here is local, not devnet.
+Nothing has touched devnet or mainnet: there are no deploy keys. "Verified" means a command in this README ran and passed on the date given; "local" means on this machine. Counts are from 11 Dec 2026 (round 4) unless a row says otherwise. "The local rollup" is MagicBlock's own software run on this machine through `rollup-kit/scripts/local-rollup.sh`: a Solana test validator carrying MagicBlock's delegation, permission, Hydra and ephemeral SPL token programs, the rollup validator (`@magicblock-labs/ephemeral-validator` 2.0.3), its query filtering service (the private rollup's token-gated front door) and, when asked, Hydra's crank runner. Every rollup number here is local, not devnet.
 
 | Claim | How it was checked |
 | --- | --- |
 | The program builds for SBF, with and without the private-rollup feature | `pnpm build:program`, and the `per` build below (cargo-build-sbf 4.5.0, platform-tools v1.57; Equinox pins 4.1.0 and v1.54, not tried here) |
-| Every instruction works and refuses what it should, in local mode | `REQUIRE_REAL_DLP=1 cargo test -p broker --features runtime-tests`: **104 passed** (39 auction, 17 mandate, 16 slice, 15 rollup, 1 property, 2 fixture, 14 unit) |
+| Every instruction works and refuses what it should, in local mode | `REQUIRE_REAL_DLP=1 cargo test -p broker --features runtime-tests`: **110 passed** (42 auction, 19 mandate, 16 slice, 15 rollup, 1 property, 2 fixture, 15 unit) |
+| `init_config` only by the upgrade authority; rollup mode only for the `per` build | `only_the_upgrade_authority_inits` (wrong ProgramData, none, another signer, the authority not signing, upgrades disabled). `a_deployable_build_needs_the_private_build_for_a_rollup`, run once against a default build for a real id (`BROKER_PROGRAM_ID=<id>`, `SBF_OUT_DIR` at it): refused with `NeedsPrivateBuild`, nothing written |
 | Rollup mode is well formed, against the **real** delegation program | 3 of the 15 `runtime_rollup` tests delegate the payer, a listing and a book with the real binary (from MagicBlock's validator package; `REQUIRE_REAL_DLP=1` fails rather than skips without it). Commits and the follow-up action go to rollup-kit's mock Magic program and are byte-compared with the official crate |
-| **The private path runs on the local rollup**, end to end | `LOCAL_ROLLUP_PRIVATE=1 ../rollup-kit/scripts/local-rollup.sh ... -- node scripts/local-e2e.mjs ... --send`: **49 of 49** checks; with Hydra's crank runner (`LOCAL_ROLLUP_CRANKER=1`, `--crank`) **51 of 51**, the crank clearing 1.16 s after the deadline (1.95 s on a loaded machine; it is scheduled for 1 s after). Fresh wallets to final balances, every rollup transaction through the query filtering service with the sender's login token: bidders' dollars into the rollup through MagicBlock's ephemeral token program, a bid refused before the seal, a sealed book that no other wallet, not even the agent that opened it, can read, nor a bid from its transaction, clearing, settlement, refunds, the listing and its token accounts back on mainnet, `withdraw_listing` and its replay, the book's two-step close, a slice, everyone's tokens back in their wallets, every balance to the atom. The first runs stopped at the eata delegation, at settlement and at the book's close, and probes of the token program with plain wallets found three more mismatches; each fix is its own commit (see "What the local rollup settled"). Numbers in `docs/cost.md` |
-| The private path's account checks | `runtime_sealed.rs` against the `per` build: **13 passed**. Listing in ephemeral custody (the associated token program really runs), delegation of the listing, the book and three eatas (once against the real delegation program), the seal before the reserve, the Hydra crank or none, a bid refused on an unsealed book, settlement, refunds, the withdrawal from the eatas, the book's two-step close, a relist, and the refusal of any token account, eata, mint or custodian that is not the listing's or the book's own wherever the mandate or a custodian signs for it (one test sends `withdraw_listing`, `settle` and `close_book` with every account in turn replaced by 32 others). The permission program, Hydra and the ephemeral token program are **recorders** here: every call is compared with the encoding the deployed programs took on the local rollup |
-| The local suites hold for the `per` build | `SBF_OUT_DIR=$PWD/target/deploy-per REQUIRE_REAL_DLP=1 cargo test -p broker --features runtime-tests,per`: **100 passed** |
+| **The private path runs on the local rollup**, end to end | `LOCAL_ROLLUP_PRIVATE=1 ../rollup-kit/scripts/local-rollup.sh ... -- node scripts/local-e2e.mjs ... --send`: **57 of 57** checks; with Hydra's crank runner (`LOCAL_ROLLUP_CRANKER=1`, `--crank`) **59 of 59**, the crank clearing 1.80 s after the deadline (scheduled for 1 s after; 1.16 to 1.95 s in round 3), without a failure or a parked crank. Fresh wallets to final balances, every rollup transaction through the query filtering service with the sender's login token: bidders' dollars into the rollup through MagicBlock's ephemeral token program, a bid refused before the seal, a sealed book that no other wallet, not even the agent that opened it, can read, nor a bid from its transaction, every bid locking the same 640 dollars (an outsider reads the escrow at 2 x 640), the winner taking its token account and its dollars out of the rollup after bidding and settlement going through anyway (with round 3's settle the same case failed: `Account is immutable`), clearing, refunds, the listing and its token accounts back on mainnet, `withdraw_listing` paying the winner there and its replay, the custodians' three eatas closed and their rent back, the book's two-step close, a slice, the bidders closing their own eatas, every balance to the atom. A lamport ledger shows where `delegate_listing`'s spend goes. Round 3's first runs stopped at the eata delegation, at settlement and at the book's close, and probes found more mismatches; each fix is its own commit (see "What the local rollup settled"). Numbers in `docs/cost.md` |
+| The private path's account checks | `runtime_sealed.rs` against the `per` build: **16 passed**. Listing in ephemeral custody (the associated token program really runs), delegation of the listing, the book and three eatas (once against the real delegation program), the seal before the reserve, the Hydra crank or none, a bid refused on an unsealed book, settlement, refunds, the withdrawal from the eatas and their closing, the winner paid on mainnet or later when its accounts open, a stranger's deposit into the escrow coming home, the book's two-step close, a relist, and the refusal of any token account, eata, mint or custodian that is not the listing's or the book's own wherever the mandate or a custodian signs for it (one test sends `withdraw_listing`, `settle` and `close_book` with every account in turn replaced by 32 others). The permission program, Hydra and the ephemeral token program are **recorders** here: every call is compared with the encoding the deployed programs took on the local rollup |
+| The local suites hold for the `per` build | `SBF_OUT_DIR=$PWD/target/deploy-per REQUIRE_REAL_DLP=1 cargo test -p broker --features runtime-tests,per`: **109 passed** |
 | The money adds up over random histories | `runtime_property`: 8 seeded walks of 500 steps (direct and commit-and-reveal bids, hostile callers, a dishonest swap venue); tokens and USDC accounted to the atom after every step |
-| The program's rules are tested, not just present | `python3 scripts/mutate.py`: **60 of 60** one-rule mutations of the default build (drop a check, widen a comparison, round the other way), each built for SBF and run against the suites, make a test fail. `python3 scripts/mutate.py --per`: **21 of 21** mutations of the private path, re-run after the local rollup changed it (its first run, before the rollup, left one alive and a test was added) |
+| The program's rules are tested, not just present | `python3 scripts/mutate.py`: **65 of 65** one-rule mutations of the default build (drop a check, widen a comparison, round the other way), each built for SBF and run against the suites, make a test fail. `python3 scripts/mutate.py --per`: **32 of 32** mutations of the private path (the fixed lock, the winner paid on mainnet, the eatas closed among them). Both re-run in full on 11 Dec after round 4's changes. The one check they cannot reach is the refusal of rollup mode by a deployable build without `per`: the suites run the placeholder build, so that one is shown by the run in the row on `init_config` |
 | The TypeScript client matches the program byte for byte, SPL and private path | `pnpm test`: the client rebuilds one accepted instruction of every opcode (`fixtures/broker.json`) and every private-path instruction and ephemeral-token call the `per` build made (`fixtures/private.json`); both fixtures fail their Rust test when stale |
-| The client, the Worker and the web view-model | `pnpm test`: **59 passed**, 3 skipped (the Worker's live tests) |
+| The client, the Worker and the web view-model, on `@solana/kit` 8.6.0 | `pnpm test`: **59 passed**, 3 skipped (the Worker's live tests); `pnpm typecheck` and `(cd web && pnpm typecheck)` clean |
 | CoinGecko's shapes are the ones the code reads | Live, with the key: `cargo test --test live -- --ignored` in `agent/` (**2 passed**) and `COINGECKO_LIVE=1 pnpm vitest run worker/test/live.test.ts` (**3 passed**), about 25 calls in all. They found two real faults, fixed (see "How CoinGecko API is used") |
-| The agent's rules, form validation, log, report, measurement, polling plan, top-up status and instruction builders | `cargo test` in `agent/`: **75 passed**; `cargo clippy --all-targets -- -D warnings` clean |
-| The app builds, serves and attributes CoinGecko | `next build` and `next start` against the fixture server; `bash scripts/smoke-web.sh`: **7 of 7** routes with the right status and both attribution links. `web/features/attribution.test.ts` fails if a page that shows CoinGecko data lacks them |
+| The agent's rules, form validation, log, report, measurement, polling plan, top-up status and instruction builders | `cargo test` in `agent/`: **78 passed** (its private-path builders rebuild all ten instructions of `fixtures/private.json` byte for byte); `cargo clippy --all-targets -- -D warnings` clean |
+| **The agent drives a private listing** on the local rollup | `LOCAL_ROLLUP_PRIVATE=1 LOCAL_ROLLUP_CRANKER=1 ../rollup-kit/scripts/local-rollup.sh ... -- node scripts/agents-e2e.mjs --private ...`: the agent binary as seller and two buyer processes, unattended against made-up market data, every key logged in to the door itself: **11 of 11** (listed in ephemeral custody with a lock of the block at the market price, delegated, opened with the crank, the crank cleared it and the agent never sent `clear`, settled, withdrawn with the winner paid on mainnet, the book closed in two calls, the log in that order, the report: 990,000 against a dump estimate of 987,128) |
+| The app builds, serves and attributes CoinGecko | `next build` (on `@solana/kit` 8.6.0) and `next start` against the fixture server; `bash scripts/smoke-web.sh`: **7 of 7** routes with the right status and both attribution links. `web/features/attribution.test.ts` fails if a page that shows CoinGecko data lacks them |
 | No key in the client bundle | the grep in "Verification": no server secret's name, no CoinGecko host or header, no key-shaped value |
-| A whole mandate on a local validator, local mode | `node scripts/devnet-e2e.mjs ... --send` on solana-test-validator: 26 transactions through the client, **11 of 11** checks, every balance to the atom (run again on 10 Dec after the private path's fixes, same result); on the same ledger `cargo test --test local_validator -- --ignored` in `agent/`: 1 passed. `node scripts/agents-e2e.mjs` on a fresh ledger: the agent binary and two buyer processes ran a mandate unattended against made-up market data, **13 of 13** (listed, opened, cleared, settled, withdrawn, book closed, two slices, the log and the report). Its first run on this round's code failed: the seller refused to start because its polling plan was over the paid plan's monthly calls; fixed by refreshing the pool list every five minutes |
+| A whole mandate on a local validator, local mode | On the launcher's Solana validator (11 Dec), a default build at its own id: `node scripts/devnet-e2e.mjs ... --send`, 26 transactions through the client, **11 of 11** checks, every balance to the atom; `node scripts/agents-e2e.mjs`, the agent binary and two buyer processes running a mandate unattended against made-up market data, **13 of 13** (listed, opened, cleared, settled, withdrawn, book closed, two slices, the log and the report). On round 3's ledger `cargo test --test local_validator -- --ignored` in `agent/`: 1 passed (not re-run) |
 
 Not verified:
 
 * **Devnet and MagicBlock's TEE endpoint.** Every rollup fact here is from the local rollup. Its own port is open, and the run uses it to check the sealed book and to read failed transactions' logs; on the TEE endpoint that port is inside the enclave, so nothing here shows that the operator cannot read the book. Devnet's commit fees and sponsorship limits, latencies and program versions may differ.
 * The agent's fee payer top-up job against a rollup: the same instruction sent from JavaScript reached the payer in the local rollup about 250 ms after it confirmed on mainnet; the agent's Rust job ran only against a JSON-RPC stand-in, and `scripts/init.mjs` only as a dry run.
-* Token balances in the private rollup are **not hidden**, measured: through the front door any wallet, and a caller with no token, read the escrow's 810 dollars (both bids' locks) and a bidder's 670 left after his 330 lock. A bid's lock is its exact cost, so a watcher of balances learns `px * qty`. Who bid is not hidden either (an outsider listed the bidder's rollup signatures). Nor is the reserve: the book holds it sealed, but it is `max(min_px, dump_px(block))` over the listing and the reference board, and neither is sealed, so anyone who reads the board when the auction opens can work it out. The app says all three.
-* The default build in rollup mode (SPL custody) never ran on a rollup and cannot work there: its token accounts are ordinary mainnet accounts, which the rollup does not write. The rollup path is the `per` build.
-* Not done on the private path: a listing's three eatas stay on mainnet with their rent (4,343,040 lamports); tokens a stranger sends to the escrow in the rollup end in its eata, which nothing withdraws; and a winner that takes its token account back out of the rollup after bidding blocks `settle`, which pays it only there (its own lock waits in the escrow with the block).
-* The agent against Jupiter, Privy and Workers AI; the house buyer's loop; the agent driving the private path (the scripts do).
+* **What an observer of the private rollup learns**, measured through the front door by any wallet and by a caller with no token: token balances are readable, so it sees the escrow grow by the listing's `bid_lock` for each bid (the number of bids), each bidder's dollar account drop by the same amount (who bid; their rollup signatures are listed too), and `bid_lock` itself on the listing (the block at the reference price). It does not see a bid's price or quantity: not in the sealed book (answered as absent, also to the agent), not in the transaction (no instructions come back), not in the balances. Once the auction clears, the listing's mainnet record shows the winner, its price and quantity, and the winner's change is paid on mainnet; losing bids are never shown. The reserve is not hidden: the book holds it sealed, but it is `max(min_px, dump_px(block))` over the listing and the public reference board. An eata can carry a permission that hides its balance, but the door then refuses every transaction that touches the account through another program, so neither the escrow nor a bidder's account can use one. The app says all of this.
+* The default build in rollup mode (SPL custody) cannot work on a rollup: its token accounts are ordinary mainnet accounts, which the rollup does not write. A deployable build without `per` refuses a validator at `init_config`.
+* Not done on the private path: the book's permission and the crank keep their ephemeral rent in the rollup; each delegated account costs 3,000,000 lamports at undelegation (the delegation program's fee, five a listing); a loser that takes its dollars out of the rollup before claiming its refund must bring an eata back to be refunded, and the book waits for it.
+* The agent against Jupiter, Privy and Workers AI; the house buyer's loop. A Privy wallet cannot sign the private rollup's login challenge, so the agent drives the private path only with a local key.
 * The Worker deployed; the app deployed or signed in through Privy (Solana login is switched off in the Privy dashboard).
 * CI (`.github/workflows/ci.yml`): there is no remote, so it has never run.
 
@@ -76,14 +78,14 @@ cargo build-sbf --manifest-path programs/broker/Cargo.toml --features bpf-entryp
 cp target/deploy/mock_swap.so target/deploy-per/
 
 # Tests
-REQUIRE_REAL_DLP=1 cargo test -p broker --features runtime-tests                                              # 104
-SBF_OUT_DIR=$PWD/target/deploy-per REQUIRE_REAL_DLP=1 cargo test -p broker --features runtime-tests,per        # 100
+REQUIRE_REAL_DLP=1 cargo test -p broker --features runtime-tests                                              # 110
+SBF_OUT_DIR=$PWD/target/deploy-per REQUIRE_REAL_DLP=1 cargo test -p broker --features runtime-tests,per        # 109
 pnpm test && pnpm typecheck                                                                                   # 59, 3 skipped
-(cd agent && cargo test && cargo clippy --all-targets -- -D warnings)                                         # 75
+(cd agent && cargo test && cargo clippy --all-targets -- -D warnings)                                         # 78
 (cd web && pnpm typecheck)
 ```
 
-Without `BROKER_PROGRAM_ID` the program is built for the placeholder `7dJANDkWDDN93tYiC5N7sfbWZEUWD1kGgky7vPfhjDaw`, which LiteSVM and a local validator load at any address. A deployable build is `BROKER_PROGRAM_ID=<base58> pnpm build:program`. `.env.example` names every variable, with no values. `docs/runbook.md` covers deploying, initialising (`scripts/init.mjs`), watching and recovering.
+Without `BROKER_PROGRAM_ID` the program is built for the placeholder `7dJANDkWDDN93tYiC5N7sfbWZEUWD1kGgky7vPfhjDaw`, which LiteSVM and a local validator load at any address. A deployable build is `BROKER_PROGRAM_ID=<base58> pnpm build:program` (local mode) or the same with `--features bpf-entrypoint,per` (a rollup: a deployable build without `per` refuses a validator). TypeScript runs on `@solana/kit` 8.6.0. `.env.example` names every variable, with no values. `docs/runbook.md` covers deploying, initialising (`scripts/init.mjs`), watching and recovering.
 
 ### The app, with no chain or services
 
@@ -103,32 +105,36 @@ Open `http://127.0.0.1:3100/m/9tx4seFJySyuKkR9TyJJYdrvejBnJWVDSwBSKFCxXFxk/repor
 ### Local end to end
 
 ```sh
-# Local mode on a plain validator (throwaway keys; delete the ledger afterwards)
-solana-test-validator --reset --ledger target/ledger --rpc-port 18899 \
-  --bpf-program 7dJANDkWDDN93tYiC5N7sfbWZEUWD1kGgky7vPfhjDaw target/deploy/broker.so --bpf-program <any address> target/deploy/mock_swap.so
-node scripts/devnet-e2e.mjs --program 7dJANDkWDDN93tYiC5N7sfbWZEUWD1kGgky7vPfhjDaw --swap <that address> --l1 http://127.0.0.1:18899 --send
-(cd agent && cargo build)
-node scripts/agents-e2e.mjs --program 7dJANDkWDDN93tYiC5N7sfbWZEUWD1kGgky7vPfhjDaw --swap <that address> --l1 http://127.0.0.1:18899 \
-  --agent-bin <target dir>/debug/broker-agent --data-dir <empty directory>
-
-# The private path on a local private rollup (needs 8.6 GB free; one rollup at a time on a machine)
-solana-keygen new --no-bip39-passphrase -o target/e2e/broker-keypair.json      # throwaway ids, gitignored
-solana-keygen new --no-bip39-passphrase -o target/e2e/mock_swap-keypair.json
+# Throwaway ids and the upgrade authority init_config requires (gitignored)
+for k in broker mock_swap authority; do solana-keygen new --no-bip39-passphrase --silent -o target/e2e/$k-keypair.json; done
 ID=$(solana-keygen pubkey target/e2e/broker-keypair.json); SWAP=$(solana-keygen pubkey target/e2e/mock_swap-keypair.json)
-BROKER_PROGRAM_ID=$ID cargo build-sbf --manifest-path programs/broker/Cargo.toml --features bpf-entrypoint,per --sbf-out-dir target/e2e
+AUTH=target/e2e/authority-keypair.json
 cp target/deploy/mock_swap.so target/e2e/
+(cd agent && cargo build)
 export LOCAL_ROLLUP_DIR=<a directory outside the repository>
-LOCAL_ROLLUP_PRIVATE=1 ../rollup-kit/scripts/local-rollup.sh "$ID=target/e2e/broker.so" "$SWAP=target/e2e/mock_swap.so" -- \
-  node scripts/local-e2e.mjs --program $ID --swap $SWAP --send                                  # 49 of 49
-LOCAL_ROLLUP_PRIVATE=1 LOCAL_ROLLUP_CRANKER=1 ../rollup-kit/scripts/local-rollup.sh "$ID=target/e2e/broker.so" "$SWAP=target/e2e/mock_swap.so" -- \
-  node scripts/local-e2e.mjs --program $ID --swap $SWAP --send --crank                          # 51 of 51
+# Validators only through the kit's launcher: one run at a time on a machine (a second waits on its lock),
+# 8.1 GB of disk plus 0.17 GB a minute of LOCAL_ROLLUP_MINUTES. Each run below wants a fresh id.
+
+# Local mode (default build) on the launcher's Solana validator
+BROKER_PROGRAM_ID=$ID cargo build-sbf --manifest-path programs/broker/Cargo.toml --features bpf-entrypoint --sbf-out-dir target/e2e
+LOCAL_ROLLUP_MINUTES=12 ../rollup-kit/scripts/local-rollup.sh "$ID=target/e2e/broker.so@$AUTH" "$SWAP=target/e2e/mock_swap.so" -- sh -c "
+  node scripts/devnet-e2e.mjs --program $ID --swap $SWAP --l1 localnet --keypair $AUTH --send"         # 11 of 11
+# (agents-e2e.mjs in local mode the same way, on another id: 13 of 13)
+
+# The private path (per build) on a local private rollup
+BROKER_PROGRAM_ID=$ID cargo build-sbf --manifest-path programs/broker/Cargo.toml --features bpf-entrypoint,per --sbf-out-dir target/e2e
+LOCAL_ROLLUP_PRIVATE=1 LOCAL_ROLLUP_CRANKER=1 LOCAL_ROLLUP_MINUTES=12 ../rollup-kit/scripts/local-rollup.sh "$ID=target/e2e/broker.so@$AUTH" "$SWAP=target/e2e/mock_swap.so" -- \
+  node scripts/local-e2e.mjs --program $ID --swap $SWAP --authority $AUTH --send [--crank]     # 57 of 57, 59 of 59 with --crank
+# The agent driving it (another fresh id):
+#   node scripts/agents-e2e.mjs --private --program $ID --swap $SWAP --l1 localnet --authority $AUTH \
+#     --agent-bin <target dir>/debug/broker-agent --data-dir <empty directory>                    # 11 of 11
 ```
 
-The `.so` must be built with the id it is loaded at: the program checks its own id.
+The `.so` must be built with the id it is loaded at: the program checks its own id. Every run on 11 Dec 2026 went through one launcher session, five programs loaded at five ids (`"<id>=<so>@<authority>"` each).
 
 ### What the local rollup settled
 
-The private path had never run outside LiteSVM, where MagicBlock's programs are recorders. On the local rollup it stopped three times before it passed, and probes of the ephemeral token program with plain wallets (a scratch script, not kept) showed the rest; each fix is a commit that says what the rollup showed.
+The private path had never run outside LiteSVM, where MagicBlock's programs are recorders. On the local rollup it stopped three times before it passed (10 Dec), and probes of the ephemeral token program with plain wallets (scratch scripts, not kept) showed the rest; round 4 (11 Dec) added the last five rows. Each fix is a commit that says what the rollup showed.
 
 | Question | What the rollup showed | What changed |
 | --- | --- | --- |
@@ -139,18 +145,22 @@ The private path had never run outside LiteSVM, where MagicBlock's programs are 
 | (d) Which vault token account does the ephemeral token program use? | The vault PDA's associated token account, recorded in the 65-byte vault (mint, token account, bump); initialising a vault with any other account fails ("Associated address does not match seed derivation") | none: the client already used it; now checked |
 | (e) What can another wallet read through the door? | Not the book (reserve and bids: answered as if it did not exist, also to the agent that opened it) and not a bid's instruction data. Token balances, yes: see "Not verified" above | the app already says so |
 | Anything else? | `close_book`'s call in the rollup was refused after it ran, because it sent the mandate's USDC vault, a mainnet account the rollup does not hold, writable ("Immutable account ... has been modified") | it goes read-only in that call |
+| (f) Can an eata carry a permission that hides its balance? | (A round 4 probe whose log a disk cleanup removed; commit 291f0e5 records what it saw.) Yes, but Broker cannot use one: `CreateEphemeralAtaPermission` plus `DelegateEphemeralAtaPermission` made the door answer the account as absent (getTokenAccountBalance 0) to everyone but its owner, and plain token transfers still went through, but the door then answered HTTP 403 to any transaction that touched the account through another program: a bid from a permissioned dollar account, a refund into it, and every bid, settlement and refund once the escrow had one | every bid locks the same amount instead (below) |
+| (g) Does a winner that leaves the rollup block settlement? | It did: with carol's token account and dollars undelegated after she bid, `settle` paying her in the rollup failed for everyone (`{"InstructionError":[0,"Immutable"]}`, "Program Tokenkeg... failed: Account is immutable") | `settle` pays nobody in the rollup; `withdraw_listing` pays the winner on mainnet. The same scenario now passes |
+| (h) Can the listing's eatas be closed? | Yes, with `CloseEphemeralAta` (10) in the order the deployed program checks: the owner signing, the eata, a recipient, for an empty eata; the official builder's order (owner read-only, a payer signing) is refused (`require!(owner_info.is_signer()) failed, close_ephemeral_ata.rs:26`), a non-empty eata too (`ephemeral_ata.amount == 0`, line 39), and another signer (`IncorrectAuthority`). The recipient got the eata's 1,447,680 lamports | the custodians close their eatas in `withdraw_listing` and `close_book`; bidders close theirs |
+| (i) Where did 15,000,000 lamports of `delegate_listing`'s spend go? | To the delegation program's fees: each undelegation keeps 3,000,000 lamports of the delegation record's and metadata's rent (300,000 to its fees vault, 2,700,000 to the validator's) and returns the rest to whoever paid it: 1,286,400 of the 16,286,400 for the listing's five | nothing to recover: it is the price of five delegations (`docs/cost.md`) |
 
 ## How it works
 
 1. **Mandate.** The owner signs `create_mandate`: tokens move into a vault owned by the mandate account, which records the agent's key and the limits.
 2. **Listing.** The agent measures the token's pools and lists everything left as one block (`list_block`). In rollup mode the listing and its book are delegated; in the private rollup the block's, the proceeds' and the escrow's token accounts go with them through MagicBlock's ephemeral token program. Those belong to two custodian PDAs of the program that are never delegated: only an eata's owner may take it back out of the rollup, and the rollup will not take that from an owner it holds as delegated.
-3. **Auction.** `open_auction` seals the book (private rollup), then sets the reserve: the higher of the owner's minimum and what the pools would pay for the whole block. The reserve is not secret: it follows from the listing and the public reference board. Buyers lock their full cost in escrow when they bid. In the private rollup a bid is a price and a quantity in a book no wallet can read; on a ledger everyone reads, a bid is a hash opened after the deadline.
+3. **Auction.** `open_auction` seals the book (private rollup), then sets the reserve: the higher of the owner's minimum and what the pools would pay for the whole block. The reserve is not secret: it follows from the listing and the public reference board. In the private rollup a bid is a price and a quantity in a book no wallet can read, and every bid locks the same amount in escrow, the listing's `bid_lock` (the agent sets the whole block at the reference price), whatever it offers: token balances there are readable, so a lock of the bid's own cost would give it away. On a ledger everyone reads, a bid is a hash opened after the deadline and locks what the bidder chooses.
 4. **Clearing.** `clear` (no signer: a Hydra crank at the deadline, the agent, or anyone) picks the highest price at or above the reserve, earliest first. A cancelled or expired mandate clears as unsold whatever the bids were.
-5. **Settlement.** `settle` pays tokens to the winner and the payment to the listing, returns the winner's change, and in rollup mode commits the listing back to mainnet; `withdraw_listing` then returns the unsold tokens and the proceeds to the vaults (as a post-commit action where it fits, by hand otherwise; it is permissionless and idempotent). Losers claim their locks back; anyone can send a refund and it is always paid to the bidder.
+5. **Settlement.** `settle` swaps tokens and dollars and in rollup mode commits the listing back to mainnet; `withdraw_listing` then returns the unsold tokens and the proceeds to the vaults (as a post-commit action where it fits, by hand otherwise; it is permissionless and idempotent). In the private rollup the winner is paid on mainnet, by `withdraw_listing`, at its own associated token accounts: its tokens and the rest of its lock. Paying it in the rollup failed for everyone when the winner had taken its accounts out after bidding. If its accounts are not open, its part waits in the listing's accounts and any later call pays it. Losers claim their locks back; anyone can send a refund and it is always paid to the bidder.
 6. **Relist or slice.** An auction that sold nothing is run again, up to three per mandate. Otherwise the agent sells the remainder through the one swap program the config allows; the program checks the vaults afterwards: exactly the slice left, at least `qty * min_px` arrived, nobody gained authority over a vault.
 7. **Close.** The owner (or anyone, after expiry) closes the mandate and both vaults pay out to the owner's own token accounts.
 
-The agent's rules (`agent/src/rules.rs`): a slice is the smallest of the owner's cap, a tenth of net buying over the last five minutes and what is left; it fires only if it would move the measured pool by at most 50 bps and the route's quote after slippage clears the minimum price. The model may suggest an auction length of 5, 15 or 60 minutes; the rules take it only if it fits before the expiry. `docs/architecture.md` has the accounts, the instructions, the trust boundaries, what the private rollup hides and what it does not, and the open questions.
+The agent's rules (`agent/src/rules.rs`): a slice is the smallest of the owner's cap, a tenth of net buying over the last five minutes and what is left; it fires only if it would move the measured pool by at most 50 bps and the route's quote after slippage clears the minimum price. The model may suggest an auction length of 5, 15 or 60 minutes; the rules take it only if it fits before the expiry. In the private rollup every bid locks the whole block at the reference price (`rules::bid_lock`), the agent leaves clearing to the Hydra crank for 30 s after the deadline, and each of its keys logs in to the rollup's front door by signing the door's challenge (`agent/src/net.rs`). `docs/architecture.md` has the accounts, the instructions, the trust boundaries, what the private rollup hides and what it does not, and the open questions.
 
 ## How CoinGecko API is used
 
@@ -200,8 +210,8 @@ MagicBlock: delegation of the payer, the listing and its book; an ephemeral acco
 The commands behind "What is verified", beyond the test commands in "Setup":
 
 ```sh
-python3 scripts/mutate.py            # default build: 60 of 60 killed (about 3 minutes here)
-python3 scripts/mutate.py --per      # the private path: 21 of 21 killed (about 4 minutes)
+python3 scripts/mutate.py            # default build: 65 of 65 killed (about 8 minutes on a busy machine)
+python3 scripts/mutate.py --per      # the private path: 32 of 32 killed (about 8 minutes)
 pnpm check:secrets                   # no key material in the tree
 # live CoinGecko checks, with a key in the environment of one command:
 (cd agent && cargo test --test live -- --ignored)
@@ -221,23 +231,20 @@ The third grep's wider form, which also looks for 64-byte base58 secrets and byt
 ```
 programs/broker/src/      lib, state, error, config, mandate, listing, auction, slice, reference, token, sealed (per)
 programs/broker/tests/    common, runtime_{mandate,auction,slice,property,rollup,sealed}, abi_fixtures, mock_swap/
-clients/broker/           src/{constants,pda,accounts,instructions,private,espl,errors,math}.ts  fixtures/{broker,private}.json  test/
+clients/broker/           src/{constants,pda,accounts,instructions,private,errors,math}.ts  fixtures/{broker,private}.json  test/
 agent/src/                rules, seller, chain, llm, log, report, depth, jupiter, privy, api | net, runner, bidder, main   tests/{live,local_validator}.rs
 worker/                   src/{index,coingecko,auth}.ts  test/{worker,live}.test.ts  wrangler.jsonc
 web/                      app/ (pages, attribution), features/ (chain, model, hooks, tests)
-scripts/                  init, local-e2e (private rollup), devnet-e2e and agents-e2e (local validator), fixture-server, smoke-web.sh, mutate.py, secret-scan.sh
+scripts/                  init, local-e2e (private rollup), devnet-e2e (local mode), agents-e2e (local mode, or --private), fixture-server, smoke-web.sh, mutate.py, secret-scan.sh
 docs/                     architecture.md, runbook.md, screenshots/
 ```
 
 ## Kit gaps
 
-Round 1's `kit_gaps.rs` (commit-and-undelegate with an action) moved into rollup-kit and is used from there. The local rollup found these in the kit's `per` module, which re-exports the official `ephemeral-rollups-pinocchio` 0.18.2 builders for MagicBlock's ephemeral SPL token program:
+Round 1's `kit_gaps.rs` and round 3's eSPL builders (`sealed::deployed`, `clients/broker/src/espl.ts`) moved into rollup-kit in round 4 and are used from there, with its crank `schedule_at`, `require_upgrade_authority`, `login` and error codes. What Broker still carries:
 
-* `DelegateEphemeralAta` passes its payer read-only and `WithdrawSplTokens` puts the owner sixth; the deployed program needs a writable payer and the owner first. Broker's own versions are in `sealed::deployed`.
-* `EphemeralAta::LEN` is 72 and `GlobalVault::LEN` 32; the deployed accounts are 80 and 65 bytes.
-* Nothing in the kit says that only an eata's owner may undelegate it, nor that an owner the rollup holds as delegated cannot: a program that keeps tokens in the private rollup needs an owner PDA it never delegates.
-
-The kit could also take the TypeScript builders (`clients/broker/src/{private,espl}.ts`, which match the deployed program) and the query filtering service's login (in `scripts/local-e2e.mjs`). The agent does not log in to a private rollup yet.
+* **`CloseEphemeralAta`.** The kit has no builder, and the official one (0.18.2) names the owner read-only with a payer signing, which the deployed program refuses. Broker sends `[owner (s), eata (w), recipient (w)]` itself: `sealed::close_eata` by CPI, `closeEphemeralAta` in `clients/broker/src/private.ts` for wallets.
+* **The door's login in Rust.** The kit's `login` is in `scripts/lib.mjs` only; the agent signs the query filtering service's challenge itself (`agent/src/net.rs`, `door_login`). feed-kit could take it.
 
 ## What changed from the design
 
@@ -250,6 +257,9 @@ The kit could also take the TypeScript builders (`clients/broker/src/{private,es
 * In ephemeral custody the token accounts belong to two custodian PDAs, not to the listing and the book (the local rollup showed why: "What the local rollup settled").
 * The market is measured from `pools/multi` at the pools' own price (live tests, above).
 * The agent relists after an auction that sold nothing, up to three auctions.
+* In the private rollup every bid locks the listing's `bid_lock`, not its own cost, and may cost no more than that (`OverLock`); the winner gets the difference back. Token balances there are readable, so the exact cost would give each bid away.
+* In the private rollup the winner is paid on mainnet by `withdraw_listing`, not in the rollup by `settle`.
+* Only the `per` build runs in rollup mode: a deployable build without it refuses a validator (`NeedsPrivateBuild`).
 * Vaults are PDAs `["vault", mandate, mint]`, not associated token accounts.
 * The language model is Cloudflare Workers AI behind a trait, not Claude: there is no Anthropic key.
 * One agent wallet serves every mandate. Per-user agent wallets and Privy authorization signatures are not built.
@@ -257,4 +267,4 @@ The kit could also take the TypeScript builders (`clients/broker/src/{private,es
 
 ## Risks
 
-Buyers from a cold start (the house buyer covers a demo). The depth estimate is rough for concentrated pools. Token balances in the private rollup show what each bid locked. A winner can hold up its own settlement in the private rollup by taking its token account back out before `settle` runs. Arranging block sales and running a house buyer may count as regulated dealing. Reference data from one source: before real money, anything that sets a price needs a second source or an agreement with CoinGecko.
+Buyers from a cold start (the house buyer covers a demo). The depth estimate is rough for concentrated pools. In the private rollup a watcher of token balances learns how many bids there are and who sent them, and a bidder needs the whole lock to bid at all. Arranging block sales and running a house buyer may count as regulated dealing. Reference data from one source: before real money, anything that sets a price needs a second source or an agreement with CoinGecko.
