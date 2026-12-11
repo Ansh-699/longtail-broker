@@ -430,7 +430,7 @@ pub fn withdraw_listing(program_id: &Address, accounts: &[AccountView]) -> Progr
     let (custodian, winners) = match (l.custody, rest) {
         (custody_kind::EPHEMERAL, [custody, rest @ ..]) => {
             let c = crate::sealed::Custodian::check(program_id, custody, listing.address())?;
-            let after = crate::sealed::exit_custody(&c, block_t, proceeds, token_program, agent, rest)?;
+            let after = crate::sealed::exit_custody(&c, block_t, proceeds, token_program, agent, first, rest)?;
             (Some(c), after)
         }
         (custody_kind::EPHEMERAL, []) => return Err(ProgramError::NotEnoughAccountKeys),

@@ -482,13 +482,17 @@ fn empty_eata(
 ///
 /// Pays whatever the custodian's two eatas hold into its associated token
 /// accounts, from where the caller moves it on, and closes the eatas, their
-/// rent to `recipient` (the agent). Returns the accounts that follow.
+/// rent to `recipient` (the agent). Only on the `first` withdrawal: a later
+/// call (a winner paid once its accounts are open) leaves them alone, as
+/// anyone may open such an eata again once it is closed and delegate it,
+/// and a delegated one cannot be read. Returns the accounts that follow.
 pub fn exit_custody<'a>(
     custodian: &Custodian,
     block_t: &AccountView,
     proceeds: &AccountView,
     token_program: &AccountView,
     recipient: &AccountView,
+    first: bool,
     rest: &'a [AccountView],
 ) -> Result<&'a [AccountView], ProgramError> {
     let [espl_program, mint, usdc_mint, block_eata, block_vault, block_vault_token, proceeds_eata, proceeds_vault, proceeds_vault_token, after @ ..] =
@@ -497,8 +501,10 @@ pub fn exit_custody<'a>(
         return Err(ProgramError::NotEnoughAccountKeys);
     };
     check_espl(espl_program)?;
-    empty_eata(custodian, block_t, mint, block_eata, block_vault, block_vault_token, token_program, recipient)?;
-    empty_eata(custodian, proceeds, usdc_mint, proceeds_eata, proceeds_vault, proceeds_vault_token, token_program, recipient)?;
+    if first {
+        empty_eata(custodian, block_t, mint, block_eata, block_vault, block_vault_token, token_program, recipient)?;
+        empty_eata(custodian, proceeds, usdc_mint, proceeds_eata, proceeds_vault, proceeds_vault_token, token_program, recipient)?;
+    }
     Ok(after)
 }
 

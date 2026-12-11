@@ -1371,6 +1371,43 @@ fn no_one_account_swap_sends_the_listings_balances_elsewhere() {
     assert_eq!(close.into_iter().collect::<Vec<_>>(), [2, 6, 7, 8]);
 }
 
+/// The first `withdraw_listing` empties and closes the listing's eatas.
+/// Anyone may open one again afterwards and hand it to the delegation
+/// program: the deployed ephemeral token program takes any payer for
+/// `InitializeEphemeralAta` and for `DelegateEphemeralAta`, to any
+/// validator (its binary from the validator package, run in LiteSVM, 11 Dec
+/// 2026). A winner whose token accounts were not open at that first call is
+/// still paid by a later one.
+#[test]
+fn a_reopened_eata_holds_up_no_winner() {
+    let mut world = private_world(false).unwrap();
+    let (_owner, m, c) = delegated(&mut world);
+    let open = open_ix(&world, &m, &c, false);
+    send_agent(&mut world, open).unwrap();
+    let carol = world.env.funded(Keypair::new_from_array([22; 32]));
+    world.env.mint_to(&USDC, &carol.pubkey(), 1_000 * USD);
+    world.env.send(bid_ix(&world, &carol.pubkey(), &c, 1_200_000, BLOCK), &[&carol]).unwrap();
+    world.env.set_time(world.listing_state(&c.listing).deadline);
+    world.clear(&m, &c.listing).unwrap();
+    world.env.send_payer(settle_ix(&world, &m, &c, &carol.pubkey())).unwrap();
+    world.env.leave_rollup(&[c.listing]);
+    let n = 0u32.to_le_bytes();
+    world.env.mock_undelegate(&c.listing, &[LISTING_SEED, m.as_ref(), &n]).unwrap();
+    install_eata(&mut world, &c.seller, &MINT, BLOCK);
+    install_eata(&mut world, &c.seller, &USDC, LOCK);
+    world.env.send_payer(withdraw_ix(&world, &m, &c)).expect("the seller's part; the winner has no token account");
+    remove(&mut world, &eata(&c.seller, &MINT));
+    remove(&mut world, &eata(&c.seller, &USDC));
+    // A stranger opens the block's eata again and delegates it.
+    install_eata(&mut world, &c.seller, &MINT, 0);
+    world.env.set_owner(eata(&c.seller, &MINT), DELEGATION_PROGRAM_ID);
+    world.env.mint_to(&MINT, &carol.pubkey(), 0);
+    world.env.send_payer(withdraw_ix(&world, &m, &c)).expect("the winner is paid");
+    assert_eq!((world.tokens(&carol.pubkey()), world.usdc(&carol.pubkey())), (BLOCK, 520 * USD));
+    assert_eq!(world.listing_state(&c.listing).delivered, 1);
+    assert!(!world.env.exists(&c.block_t) && !world.env.exists(&c.proceeds));
+}
+
 // --- the client fixture ------------------------------------------------
 //
 // `clients/broker/test/private.test.ts` rebuilds, byte for byte, every
