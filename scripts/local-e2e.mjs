@@ -21,6 +21,12 @@
 // will try: those two are refused with AddressTaken and withFreshNonce takes
 // the next. Everything else must pass as without it.
 //
+// With --strand a stranger sends the custodian's proceeds eata, home with the
+// winner's lock, and later the escrow's, back into the rollup (any payer may
+// delegate any eata): the state an undelegation that did not land leaves.
+// withdraw_listing and close_book on L1 wait for them, and the release forms
+// of settle and close_book send them home again.
+//
 // The program is loaded upgradeable with that authority, which signs
 // init_config as the admin: loaded without one ("$ID=<dir>/broker.so"),
 // upgrades are disabled and init_config is refused.
@@ -125,7 +131,8 @@ o.er = o.get("er") ?? "http://127.0.0.1:7799";
 o.validator ??= "mAGicPQYBMvcYveUZA5F5UNNwyHvfYh5xkLS2Fr1mev";
 const crank = o.has("crank");
 const squat = o.has("squat");
-banner(o, `Broker end to end: local private rollup${crank ? ", with the Hydra crank" : ""}${squat ? ", a stranger funding the old addresses first" : ""}`);
+const strand = o.has("strand");
+banner(o, `Broker end to end: local private rollup${crank ? ", with the Hydra crank" : ""}${squat ? ", a stranger funding the old addresses first" : ""}${strand ? ", eatas sent back into the rollup" : ""}`);
 if (!o.program) throw new Error("--program <broker id> (a per build; or BROKER_PROGRAM_ID)");
 if (![o.l1, o.er, o.door].every((url) => /^http:\/\/(127\.0\.0\.1|localhost)[:/]/.test(url))) throw new Error("local endpoints only: this script airdrops and makes throwaway keys");
 const program = address(o.program);
@@ -621,6 +628,17 @@ if (o.send) {
 
 // --- 11. the withdrawal by hand, then its replay ------------------------------------------------------
 const withdraw = async () => P(broker.withdrawListingPrivate, { mandate, listing: p.listing, mint: T, usdcMint: U, agent: agent.address, winner: carol.address, custodyNonce });
+if (strand) {
+  await onL1("a stranger delegates the custodian's proceeds eata, home with carol's lock, back to the rollup", [await delegateEphemeralAta({ payer: outsider.address, owner: p.seller, mint: U, validator })], outsider);
+  if (o.send) {
+    check("the proceeds' eata is delegated again on L1", (await owner(l1, p.proceedsEata)) === DELEGATION_PROGRAM_ID);
+    await refused("withdraw_listing waits for it: refused while the eata is delegated", async () => onL1("withdraw_listing with the eata delegated", [await withdraw()], outsider), 0x6b01);
+    check("the rollup shows carol's lock at the proceeds' token account again", await until(async () => (await balance(er, p.proceeds)) === LOCK));
+  }
+  await inRollup("settle's release form: the proceeds' eata sent home again", [await P(broker.settlePrivate, { mandate, listing: p.listing, winner: carol.address, mint: T, usdcMint: U, validator, nonce: auctionNonce, custodyNonce, release: 2 })], outsider);
+  if (o.send) check("the proceeds' eata is home again with carol's lock", await until(async () => (await owner(l1, p.proceedsEata)) === EPHEMERAL_SPL_PROGRAM_ID && u64((await accountBytes(l1, p.proceedsEata)).data, 64) === LOCK));
+  eatasLanded = null;
+}
 const withdrawn = await onL1("withdraw_listing, by hand (no action carries it on this path)", [await withdraw()], outsider);
 if (o.send && eatasLanded) {
   const at = await l1.getSignatureStatuses([withdrawn.signature]).send();
@@ -656,6 +674,15 @@ if (o.send) {
   check("the book is back on L1", await until(async () => (await owner(l1, p.book)) === program && (await owner(l1, p.escrowEata)) === EPHEMERAL_SPL_PROGRAM_ID));
   measure("close_book to the book and the escrow's eata back on L1", `${since(closedAt)}; ${payerBeforeClose - (await lamportsOf(er, payer))} lamports from the program's payer; ${await unitsOf(released)} compute units`);
   measure("close_book's undelegations on Solana", (await landedIn([["book", p.book], ["escrow eata", p.escrowEata]])).line);
+  const retried = await send(o, er, "ER close_book's retry form, the book home", [await P(broker.closeBookPrivate, { mandate, listing: p.listing, usdcMint: U, sink, agent: agent.address, validator, custodyNonce, retry: true })], outsider, [], () => {}).then(() => "accepted", (error) => `refused: ${String(error.message).split("\n")[0].slice(0, 160)}`);
+  measure("close_book's retry form once the book is home", retried);
+}
+if (strand) {
+  await onL1("a stranger delegates the escrow's eata, home and empty, back to the rollup", [await delegateEphemeralAta({ payer: outsider.address, owner: p.keeper, mint: U, validator })], outsider);
+  if (o.send) await refused("close_book on L1 waits for it: refused while the escrow's eata is delegated", async () => onL1("close_book on L1 with the eata delegated", [await P(broker.closeBookPrivate, { mandate, listing: p.listing, usdcMint: U, sink, agent: agent.address, custodyNonce })], outsider), 0x6b01);
+  if (o.send) await until(async () => (await owner(er, p.escrowEata)) !== null, 10_000);
+  await inRollup("close_book's release form: the escrow's eata sent home again", [await P(broker.closeBookPrivate, { mandate, listing: p.listing, usdcMint: U, sink, agent: agent.address, validator, custodyNonce, release: true })], outsider);
+  if (o.send) check("the escrow's eata is home again", await until(async () => (await owner(l1, p.escrowEata)) === EPHEMERAL_SPL_PROGRAM_ID));
 }
 await onL1("close_book on L1", [await P(broker.closeBookPrivate, { mandate, listing: p.listing, usdcMint: U, sink, agent: agent.address, custodyNonce })], outsider);
 if (o.send) {
