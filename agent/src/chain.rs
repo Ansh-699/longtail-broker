@@ -7,7 +7,7 @@ use anyhow::{bail, Result};
 use broker::{
     opcode,
     state::{
-        Book, Config, Listing, Mandate, RefBoard, BLOCK_SEED, BOOK_SEED, CONFIG_SEED, CUSTODY_SEED,
+        Book, Config, Listing, Mandate, Payer, RefBoard, BLOCK_SEED, BOOK_SEED, CONFIG_SEED, CUSTODY_SEED,
         ESCROW_SEED, LISTING_SEED, MANDATE_SEED, PAYER_SEED, PROCEEDS_SEED, REF_SEED, VAULT_SEED,
     },
     token::ATA_PROGRAM_ID,
@@ -24,6 +24,35 @@ use rollup_kit::{
 use crate::seller::{ListingView, MandateView};
 
 pub const SYSTEM_PROGRAM: Pubkey = [0; 32];
+
+/// A creator's nonce (rollup-kit's): what the rollup makes is put at an
+/// address nobody can know before the creating transaction runs.
+pub type Nonce = [u8; 8];
+
+/// The payer's board nonce and the board there, as `rpc` sees them; zeros
+/// and `None` before the first board, `None` if the board is gone.
+pub async fn ref_board(rpc: &feed_kit::rpc::Rpc, chain: &Chain) -> Result<(Nonce, Option<RefBoard>)> {
+    let Some(payer) = rpc.account(&chain.payer()).await? else {
+        bail!("no fee payer: the program is not initialised");
+    };
+    let nonce = read::<Payer>(&payer)?.ref_nonce;
+    if nonce == [0; 8] {
+        return Ok((nonce, None));
+    }
+    let board = rpc.account(&chain.ref_board(&nonce)).await?;
+    Ok((nonce, board.map(|data| read::<RefBoard>(&data)).transpose()?))
+}
+
+/// A fresh nonce: 8 random bytes, never all zeros (zeros mean "none yet").
+pub fn new_nonce() -> Result<Nonce> {
+    use std::io::Read;
+    let mut nonce = [0u8; 8];
+    let mut random = std::fs::File::open("/dev/urandom")?;
+    while nonce == [0; 8] {
+        random.read_exact(&mut nonce)?;
+    }
+    Ok(nonce)
+}
 /// `TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA`.
 pub const TOKEN_PROGRAM: Pubkey = [
     6, 221, 246, 225, 215, 101, 161, 147, 217, 203, 225, 70, 206, 235, 121, 172, 28, 180, 133, 237,
@@ -180,8 +209,9 @@ impl Chain {
     pub fn payer(&self) -> Pubkey {
         self.pda(&[PAYER_SEED])
     }
-    pub fn ref_board(&self) -> Pubkey {
-        self.pda(&[REF_SEED])
+    /// The reference board at the payer's nonce (`Payer.ref_nonce`).
+    pub fn ref_board(&self, nonce: &Nonce) -> Pubkey {
+        self.pda(&[REF_SEED, nonce])
     }
     pub fn mandate(&self, owner: &Pubkey, id: u64) -> Pubkey {
         self.pda(&[MANDATE_SEED, owner, &id.to_le_bytes()])
@@ -353,20 +383,24 @@ impl Chain {
         self.ix(vec![opcode::DELEGATE_LISTING], accounts)
     }
 
-    /// 7 `init_ref`.
-    pub fn init_ref(&self, reporter: &Pubkey) -> Instruction {
-        self.ix(
-            vec![opcode::INIT_REF],
-            vec![
-                ws(*reporter),
-                r(self.config()),
-                w(self.payer()),
-                w(self.ref_board()),
-                r(SYSTEM_PROGRAM),
-                w(EPHEMERAL_VAULT_ID.to_bytes()),
-                r(MAGIC_PROGRAM_ID.to_bytes()),
-            ],
-        )
+    /// 7 `init_ref` at a fresh `nonce`; `kept` is the payer's nonce when it
+    /// holds one (only a board that is gone is made again).
+    pub fn init_ref(&self, reporter: &Pubkey, nonce: &Nonce, kept: Option<&Nonce>) -> Instruction {
+        let mut accounts = vec![
+            ws(*reporter),
+            r(self.config()),
+            w(self.payer()),
+            w(self.ref_board(nonce)),
+            r(SYSTEM_PROGRAM),
+            w(EPHEMERAL_VAULT_ID.to_bytes()),
+            r(MAGIC_PROGRAM_ID.to_bytes()),
+        ];
+        if let Some(kept) = kept.filter(|kept| **kept != [0; 8]) {
+            accounts.push(r(self.ref_board(kept)));
+        }
+        let mut data = vec![opcode::INIT_REF];
+        data.extend_from_slice(nonce);
+        self.ix(data, accounts)
     }
 
     /// 8 `post_ref`.
@@ -382,6 +416,7 @@ impl Chain {
         r_usdc: u64,
         fee_bps: u16,
         publish_time: i64,
+        ref_nonce: &Nonce,
     ) -> Instruction {
         let mut data = vec![opcode::POST_REF, index];
         data.extend_from_slice(mint);
@@ -393,12 +428,12 @@ impl Chain {
         data.extend_from_slice(&publish_time.to_le_bytes());
         self.ix(
             data,
-            vec![rs(*reporter), r(self.config()), w(self.ref_board())],
+            vec![rs(*reporter), r(self.config()), w(self.ref_board(ref_nonce)), r(self.payer())],
         )
     }
 
     /// 9 `open_auction` on the reference in slot `index`.
-    pub fn open_auction(&self, agent: &Pubkey, mandate: &Pubkey, listing: &Pubkey, index: u8) -> Instruction {
+    pub fn open_auction(&self, agent: &Pubkey, mandate: &Pubkey, listing: &Pubkey, index: u8, ref_nonce: &Nonce) -> Instruction {
         self.ix(
             vec![opcode::OPEN_AUCTION, index],
             vec![
@@ -407,7 +442,8 @@ impl Chain {
                 r(*mandate),
                 r(*listing),
                 w(self.book(listing)),
-                r(self.ref_board()),
+                r(self.ref_board(ref_nonce)),
+                r(self.payer()),
             ],
         )
     }
@@ -637,7 +673,7 @@ impl Chain {
 
     /// 9 `open_auction` in the private rollup: seals the book, then the
     /// reserve; with `crank`, `clear` is scheduled on Hydra at the deadline.
-    pub fn open_auction_private(&self, agent: &Pubkey, mandate: &Pubkey, listing: &Pubkey, index: u8, crank: bool) -> Instruction {
+    pub fn open_auction_private(&self, agent: &Pubkey, mandate: &Pubkey, listing: &Pubkey, index: u8, crank: bool, ref_nonce: &Nonce) -> Instruction {
         let book = self.book(listing);
         let mut accounts = vec![
             rs(*agent),
@@ -645,7 +681,7 @@ impl Chain {
             r(*mandate),
             r(*listing),
             w(book),
-            r(self.ref_board()),
+            r(self.ref_board(ref_nonce)),
             w(self.payer()),
             w(find_program_address(&[b"permission:", &book], &permission_program())),
             w(EPHEMERAL_VAULT_ID.to_bytes()),
@@ -883,6 +919,9 @@ mod tests {
         fn bytes32(&self, name: &str) -> [u8; 32] {
             unhex(self.0[name].as_str().unwrap()).try_into().unwrap()
         }
+        fn nonce(&self, name: &str) -> Nonce {
+            unhex(self.0[name].as_str().unwrap()).try_into().unwrap()
+        }
     }
 
     fn chain(f: &Value, rollup: bool) -> Chain {
@@ -920,7 +959,7 @@ mod tests {
             ),
             "delegateListing" => rollup.delegate_listing(&a.key("agent"), &a.key("mandate"), &a.key("listing")),
             "delegateListingLocal" => local.delegate_listing(&a.key("agent"), &a.key("mandate"), &a.key("listing")),
-            "initRef" => rollup.init_ref(&a.key("reporter")),
+            "initRef" => rollup.init_ref(&a.key("reporter"), &a.nonce("nonce"), None),
             "postRef" => rollup.post_ref(
                 &a.key("reporter"),
                 a.u64("index") as u8,
@@ -931,8 +970,9 @@ mod tests {
                 a.u64("rUsdc"),
                 a.u64("feeBps") as u16,
                 a.u64("publishTime") as i64,
+                &a.nonce("refNonce"),
             ),
-            "openAuction" => rollup.open_auction(&a.key("agent"), &a.key("mandate"), &a.key("listing"), a.u64("index") as u8),
+            "openAuction" => rollup.open_auction(&a.key("agent"), &a.key("mandate"), &a.key("listing"), a.u64("index") as u8, &a.nonce("refNonce")),
             "placeBid" => rollup.place_bid(&a.key("bidder"), &a.key("listing"), a.u64("px"), a.u64("qty")),
             "placeSealedBid" => {
                 let (listing, bidder) = (a.key("listing"), a.key("bidder"));
@@ -1025,7 +1065,7 @@ mod tests {
                     let mandate = a.key("mandate");
                     c.delegate_listing_private(&a.key("agent"), &mandate, &c.listing(&mandate, a.u64("n") as u32), &a.key("mint"))
                 }
-                "openAuctionPrivate" => c.open_auction_private(&a.key("agent"), &a.key("mandate"), &a.key("listing"), a.u64("index") as u8, a.0["crank"].as_bool().unwrap()),
+                "openAuctionPrivate" => c.open_auction_private(&a.key("agent"), &a.key("mandate"), &a.key("listing"), a.u64("index") as u8, a.0["crank"].as_bool().unwrap(), &a.nonce("refNonce")),
                 "placeBidPrivate" => c.place_bid_private(&a.key("bidder"), &a.key("listing"), a.u64("px"), a.u64("qty")),
                 "settlePrivate" => c.settle_private(&a.key("mandate"), &a.key("listing"), &a.key("winner"), &a.key("mint")),
                 "claimRefundPrivate" => c.claim_refund_private(&a.key("listing"), &a.key("bidder")),
@@ -1051,7 +1091,8 @@ mod tests {
         let listing = c.listing(&mandate, 0);
         assert_eq!(c.config(), key("config"));
         assert_eq!(c.payer(), key("payer"));
-        assert_eq!(c.ref_board(), key("ref"));
+        let ref_nonce: Nonce = unhex(f["inputs"]["refNonce"].as_str().unwrap()).try_into().unwrap();
+        assert_eq!(c.ref_board(&ref_nonce), key("ref"));
         assert_eq!(mandate, key("mandate"));
         assert_eq!(c.vault(&mandate, &mint), key("vaultT"));
         assert_eq!(c.vault(&mandate, &c.usdc_mint), key("vaultUsdc"));

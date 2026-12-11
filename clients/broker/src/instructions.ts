@@ -24,7 +24,7 @@ import {
   type Int,
 } from "rollup-kit-web";
 import { Opcode } from "./constants.ts";
-import { bookPda, blockPda, configPda, escrowPda, listingAccounts, mandatePda, payerPda, proceedsPda, refPda, vaultPda } from "./pda.ts";
+import { bookPda, blockPda, configPda, escrowPda, listingAccounts, mandatePda, nonceBytes, payerPda, proceedsPda, refPda, vaultPda, type Nonce } from "./pda.ts";
 
 const rollup = (validator?: Address | null): validator is Address => !!validator && validator !== ZERO_ADDRESS;
 
@@ -159,10 +159,17 @@ export async function delegateListing(program: Address, a: { agent: Address; man
   return instruction(program, new Data(Opcode.DELEGATE_LISTING), [ws(a.agent), r(config), r(a.mandate), w(a.listing), w(book), r(SYSTEM_PROGRAM_ID), ...tails]);
 }
 
-/** 7 `init_ref` (rollup; the reporter). */
-export async function initRef(program: Address, a: { reporter: Address }): Promise<Instruction> {
-  const [config, payer, board] = await Promise.all([configPda(program), payerPda(program), refPda(program)]);
-  return instruction(program, new Data(Opcode.INIT_REF), [ws(a.reporter), r(config), w(payer), w(board), r(SYSTEM_PROGRAM_ID), w(MAGIC_VAULT_ID), r(MAGIC_PROGRAM_ID)]);
+/**
+ * 7 `init_ref` (rollup; the reporter): the board at `["ref", nonce]`, `nonce`
+ * fresh (rollup-kit-web's `newNonce`, retried with `withFreshNonce` while the
+ * program answers `AddressTaken`). `kept` is the payer's nonce when it holds
+ * one (`decodePayer(..).refNonce`): only a board that is gone is made again.
+ */
+export async function initRef(program: Address, a: { reporter: Address; nonce: Nonce; kept?: Nonce | null }): Promise<Instruction> {
+  const [config, payer, board] = await Promise.all([configPda(program), payerPda(program), refPda(program, a.nonce)]);
+  const kept = a.kept ? nonceBytes(a.kept) : null;
+  const current = kept?.some((byte) => byte !== 0) ? [r(await refPda(program, kept))] : [];
+  return instruction(program, new Data(Opcode.INIT_REF).raw(nonceBytes(a.nonce)), [ws(a.reporter), r(config), w(payer), w(board), r(SYSTEM_PROGRAM_ID), w(MAGIC_VAULT_ID), r(MAGIC_PROGRAM_ID), ...current]);
 }
 
 export interface PostRef {
@@ -177,19 +184,21 @@ export interface PostRef {
   rUsdc: Int;
   feeBps: number;
   publishTime: Int;
+  /** The board's nonce, kept by the payer. */
+  refNonce: Nonce;
 }
 
 /** 8 `post_ref` (rollup; the reporter). */
 export async function postRef(program: Address, a: PostRef): Promise<Instruction> {
-  const [config, board] = await Promise.all([configPda(program), refPda(program)]);
+  const [config, board, payer] = await Promise.all([configPda(program), refPda(program, a.refNonce), payerPda(program)]);
   const data = new Data(Opcode.POST_REF).u8(a.index).key(a.mint).u64(a.midPx).u64(a.confidence).u64(a.rToken).u64(a.rUsdc).u16(a.feeBps).i64(a.publishTime);
-  return instruction(program, data, [rs(a.reporter), r(config), w(board)]);
+  return instruction(program, data, [rs(a.reporter), r(config), w(board), r(payer)]);
 }
 
-/** 9 `open_auction` (rollup; the agent): sets the reserve from the reference in slot `index`. */
-export async function openAuction(program: Address, a: { agent: Address; mandate: Address; listing: Address; index: number }): Promise<Instruction> {
-  const [config, book, board] = await Promise.all([configPda(program), bookPda(program, a.listing), refPda(program)]);
-  return instruction(program, new Data(Opcode.OPEN_AUCTION).u8(a.index), [rs(a.agent), r(config), r(a.mandate), r(a.listing), w(book), r(board)]);
+/** 9 `open_auction` (rollup; the agent): sets the reserve from the reference in slot `index` of the board at `refNonce`. */
+export async function openAuction(program: Address, a: { agent: Address; mandate: Address; listing: Address; index: number; refNonce: Nonce }): Promise<Instruction> {
+  const [config, book, board, payer] = await Promise.all([configPda(program), bookPda(program, a.listing), refPda(program, a.refNonce), payerPda(program)]);
+  return instruction(program, new Data(Opcode.OPEN_AUCTION).u8(a.index), [rs(a.agent), r(config), r(a.mandate), r(a.listing), w(book), r(board), r(payer)]);
 }
 
 async function bidAccounts(program: Address, bidder: Address, listing: Address, usdcMint: Address): Promise<AccountMeta[]> {

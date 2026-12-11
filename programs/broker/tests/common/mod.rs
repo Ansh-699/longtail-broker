@@ -40,8 +40,15 @@ pub fn config() -> Address {
 pub fn payer_pda() -> Address {
     pda(&[PAYER_SEED])
 }
+/// The nonce the helpers make the reference board at.
+pub const REF_NONCE: [u8; 8] = [9; 8];
+/// The reference board at `nonce`: `["ref", nonce]`.
+pub fn ref_at(nonce: &[u8; 8]) -> Address {
+    pda(&[REF_SEED, nonce])
+}
+/// The board the helpers make, at [`REF_NONCE`].
 pub fn ref_board() -> Address {
-    pda(&[REF_SEED])
+    ref_at(&REF_NONCE)
 }
 pub fn mandate(owner: &Address, id: u64) -> Address {
     pda(&[MANDATE_SEED, owner.as_ref(), &id.to_le_bytes()])
@@ -420,22 +427,38 @@ impl World {
             .send(self.env.ix(vec![DELEGATE_LISTING], accounts), &[agent])
     }
 
-    pub fn init_ref_as(&mut self, reporter: &Keypair) -> Sent {
-        // The mock Magic program hands over an account the test staged.
-        if self.rollup() && !self.env.exists(&ref_board()) {
-            self.env.stage_ephemeral(ref_board(), size_of::<RefBoard>());
-        }
-        let accounts = vec![
-            ws(reporter.pubkey()),
+    /// `init_ref` at `nonce`, with the board at the payer's nonce when it
+    /// holds one.
+    pub fn init_ref_ix(&self, reporter: &Address, nonce: [u8; 8]) -> Instruction {
+        let kept = self.env.get::<Payer>(&payer_pda()).ref_nonce;
+        let mut data = vec![INIT_REF];
+        data.extend_from_slice(&nonce);
+        let mut accounts = vec![
+            ws(*reporter),
             r(config()),
             w(payer_pda()),
-            w(ref_board()),
+            w(ref_at(&nonce)),
             r(SYSTEM),
             w(MAGIC_VAULT),
             r(MAGIC_PROGRAM),
         ];
-        self.env
-            .send(self.env.ix(vec![INIT_REF], accounts), &[reporter])
+        if kept != [0; 8] {
+            accounts.push(r(ref_at(&kept)));
+        }
+        self.env.ix(data, accounts)
+    }
+
+    pub fn init_ref_at(&mut self, reporter: &Keypair, nonce: [u8; 8]) -> Sent {
+        // The mock Magic program hands over an account the test staged.
+        if self.rollup() && !self.env.exists(&ref_at(&nonce)) {
+            self.env.stage_ephemeral(ref_at(&nonce), size_of::<RefBoard>());
+        }
+        let ix = self.init_ref_ix(&reporter.pubkey(), nonce);
+        self.env.send(ix, &[reporter])
+    }
+
+    pub fn init_ref_as(&mut self, reporter: &Keypair) -> Sent {
+        self.init_ref_at(reporter, REF_NONCE)
     }
 
     pub fn init_ref(&mut self) -> Sent {
@@ -456,7 +479,7 @@ impl World {
     }
 
     pub fn post_as(&mut self, reporter: &Keypair, quote: Quote, publish_time: i64) -> Sent {
-        let accounts = vec![rs(reporter.pubkey()), r(config()), w(ref_board())];
+        let accounts = vec![rs(reporter.pubkey()), r(config()), w(ref_board()), r(payer_pda())];
         self.env.send(
             self.env.ix(Self::post_data(&quote, publish_time), accounts),
             &[reporter],
@@ -479,6 +502,7 @@ impl World {
             r(*listing),
             w(book(listing)),
             r(ref_board()),
+            r(payer_pda()),
         ];
         self.env
             .send(self.env.ix(vec![OPEN_AUCTION, index], accounts), &[agent])

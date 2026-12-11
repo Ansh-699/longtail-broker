@@ -9,7 +9,7 @@
 
 use pinocchio::{cpi::Signer, error::ProgramError, AccountView, Address, ProgramResult};
 use rollup_kit::{
-    account::{bytes_mut, create_pda, init_header, load_mut, now, Layout},
+    account::{bytes_mut, create_pda, init_header, now, Layout},
     magicblock,
     reference::Slot,
     seeds, Error as KitError, Reader,
@@ -42,28 +42,54 @@ pub fn dump_px(q: u64, r_token: u64, r_usdc: u64, fee_bps: u16) -> Option<u64> {
 }
 
 /// 7 `init_ref` (rollup; the reporter): `[reporter (s,w), config, payer (w),
-/// ref (w), system_program, magic_vault (w), magic_program]`.
+/// ref (w), system_program, magic_vault (w), magic_program]`, then, once the
+/// payer holds a nonce, the board at that nonce; data `nonce [8]` (random,
+/// not all zeros).
+///
+/// The board is `["ref", nonce]` and the payer keeps the nonce
+/// (`Payer.ref_nonce`), so its address is unknown until this runs: anyone
+/// who funds an ephemeral account's address on Solana first blocks it for
+/// good, and a fixed `["ref"]` could be blocked that way. An address someone
+/// did fund is refused (`AddressTaken`): send again with a fresh nonce. A
+/// second board is refused (`AlreadyInitialized`) while the one at the
+/// payer's nonce exists; one the rollup lost (a restart) is made again at a
+/// fresh nonce, the old one being public.
 ///
 /// In rollup mode the board is a MagicBlock ephemeral account sponsored by
 /// the payer: it exists only in the rollup. In local mode it is an ordinary
 /// program account paid by the reporter.
-pub fn init_ref(program_id: &Address, accounts: &[AccountView]) -> ProgramResult {
-    let [reporter, config, payer, board, _system, magic_vault, magic_program, ..] = accounts else {
+pub fn init_ref(program_id: &Address, accounts: &[AccountView], data: &mut Reader) -> ProgramResult {
+    let [reporter, config, payer, board, _system, magic_vault, magic_program, rest @ ..] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
+    let nonce = magicblock::read_nonce(data)?;
     let state = load_config(config, program_id)?;
     if !reporter.is_signer() || reporter.address().to_bytes() != state.reporter {
         return Err(Error::Unauthorized.into());
     }
-    let (address, bump) = Address::find_program_address(&[REF_SEED], program_id);
+    let (kept, pb) = {
+        let p = load_payer(payer, program_id)?;
+        (p.ref_nonce, [p.bump])
+    };
+    if kept != [0; 8] {
+        let [current, ..] = rest else {
+            return Err(ProgramError::NotEnoughAccountKeys);
+        };
+        if *current.address() != Address::find_program_address(&[REF_SEED, &kept], program_id).0 {
+            return Err(KitError::InvalidAccount.into());
+        }
+        if current.owned_by(program_id) {
+            return Err(KitError::AlreadyInitialized.into());
+        }
+    }
+    let (address, bump) = Address::find_program_address(&[REF_SEED, &nonce], program_id);
     if *board.address() != address {
         return Err(KitError::InvalidAccount.into());
     }
     let b = [bump];
-    let board_seeds = seeds!(REF_SEED, &b);
+    let board_seeds = seeds!(REF_SEED, &nonce, &b);
     let board_signer = Signer::from(&board_seeds);
     if state.rollup() {
-        let pb = [load_payer(payer, program_id)?.bump];
         let payer_seeds = seeds!(PAYER_SEED, &pb);
         magicblock::create_ephemeral(
             payer,
@@ -77,11 +103,12 @@ pub fn init_ref(program_id: &Address, accounts: &[AccountView]) -> ProgramResult
         create_pda(reporter, board, RefBoard::LEN, program_id, &[board_signer])?;
     }
     init_header::<RefBoard>(bytes_mut(board), bump)?;
+    load_payer(payer, program_id)?.ref_nonce = nonce;
     Ok(())
 }
 
-/// 8 `post_ref` (rollup; the reporter): `[reporter (s), config, ref (w)]`,
-/// data `index u8, mint [32], mid_px u64, confidence u64, r_token u64,
+/// 8 `post_ref` (rollup; the reporter): `[reporter (s), config, ref (w),
+/// payer]` (the payer names the board's nonce), data `index u8, mint [32], mid_px u64, confidence u64, r_token u64,
 /// r_usdc u64, fee_bps u16, publish_time i64`.
 ///
 /// The mid price goes through the kit's `check_post` with `REF_CAPS`. A slot
@@ -89,7 +116,7 @@ pub fn init_ref(program_id: &Address, accounts: &[AccountView]) -> ProgramResult
 /// switching tokens back and forth cannot dodge the move cap while an
 /// auction could still open on the value.
 pub fn post_ref(program_id: &Address, accounts: &[AccountView], data: &mut Reader) -> ProgramResult {
-    let [reporter, config, board, ..] = accounts else {
+    let [reporter, config, board, payer, ..] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
     let index = usize::from(data.u8()?);
@@ -108,7 +135,7 @@ pub fn post_ref(program_id: &Address, accounts: &[AccountView], data: &mut Reade
     if index >= REF_SLOTS || mint == [0; 32] || r_token == 0 || r_usdc == 0 || fee_bps >= 10_000 {
         return Err(Error::InvalidParameter.into());
     }
-    let board = load_mut::<RefBoard, 1>(board, &[REF_SEED], program_id)?;
+    let board = load_ref_mut(board, payer, program_id)?;
     let now = now()?;
     let slot = &mut board.slots[index];
     if slot.mint != mint {

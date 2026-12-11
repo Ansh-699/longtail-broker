@@ -12,7 +12,7 @@ use std::{collections::HashMap, io::Read, sync::Mutex};
 use anyhow::{anyhow, Result};
 use broker::{
     auction::commitment,
-    state::{bid_mode, custody_kind, listing_status, Listing, Mandate, RefBoard, REF_MAX_AGE},
+    state::{bid_mode, custody_kind, listing_status, Listing, Mandate, REF_MAX_AGE},
     token::ATA_PROGRAM_ID,
 };
 use feed_kit::{
@@ -139,8 +139,8 @@ impl Bidder {
             (listing_status::OPEN, None) if now < l.deadline => {
                 let mandate = self.l1.account(&l.mandate).await?.ok_or_else(|| anyhow!("no mandate"))?;
                 let m: Mandate = read(&mandate)?;
-                let board = self.rollup.account(&c.ref_board()).await?.ok_or_else(|| anyhow!("no reference board"))?;
-                let (_, slot) = chain::ref_slot(&read::<RefBoard>(&board)?, &m.mint).ok_or_else(|| anyhow!("no reference for the token"))?;
+                let board = chain::ref_board(&self.rollup, c).await?.1.ok_or_else(|| anyhow!("no reference board"))?;
+                let (_, slot) = chain::ref_slot(&board, &m.mint).ok_or_else(|| anyhow!("no reference for the token"))?;
                 if !slot.slot.is_fresh(now, REF_MAX_AGE) {
                     return Ok(());
                 }

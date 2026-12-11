@@ -13,7 +13,7 @@ const bytes = (h: string) => new Uint8Array(Buffer.from(h, "hex"));
 
 const program = address(fixture.programId);
 const pdas = fixture.pdas as Record<string, Address>;
-const inputs = fixture.inputs as { owner: Address; mandateId: string; listingN: number; mint: Address; usdcMint: Address; validator: Address };
+const inputs = fixture.inputs as { owner: Address; mandateId: string; listingN: number; mint: Address; usdcMint: Address; validator: Address; refNonce: string };
 
 /** An instruction in the fixture's form: hex data and `[address, signer, writable]` accounts. */
 function plain(ix: Instruction) {
@@ -37,7 +37,7 @@ const builders: Record<string, (a: Args) => Promise<Instruction> | Instruction> 
   listBlock: (a) => broker.listBlock(program, a as broker.ListBlock),
   delegateListing: (a) => broker.delegateListing(program, a as Parameters<typeof broker.delegateListing>[1]),
   delegateListingLocal: (a) => broker.delegateListing(program, a as Parameters<typeof broker.delegateListing>[1]),
-  initRef: (a) => broker.initRef(program, a as { reporter: Address }),
+  initRef: (a) => broker.initRef(program, a as Parameters<typeof broker.initRef>[1]),
   postRef: (a) => broker.postRef(program, a as broker.PostRef),
   openAuction: (a) => broker.openAuction(program, a as Parameters<typeof broker.openAuction>[1]),
   placeBid: (a) => broker.placeBid(program, a as Parameters<typeof broker.placeBid>[1]),
@@ -129,7 +129,7 @@ describe("the broker client against the Rust fixtures", () => {
     const ours = {
       config: await broker.configPda(program),
       payer: await broker.payerPda(program),
-      ref: await broker.refPda(program),
+      ref: await broker.refPda(program, inputs.refNonce),
       mandate,
       vaultT: await broker.vaultPda(program, mandate, inputs.mint),
       vaultUsdc: await broker.vaultPda(program, mandate, inputs.usdcMint),

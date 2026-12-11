@@ -25,7 +25,7 @@
 // check fails. `--swap` is the test venue in programs/broker/tests/mock_swap;
 // without it the slices are skipped.
 import { address, generateKeyPairSigner, lamports } from "@solana/kit";
-import { ATA_PROGRAM_ID, Data, SYSTEM_PROGRAM_ID, TOKEN_PROGRAM_ID, ZERO_ADDRESS, ataPda, instruction, pda, r, rs, w, ws } from "rollup-kit-web";
+import { ATA_PROGRAM_ID, Data, SYSTEM_PROGRAM_ID, TOKEN_PROGRAM_ID, ZERO_ADDRESS, ataPda, instruction, newNonce, pda, r, rs, w, ws } from "rollup-kit-web";
 import { accountBytes, banner, loadSigner, options, rpcFor, send } from "rollup-kit-web/scripts";
 import * as broker from "../clients/broker/src/index.ts";
 
@@ -122,8 +122,10 @@ await step(
   [await P(broker.initConfig, { admin: admin.address, validator: null, reporter: admin.address, usdcMint: U, swapProgram: swap ?? ZERO_ADDRESS, bidMode: broker.BidMode.CommitReveal, revealSecs: REVEAL_SECONDS })],
   admin,
 );
-await step("init_ref", [await P(broker.initRef, { reporter: admin.address })], admin);
-const post = async () => P(broker.postRef, { reporter: admin.address, index: 0, mint: T, midPx: USD, confidence: 0, rToken: 10_000n * TOKEN, rUsdc: 10_000n * USD, feeBps: 30, publishTime: await chainTime() });
+// The reference board at a fresh nonce, which the payer keeps.
+const refNonce = newNonce();
+await step("init_ref", [await P(broker.initRef, { reporter: admin.address, nonce: refNonce })], admin);
+const post = async () => P(broker.postRef, { reporter: admin.address, index: 0, mint: T, midPx: USD, confidence: 0, rToken: 10_000n * TOKEN, rUsdc: 10_000n * USD, feeBps: 30, publishTime: await chainTime(), refNonce });
 await step("post_ref: 1.00 in a pool of 10,000 against 10,000", [await post()], admin);
 
 const now = await chainTime();
@@ -138,7 +140,7 @@ const { listing } = await broker.listingAccounts(program, mandate, 0);
 await step("list_block: 400 tokens", [await P(broker.listBlock, { agent: agent.address, mandate, n: 0, mint: T, usdcMint: U, blockQty: 400n * TOKEN, deadline })], agent);
 await step("delegate_listing: a check only in local mode", [await P(broker.delegateListing, { agent: agent.address, mandate, listing, rollup: false })], agent);
 await step("post_ref and open_auction", [await post()], admin);
-await step("open_auction", [await P(broker.openAuction, { agent: agent.address, mandate, listing, index: 0 })], agent);
+await step("open_auction", [await P(broker.openAuction, { agent: agent.address, mandate, listing, index: 0, refNonce })], agent);
 
 // Two sealed bids: bob 300 at 1.10, carol the whole block at 1.20.
 const bids = [

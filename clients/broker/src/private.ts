@@ -42,7 +42,7 @@ import {
 } from "rollup-kit-web";
 import { Opcode } from "./constants.ts";
 import type { ListBlock } from "./instructions.ts";
-import { bookPda, configPda, listingPda, payerPda, refPda, vaultPda } from "./pda.ts";
+import { bookPda, configPda, listingPda, payerPda, refPda, vaultPda, type Nonce } from "./pda.ts";
 
 export const PERMISSION_PROGRAM_ID = address("ACLseoPoyC3cBqoUtkbjZ4aDrkurZW86v19pXz2XQnp1");
 
@@ -140,8 +140,8 @@ export async function delegateListingPrivate(program: Address, a: DelegatePrivat
  * sets the reserve. With `crank` it also schedules `clear` at the deadline on
  * Hydra; without, `clear` is sent by hand (it takes no signer).
  */
-export async function openAuctionPrivate(program: Address, a: { agent: Address; mandate: Address; listing: Address; index: number; crank: boolean }): Promise<Instruction> {
-  const [config, book, board, payer] = await Promise.all([configPda(program), bookPda(program, a.listing), refPda(program), payerPda(program)]);
+export async function openAuctionPrivate(program: Address, a: { agent: Address; mandate: Address; listing: Address; index: number; crank: boolean; refNonce: Nonce }): Promise<Instruction> {
+  const [config, book, board, payer] = await Promise.all([configPda(program), bookPda(program, a.listing), refPda(program, a.refNonce), payerPda(program)]);
   const accounts = [rs(a.agent), r(config), r(a.mandate), r(a.listing), w(book), r(board), w(payer), w(await permissionPda(book)), w(MAGIC_VAULT_ID), r(MAGIC_PROGRAM_ID), r(PERMISSION_PROGRAM_ID)];
   if (a.crank) accounts.push(w(await clearCrankPda(program, a.listing)), r(HYDRA_EPHEMERAL_PROGRAM_ID));
   return instruction(program, new Data(Opcode.OPEN_AUCTION).u8(a.index), accounts);

@@ -227,6 +227,35 @@ fn only_the_reporter_creates_and_posts_the_reference() {
     assert!(board.slots[1..].iter().all(|s| s.mint == [0; 32]));
 }
 
+/// One board at a time: a second `init_ref` is refused while the board at
+/// the payer's nonce exists, whatever nonce it asks for, and the board it
+/// names must be that one. Only a board that is gone (a rollup restart may
+/// drop an ephemeral account; none was seen to locally) is made again, at a
+/// fresh nonce, since the old one is public. Readers follow the payer.
+#[test]
+fn a_lost_board_is_made_again_at_a_fresh_nonce() {
+    let mut world = World::local();
+    let reporter = world.reporter.insecure_clone();
+    let fresh = [2; 8];
+    assert_err(world.init_ref_at(&reporter, fresh), KitError::AlreadyInitialized);
+    let mut wrong = world.init_ref_ix(&reporter.pubkey(), fresh);
+    wrong.accounts[7] = r(ref_at(&[3; 8]));
+    assert_err(world.env.send(wrong, &[&reporter]), KitError::InvalidAccount);
+    let mut short = world.init_ref_ix(&reporter.pubkey(), fresh);
+    short.accounts.truncate(7);
+    assert_err(world.env.send(short, &[&reporter]), ProgramError::NotEnoughAccountKeys);
+
+    world.env.svm.set_account(ref_board(), Default::default()).unwrap();
+    world.init_ref_at(&reporter, fresh).expect("made again at a fresh nonce");
+    assert_eq!(world.env.get::<Payer>(&payer_pda()).ref_nonce, fresh);
+    world.advance(1);
+    let now = world.now();
+    let to = |board: Address| vec![rs(reporter.pubkey()), r(config()), w(board), r(payer_pda())];
+    let post = World::post_data(&Quote::new(), now);
+    world.env.send(world.env.ix(post.clone(), to(ref_at(&fresh))), &[&reporter]).expect("a post to the new board");
+    assert_err(world.env.send(world.env.ix(post, to(ref_board())), &[&reporter]), KitError::InvalidAccount);
+}
+
 #[test]
 fn a_reference_post_is_held_to_the_caps() {
     let mut world = World::local();
@@ -346,13 +375,13 @@ fn open_auction_refusals() {
     assert_err(world.open_as(&agent, &m2, &l, 0), KitError::InvalidAccount);
     let crossed = world.env.ix(
         vec![OPEN_AUCTION, 0],
-        vec![rs(agent.pubkey()), r(config()), r(m), r(l), w(book(&l2)), r(ref_board())],
+        vec![rs(agent.pubkey()), r(config()), r(m), r(l), w(book(&l2)), r(ref_board()), r(payer_pda())],
     );
     assert_err(world.env.send(crossed, &[&agent]), KitError::InvalidAccount);
     // Something that is not the reference board.
     let no_board = world.env.ix(
         vec![OPEN_AUCTION, 0],
-        vec![rs(agent.pubkey()), r(config()), r(m), r(l), w(book(&l)), r(config())],
+        vec![rs(agent.pubkey()), r(config()), r(m), r(l), w(book(&l)), r(config()), r(payer_pda())],
     );
     assert_err(world.env.send(no_board, &[&agent]), KitError::InvalidAccount);
 

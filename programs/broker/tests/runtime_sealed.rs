@@ -1548,7 +1548,7 @@ fn record_private_sale() -> String {
 
     let ix = open_ix(&world, &m, &c, true);
     send_agent(&mut world, ix).unwrap();
-    tape.ix(&world, "openAuctionPrivate", &[("agent", q(agent)), ("mandate", q(m)), ("listing", q(c.listing)), ("index", "0".into()), ("crank", "true".into())]);
+    tape.ix(&world, "openAuctionPrivate", &[("agent", q(agent)), ("mandate", q(m)), ("listing", q(c.listing)), ("index", "0".into()), ("crank", "true".into()), ("refNonce", q(hex(&REF_NONCE)))]);
     let bob = world.wallet(21, 0, 1_000 * USD);
     let carol = world.wallet(22, 0, 1_000 * USD);
     world.env.mint_to(&MINT, &carol.pubkey(), 0);

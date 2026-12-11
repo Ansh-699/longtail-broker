@@ -12,7 +12,7 @@ export const LAYOUTS = {
     disc: "BRKCONFG",
     fields: { pause: 10, bid_mode: 11, reveal_secs: 12, admin: 16, reporter: 48, validator: 80, usdc_mint: 112, swap_program: 144 },
   },
-  Payer: { size: 24, disc: "BRKPAYER", fields: { commits: 16 } },
+  Payer: { size: 32, disc: "BRKPAYER", fields: { commits: 16, ref_nonce: 24 } },
   Mandate: {
     size: 256,
     disc: "BRKMANDT",
@@ -97,7 +97,8 @@ export type Config = ReturnType<typeof decodeConfig>;
 
 export function decodePayer(bytes: Uint8Array) {
   const { size, disc, fields: f } = LAYOUTS.Payer;
-  return { commits: view(bytes, size, disc).u64(f.commits) };
+  const v = view(bytes, size, disc);
+  return { commits: v.u64(f.commits), refNonce: hex(v.slice(f.ref_nonce, 8)) };
 }
 
 export function decodeMandate(bytes: Uint8Array) {

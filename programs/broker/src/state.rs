@@ -146,6 +146,11 @@ pub struct Payer {
     pub _pad: [u8; 6],
     /// Commit intents scheduled.
     pub commits: u64,
+    /// The reference board is `["ref", ref_nonce]`: a nonce the reporter
+    /// picks in `init_ref`, so nobody can know the board's address before
+    /// the rollup makes it (a funded address blocks an ephemeral account
+    /// for good). Zero until the first board.
+    pub ref_nonce: [u8; 8],
 }
 
 /// What the owner agreed to sell and the limits the agent works inside.
@@ -380,7 +385,7 @@ unsafe impl Layout for RefBoard {
 
 const _: () = {
     assert!(size_of::<Config>() == 256);
-    assert!(size_of::<Payer>() == 24);
+    assert!(size_of::<Payer>() == 32);
     assert!(size_of::<Mandate>() == 256);
     assert!(size_of::<Listing>() == 232);
     assert!(size_of::<Entry>() == 96);
@@ -445,6 +450,14 @@ pub fn load_book_mut<'a>(view: &'a AccountView, program_id: &Address) -> LoadedM
     load_mut::<Book, 2>(view, &[BOOK_SEED, &listing], program_id)
 }
 
-pub fn load_ref<'a>(view: &'a AccountView, program_id: &Address) -> Loaded<'a, RefBoard> {
-    load::<RefBoard, 1>(view, &[REF_SEED], program_id, false)
+/// The reference board at the nonce the payer keeps (`Payer.ref_nonce`).
+pub fn load_ref<'a>(view: &'a AccountView, payer: &AccountView, program_id: &Address) -> Loaded<'a, RefBoard> {
+    let nonce = load::<Payer, 1>(payer, &[PAYER_SEED], program_id, false)?.ref_nonce;
+    load::<RefBoard, 2>(view, &[REF_SEED, &nonce], program_id, false)
+}
+
+/// The same, to write.
+pub fn load_ref_mut<'a>(view: &'a AccountView, payer: &AccountView, program_id: &Address) -> LoadedMut<'a, RefBoard> {
+    let nonce = load::<Payer, 1>(payer, &[PAYER_SEED], program_id, false)?.ref_nonce;
+    load_mut::<RefBoard, 2>(view, &[REF_SEED, &nonce], program_id)
 }

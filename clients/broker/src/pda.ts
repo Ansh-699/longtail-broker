@@ -1,6 +1,14 @@
 /** The program's addresses. Seeds as in `programs/broker/src/state.rs`. */
-import type { Address } from "@solana/kit";
-import { addressBytes, pda, type Int } from "rollup-kit-web";
+import type { Address, ReadonlyUint8Array } from "@solana/kit";
+import { NONCE_SIZE, addressBytes, pda, type Int } from "rollup-kit-web";
+
+/** A creator's nonce (rollup-kit's): 8 bytes, or their hex, as account decoders and fixtures give it. */
+export type Nonce = ReadonlyUint8Array | string;
+export function nonceBytes(nonce: Nonce): Uint8Array {
+  const bytes = typeof nonce === "string" ? Uint8Array.from(nonce.match(/../g) ?? [], (pair) => parseInt(pair, 16)) : Uint8Array.from(nonce);
+  if (bytes.length !== NONCE_SIZE || (typeof nonce === "string" && nonce.length !== 2 * NONCE_SIZE)) throw new RangeError(`a nonce is ${NONCE_SIZE} bytes: ${String(nonce)}`);
+  return bytes;
+}
 
 const le = (value: Int, size: number) => {
   let v = BigInt(value);
@@ -13,7 +21,8 @@ const le = (value: Int, size: number) => {
 export const configPda = (program: Address) => pda(program, ["config"]);
 /** The program's fee payer in the rollup. */
 export const payerPda = (program: Address) => pda(program, ["payer"]);
-export const refPda = (program: Address) => pda(program, ["ref"]);
+/** The reference board: `["ref", nonce]`, the nonce kept by the payer (`decodePayer(..).refNonce`). */
+export const refPda = (program: Address, nonce: Nonce) => pda(program, ["ref", nonceBytes(nonce)]);
 export const mandatePda = (program: Address, owner: Address, id: Int) => pda(program, ["mandate", addressBytes(owner), le(id, 8)]);
 /** The mandate's token account for `mint` (the token being sold, or USDC). */
 export const vaultPda = (program: Address, mandate: Address, mint: Address) => pda(program, ["vault", addressBytes(mandate), addressBytes(mint)]);

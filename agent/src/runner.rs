@@ -10,7 +10,7 @@
 use std::{sync::Arc, time::Duration};
 
 use anyhow::{anyhow, bail, Result};
-use broker::state::{custody_kind, Book, Listing, Mandate, RefBoard, REF_MAX_AGE};
+use broker::state::{custody_kind, Book, Listing, Mandate, REF_MAX_AGE};
 use feed_kit::{
     budget::Poll,
     cache::Cache,
@@ -23,7 +23,7 @@ use rollup_kit::{account::Layout, magicblock::DELEGATION_PROGRAM_ID};
 use serde_json::{json, Value};
 
 use crate::{
-    chain::{self, listing_view, mandate_view, read, Chain},
+    chain::{self, listing_view, mandate_view, read, Chain, Nonce},
     depth::{self, Measurement},
     jupiter::{self, Jupiter},
     llm::{self, WorkersAi},
@@ -169,17 +169,13 @@ impl Seller {
     }
 
     /// Makes sure the board holds a reference for `mint` young enough to
-    /// open an auction on, and returns its slot.
-    async fn reference(&self, mint: &Pubkey, m: &Measurement) -> Result<u8> {
+    /// open an auction on, and returns its slot and the board's nonce.
+    async fn reference(&self, mint: &Pubkey, m: &Measurement) -> Result<(u8, Nonce)> {
         let now = now_s() as i64;
-        let board_key = self.chain.ref_board();
-        let board = match self.rollup.account(&board_key).await? {
-            Some(data) => Some(read::<RefBoard>(&data)?),
-            None => None,
-        };
+        let (kept, board) = chain::ref_board(&self.rollup, &self.chain).await?;
         if let Some((index, slot)) = board.as_ref().and_then(|b| chain::ref_slot(b, mint)) {
             if slot.slot.is_fresh(now, REF_MAX_AGE / 2) {
-                return Ok(index);
+                return Ok((index, kept));
             }
         }
         let (wallet, rollup) = self.reporter.as_ref().ok_or_else(|| anyhow!("the reference is stale and this process has no reporter key"))?;
@@ -187,15 +183,22 @@ impl Seller {
         if !m.postable() {
             bail!("the pools disagree too much to post a reference");
         }
-        let index = match &board {
+        let (index, nonce) = match &board {
+            // No board yet, or the one at the payer's nonce is gone: made at
+            // a fresh nonce. One someone funded is refused (AddressTaken)
+            // and the next tick tries another.
             None => {
-                self.submit(rollup, wallet, self.chain.init_ref(&reporter)).await?;
-                0
+                let nonce = chain::new_nonce()?;
+                self.submit(rollup, wallet, self.chain.init_ref(&reporter, &nonce, Some(&kept))).await?;
+                (0, nonce)
             }
-            Some(b) => chain::ref_slot(b, mint)
-                .map(|(index, _)| index)
-                .or_else(|| chain::free_slot(b))
-                .ok_or_else(|| anyhow!("the reference board is full"))?,
+            Some(b) => (
+                chain::ref_slot(b, mint)
+                    .map(|(index, _)| index)
+                    .or_else(|| chain::free_slot(b))
+                    .ok_or_else(|| anyhow!("the reference board is full"))?,
+                kept,
+            ),
         };
         // ponytail: posts the measured price as it is. A move beyond the
         // program's cap is refused and tried again next tick, when the cap
@@ -210,9 +213,10 @@ impl Seller {
             m.pool.r_usdc,
             m.pool.fee_bps,
             now,
+            &nonce,
         );
         self.submit(rollup, wallet, post).await?;
-        Ok(index)
+        Ok((index, nonce))
     }
 
     async fn step(&self, key: &Pubkey, m: &Mandate) -> Result<()> {
@@ -378,9 +382,9 @@ impl Seller {
             Action::Open => {
                 let (l_key, l, on_mainnet, _) = on_listing()?;
                 let (measurement, _) = market.ok_or_else(|| anyhow!("no market data"))?;
-                let index = self.reference(&m.mint, &measurement).await?;
+                let (index, ref_nonce) = self.reference(&m.mint, &measurement).await?;
                 // In the private rollup the book is sealed and a Hydra crank clears it at the deadline.
-                let open = if private(l) { c.open_auction_private(agent, key, l_key, index, true) } else { c.open_auction(agent, key, l_key, index) };
+                let open = if private(l) { c.open_auction_private(agent, key, l_key, index, true, &ref_nonce) } else { c.open_auction(agent, key, l_key, index, &ref_nonce) };
                 let signature = self.submit(venue(*on_mainnet), &self.wallet, open).await?;
                 let facts = vec![("block", tokens(l.block_qty)), ("bids close at unix time", l.deadline.to_string())];
                 done("open", "Open the auction; the program sets the reserve to the higher of the owner's minimum and the dump price", json!({"action": "open", "listing": b58(l_key)}), facts, signature)

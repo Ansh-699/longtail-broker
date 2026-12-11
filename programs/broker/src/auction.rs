@@ -99,8 +99,9 @@ fn sha256(parts: &[&[u8]]) -> [u8; 32] {
 }
 
 /// 9 `open_auction` (rollup; the agent): `[agent (s), config, mandate,
-/// listing, book (w), ref]`, data `index u8` (the token's slot on the
-/// reference board).
+/// listing, book (w), ref, payer]` (the payer names the board's nonce,
+/// writable in the private rollup, where it pays), data `index u8` (the
+/// token's slot on the reference board).
 ///
 /// Sets the reserve to `max(min_px, dump_px(block))` from a
 /// reference at most `REF_MAX_AGE` seconds old. Bids are taken from now to
@@ -112,7 +113,7 @@ pub fn open_auction(
     accounts: &[AccountView],
     data: &mut Reader,
 ) -> ProgramResult {
-    let [agent, config, mandate, listing, book, board, rest @ ..] = accounts else {
+    let [agent, config, mandate, listing, book, board, payer, rest @ ..] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
     let index = usize::from(data.u8()?);
@@ -133,7 +134,7 @@ pub fn open_auction(
     if b.reserve_px != 0 {
         return Err(Error::AuctionOpen.into());
     }
-    let board = load_ref(board, program_id)?;
+    let board = load_ref(board, payer, program_id)?;
     let slot = board.slots.get(index).ok_or(Error::InvalidParameter)?;
     if slot.mint != m.mint {
         return Err(KitError::InvalidAccount.into());
@@ -146,7 +147,7 @@ pub fn open_auction(
     #[cfg(feature = "per")]
     if l.needs_seal() {
         let (bump, clear_at) = (b.bump, l.reveal_until);
-        crate::sealed::open_auction(program_id, mandate, listing, book, bump, clear_at, rest)?;
+        crate::sealed::open_auction(program_id, mandate, listing, book, bump, payer, clear_at, rest)?;
         b.sealed = 1;
     }
     #[cfg(not(feature = "per"))]

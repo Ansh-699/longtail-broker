@@ -420,10 +420,11 @@ fn build() -> String {
 
     world.env.enter_rollup(&[payer_pda()]);
     world.init_ref().unwrap();
-    tape.take(&world, "initRef", &[("reporter", q(reporter))]);
+    tape.take(&world, "initRef", &[("reporter", q(reporter)), ("nonce", q(hex(&REF_NONCE)))]);
     world.post(Quote::new());
     let mut args = quote_args(&Quote::new(), world.now());
     args.insert(0, ("reporter", q(reporter)));
+    args.push(("refNonce", q(hex(&REF_NONCE))));
     tape.take(&world, "postRef", &args);
 
     let terms = Terms::default();
@@ -483,6 +484,7 @@ fn build() -> String {
             ("mandate", q(m)),
             ("listing", q(l)),
             ("index", "0".into()),
+            ("refNonce", q(hex(&REF_NONCE))),
         ],
     );
     let ref_bytes = world.env.data(&ref_board());
@@ -528,7 +530,7 @@ fn build() -> String {
     let listing_bytes = world.env.data(&l);
     let listing_state = world.listing_state(&l);
     let payer_bytes = world.env.data(&payer_pda());
-    let payer_commits = world.env.get::<Payer>(&payer_pda()).commits;
+    let payer_state = world.env.get::<Payer>(&payer_pda());
 
     world.env.leave_rollup(&[l]);
     world
@@ -752,7 +754,7 @@ fn build() -> String {
             "\"Config\": {}",
             layout!(Config, [pause, bid_mode, reveal_secs, admin, reporter, validator, usdc_mint, swap_program])
         ),
-        format!("\"Payer\": {}", layout!(Payer, [commits])),
+        format!("\"Payer\": {}", layout!(Payer, [commits, ref_nonce])),
         format!(
             "\"Mandate\": {}",
             layout!(
@@ -800,7 +802,7 @@ fn build() -> String {
     ];
     let samples = [
         sample("config", &config_bytes, config_values(&config_state)),
-        sample("payer", &payer_bytes, obj(&[("commits", q(payer_commits))])),
+        sample("payer", &payer_bytes, obj(&[("commits", q(payer_state.commits)), ("refNonce", q(hex(&payer_state.ref_nonce)))])),
         sample("mandate", &mandate_bytes, mandate_values(&mandate_state)),
         sample("listingOpen", &open_listing_bytes, listing_values(&open_listing_state)),
         sample("listingSettled", &listing_bytes, listing_values(&listing_state)),
@@ -817,7 +819,7 @@ fn build() -> String {
             "  \"opcodes\": {{\n{opcodes}\n  }},\n",
             "  \"constants\": {{\n{constants}\n  }},\n",
             "  \"layouts\": {{\n{layouts}\n  }},\n",
-            "  \"inputs\": {{\"owner\": \"{owner}\", \"mandateId\": \"0\", \"listingN\": 0, \"mint\": \"{mint}\", \"usdcMint\": \"{usdc}\", \"validator\": \"{validator}\"}},\n",
+            "  \"inputs\": {{\"owner\": \"{owner}\", \"mandateId\": \"0\", \"listingN\": 0, \"mint\": \"{mint}\", \"usdcMint\": \"{usdc}\", \"validator\": \"{validator}\", \"refNonce\": \"{ref_nonce}\"}},\n",
             "  \"pdas\": {{\n{pdas}\n  }},\n",
             "  \"samples\": {{\n{samples}\n  }},\n",
             "  \"vectors\": {{\n{vectors}\n  }},\n",
@@ -833,6 +835,7 @@ fn build() -> String {
         mint = MINT,
         usdc = USDC,
         validator = validator,
+        ref_nonce = hex(&REF_NONCE),
         pdas = block(&pdas),
         samples = block(&samples),
         vectors = vectors(),

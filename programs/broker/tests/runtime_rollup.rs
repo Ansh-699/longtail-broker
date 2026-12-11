@@ -184,7 +184,18 @@ fn the_reference_board_is_an_ephemeral_account_in_rollup_mode() {
     let Some(mut world) = world(Dlp::Mock) else { return };
     world.init(VALIDATOR, bid_mode::DIRECT, 0).unwrap();
     world.env.enter_rollup(&[payer_pda()]);
-    let meta = world.init_ref().expect("init_ref in rollup mode");
+
+    // Only with the real vault and the Magic program.
+    let reporter = world.reporter.insecure_clone();
+    world.env.stage_ephemeral(ref_board(), size_of::<RefBoard>());
+    let good = world.init_ref_ix(&reporter.pubkey(), REF_NONCE);
+    for (index, wrong) in [(5, w(config())), (6, r(SYSTEM))] {
+        let mut bad = good.clone();
+        bad.accounts[index] = wrong;
+        assert_err(world.env.send(bad, &[&reporter]), KitError::MagicBlockInvalidAccount);
+    }
+
+    let meta = world.env.send(good, &[&reporter]).expect("init_ref in rollup mode");
     let calls = magic_calls(&meta);
     assert_eq!(calls.len(), 1);
     assert_eq!(
@@ -203,50 +214,45 @@ fn the_reference_board_is_an_ephemeral_account_in_rollup_mode() {
         ]
     );
     assert_eq!(world.env.owner(&ref_board()), Some(ID));
+    assert_eq!(world.env.get::<Payer>(&payer_pda()).ref_nonce, REF_NONCE, "the payer keeps the board's nonce");
     world.post(Quote::new());
     assert_eq!(
         world.env.get::<RefBoard>(&ref_board()).slots[0].slot.value,
         PX as i64
     );
-
-    // Only with the real vault and the Magic program.
-    let reporter = world.reporter.insecure_clone();
-    let good = vec![
-        ws(reporter.pubkey()),
-        r(config()),
-        w(payer_pda()),
-        w(ref_board()),
-        r(SYSTEM),
-        w(MAGIC_VAULT),
-        r(MAGIC_PROGRAM),
-    ];
-    for (index, wrong) in [(5, w(config())), (6, r(SYSTEM))] {
-        let mut bad = good.clone();
-        bad[index] = wrong;
-        assert_err(
-            world.env.send(world.env.ix(vec![INIT_REF], bad), &[&reporter]),
-            KitError::MagicBlockInvalidAccount,
-        );
-    }
 }
 
-/// The board's address is fixed (`["ref"]`), so anyone can work it out
-/// before it exists and send it lamports on Solana: the rollup then shows a
-/// system account there, and the Magic program refused to create over one
-/// on the local rollup ("invalid account data for instruction", the kit's
-/// spike 4). The kit refuses first, with `AddressTaken`. With a fixed
-/// address no retry can help: the reference board is never made, and no
-/// auction can open.
+/// The board is at `["ref", nonce]`, a nonce the reporter picks and the
+/// payer keeps, so nobody knows its address before `init_ref` runs: the
+/// fixed `["ref"]` it had could be blocked for good by funding it on Solana
+/// (ef7c158). Funding that old address now changes nothing. An address
+/// someone did fund (the test plays a stranger who guessed the nonce) is
+/// refused with `AddressTaken` and nothing is kept, and the next nonce makes
+/// the board.
 #[test]
-fn a_stranger_who_funds_the_boards_address_blocks_it_for_good() {
+fn the_board_is_made_at_a_nonce_nobody_can_block() {
     let Some(mut world) = world(Dlp::Mock) else { return };
     world.init(VALIDATOR, bid_mode::DIRECT, 0).unwrap();
     world.env.enter_rollup(&[payer_pda()]);
-    world.env.squat(ref_board());
-    for _ in 0..2 {
-        assert_err(world.init_ref(), KitError::AddressTaken);
-    }
-    assert_eq!(world.env.owner(&ref_board()), Some(SYSTEM), "nothing was created");
+    world.env.squat(pda(&[REF_SEED]));
+    let (taken, reporter) = ([1; 8], world.reporter.insecure_clone());
+    world.env.squat(ref_at(&taken));
+    assert_err(world.init_ref_at(&reporter, taken), KitError::AddressTaken);
+    assert_eq!(world.env.get::<Payer>(&payer_pda()).ref_nonce, [0; 8], "a refusal keeps nothing");
+    assert_eq!(world.env.owner(&ref_at(&taken)), Some(SYSTEM), "nothing was created there");
+    // All zeros means "no board yet", so it is no nonce.
+    assert_err(world.init_ref_at(&reporter, [0; 8]), KitError::InvalidValue);
+    world.init_ref().expect("the board at a fresh nonce");
+    assert_eq!(world.env.get::<Payer>(&payer_pda()).ref_nonce, REF_NONCE);
+    world.post(Quote::new());
+    let (owner, m) = world.owner_with_mandate(11, Terms::default());
+    let l = world.list(&m, BLOCK, 5);
+    let agent = world.agent.insecure_clone();
+    world.delegate_as(&agent, &m, &l).unwrap();
+    world.env.enter_rollup(&[l, book(&l)]);
+    world.open(&m, &l);
+    assert!(world.book_state(&l).reserve_px > 0, "the auction opened on it");
+    let _ = owner;
 }
 
 fn a_listing_and_its_book_are_delegated(dlp: Dlp) {

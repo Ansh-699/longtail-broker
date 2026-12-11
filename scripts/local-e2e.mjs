@@ -92,6 +92,7 @@ import {
   transferInstruction,
   undelegateEphemeralAta,
   w,
+  withFreshNonce,
   withdrawSplTokens,
   ws,
 } from "rollup-kit-web";
@@ -269,11 +270,18 @@ if (o.send) {
 if (o.send) for (const wallet of [admin, agent, bob, carol, outsider]) tokens[wallet.address] = await login(o.door, wallet);
 if (o.send) check("five wallets logged in to the door with a signed challenge", Object.keys(tokens).length === 5);
 
-const board = await broker.refPda(program);
-const post = async () => P(broker.postRef, { reporter: admin.address, index: 0, mint: T, midPx: USD, confidence: 0, rToken: 10_000n * TOKEN, rUsdc: 10_000n * USD, feeBps: 30, publishTime: BigInt(Math.floor(Date.now() / 1000) - 1) });
-await inRollup("init_ref and post_ref: 1.00 in a pool of 10,000 against 10,000", [await P(broker.initRef, { reporter: admin.address }), await post()], admin);
+// The board is made at a fresh nonce, which the payer keeps; a nonce whose
+// address someone funded is refused with AddressTaken and the next is tried.
+const refNonce = await withFreshNonce(async (nonce) => {
+  await inRollup("init_ref at a fresh nonce", [await P(broker.initRef, { reporter: admin.address, nonce })], admin);
+  return nonce;
+});
+const board = await broker.refPda(program, refNonce);
+const post = async () => P(broker.postRef, { reporter: admin.address, index: 0, mint: T, midPx: USD, confidence: 0, rToken: 10_000n * TOKEN, rUsdc: 10_000n * USD, feeBps: 30, publishTime: BigInt(Math.floor(Date.now() / 1000) - 1), refNonce });
+await inRollup("post_ref: 1.00 in a pool of 10,000 against 10,000", [await post()], admin);
 if (o.send) {
   check("the reference board exists in the rollup only", (await owner(er, board)) === program && (await accountBytes(l1, board)) === null);
+  check("the payer keeps the board's nonce", broker.decodePayer((await accountBytes(er, payer)).data).refNonce === Buffer.from(refNonce).toString("hex"));
 }
 
 // --- 3. a mandate --------------------------------------------------------------------
@@ -361,7 +369,7 @@ await refused("a bid before open_auction (the book is not sealed) is refused", a
 
 // --- 7. open: seal, then the reserve ------------------------------------------------------
 const payerBeforeOpen = o.send ? await lamportsOf(er, payer) : 0n;
-const opened = await inRollup(`post_ref and open_auction${crank ? " with the clearing crank" : ""}`, [await post(), await P(broker.openAuctionPrivate, { agent: agent.address, mandate, listing: p.listing, index: 0, crank })], agent, [admin]);
+const opened = await inRollup(`post_ref and open_auction${crank ? " with the clearing crank" : ""}`, [await post(), await P(broker.openAuctionPrivate, { agent: agent.address, mandate, listing: p.listing, index: 0, crank, refNonce })], agent, [admin]);
 if (o.send) {
   const permission = await accountBytes(er, await broker.permissionPda(p.book));
   check("the book's permission exists in the rollup", permission?.owner === broker.PERMISSION_PROGRAM_ID);

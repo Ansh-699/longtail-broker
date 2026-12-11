@@ -10,13 +10,13 @@
 //! | Account | Seeds | Where | Holds |
 //! | --- | --- | --- | --- |
 //! | `Config` | `"config"` | mainnet | roles, USDC mint, allowed swap program, bid mode, pause |
-//! | `Payer` | `"payer"` | delegated | pays commit fees, sponsors the reference board |
+//! | `Payer` | `"payer"` | delegated | pays commit fees, sponsors the reference board and keeps its nonce |
 //! | `Mandate` | `"mandate", owner, id u64` | mainnet, never delegated | the owner's limits and the running totals |
 //! | vaults | `"vault", mandate, mint` | mainnet | token accounts owned by the mandate |
 //! | `Listing` | `"listing", mandate, n u32` | delegated | one block sale and its outcome |
 //! | `Book` | `"book", listing` | delegated, sealed | the reserve and up to 16 bids |
 //! | block, proceeds, escrow | `"block" / "proceeds" / "escrow", listing` | with the listing | token accounts owned by the listing and the book |
-//! | `RefBoard` | `"ref"` | rollup only | per token: mid price, pool reserves, fee |
+//! | `RefBoard` | `"ref", nonce` | rollup only | per token: mid price, pool reserves, fee |
 //!
 //! **Modes.** `Config.validator` picks the mode at `init_config`. All zeros
 //! is local mode: nothing is delegated, the reference board is an ordinary
@@ -96,7 +96,7 @@ pub fn process_instruction(
         CLOSE_MANDATE => mandate::close_mandate(program_id, accounts),
         LIST_BLOCK => listing::list_block(program_id, accounts, data),
         DELEGATE_LISTING => listing::delegate_listing(program_id, accounts),
-        INIT_REF => reference::init_ref(program_id, accounts),
+        INIT_REF => reference::init_ref(program_id, accounts, data),
         POST_REF => reference::post_ref(program_id, accounts, data),
         OPEN_AUCTION => auction::open_auction(program_id, accounts, data),
         PLACE_BID => auction::place_bid(program_id, accounts, data),

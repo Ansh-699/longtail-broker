@@ -271,9 +271,10 @@ pub fn delegate_custody<'a>(
     Ok(tails)
 }
 
-/// `open_auction` in the private rollup. After the fixed accounts: `[payer
-/// (w), permission (w), magic_vault (w), magic_program,
-/// permission_program]`, then optionally `[crank (w), hydra_program]`.
+/// `open_auction` in the private rollup. After the fixed accounts (the
+/// payer among them, writable here): `[permission (w), magic_vault (w),
+/// magic_program, permission_program]`, then optionally `[crank (w),
+/// hydra_program]`.
 ///
 /// Seals the book (a private permission with no members, so only this
 /// program reads it), paid by the program's payer. With the two crank
@@ -288,11 +289,11 @@ pub fn open_auction(
     listing: &AccountView,
     book: &AccountView,
     book_bump: u8,
+    payer: &AccountView,
     clear_at: i64,
     rest: &[AccountView],
 ) -> ProgramResult {
-    let [payer, permission, magic_vault, magic_program, permission_program, cranks @ ..] = rest
-    else {
+    let [permission, magic_vault, magic_program, permission_program, cranks @ ..] = rest else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
     let pb = [load_payer(payer, program_id)?.bump];

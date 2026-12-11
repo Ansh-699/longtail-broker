@@ -20,7 +20,7 @@
 // A dry run unless --send: it builds every instruction for placeholder
 // wallets and reads no key file.
 import { address, generateKeyPairSigner, getAddressDecoder } from "@solana/kit";
-import { ZERO_ADDRESS, programDataPda, topUp, topUpRentPoolPda, transferInstruction } from "rollup-kit-web";
+import { ZERO_ADDRESS, programDataPda, topUp, topUpRentPoolPda, transferInstruction, withFreshNonce } from "rollup-kit-web";
 import { accountBytes, banner, loadSigner, options, rpcFor, send } from "rollup-kit-web/scripts";
 import * as broker from "../clients/broker/src/index.ts";
 
@@ -73,4 +73,6 @@ if (rollup) {
     }
   }
 }
-await send(o, er, "init_ref (the reference board)", [await broker.initRef(program, { reporter: reporter.address })], reporter);
+// The board is made at a fresh nonce the payer keeps; one someone funded first is
+// refused (AddressTaken) and the next nonce is tried.
+await withFreshNonce(async (nonce) => send(o, er, "init_ref (the reference board, at a fresh nonce)", [await broker.initRef(program, { reporter: reporter.address, nonce })], reporter));
