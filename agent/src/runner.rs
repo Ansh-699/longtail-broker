@@ -10,7 +10,7 @@
 use std::{sync::Arc, time::Duration};
 
 use anyhow::{anyhow, bail, Result};
-use broker::state::{Book, Listing, Mandate, RefBoard, REF_MAX_AGE};
+use broker::state::{custody_kind, Book, Listing, Mandate, RefBoard, REF_MAX_AGE};
 use feed_kit::{
     budget::Poll,
     cache::Cache,
@@ -58,8 +58,10 @@ pub struct Seller {
     /// The rollup's RPC; the same as `l1` in local mode.
     pub rollup: Arc<Rpc>,
     pub wallet: Wallet,
-    /// Posts the reference board. `None`: another process does.
-    pub reporter: Option<Wallet>,
+    /// Posts the reference board, through the rollup as that key sees it
+    /// (in the private rollup each key logs in to the door for itself).
+    /// `None`: another process does.
+    pub reporter: Option<(Wallet, Arc<Rpc>)>,
     pub coingecko: Client,
     /// CoinGecko's name for the chain, `solana`.
     pub network: String,
@@ -180,14 +182,14 @@ impl Seller {
                 return Ok(index);
             }
         }
-        let wallet = self.reporter.as_ref().ok_or_else(|| anyhow!("the reference is stale and this process has no reporter key"))?;
+        let (wallet, rollup) = self.reporter.as_ref().ok_or_else(|| anyhow!("the reference is stale and this process has no reporter key"))?;
         let reporter = wallet.pubkey();
         if !m.postable() {
             bail!("the pools disagree too much to post a reference");
         }
         let index = match &board {
             None => {
-                self.submit(&self.rollup, wallet, self.chain.init_ref(&reporter)).await?;
+                self.submit(rollup, wallet, self.chain.init_ref(&reporter)).await?;
                 0
             }
             Some(b) => chain::ref_slot(b, mint)
@@ -209,7 +211,7 @@ impl Seller {
             m.pool.fee_bps,
             now,
         );
-        self.submit(&self.rollup, wallet, post).await?;
+        self.submit(rollup, wallet, post).await?;
         Ok(index)
     }
 
@@ -334,26 +336,46 @@ impl Seller {
                 };
                 let minutes = rules::choose_preset(pick, now, m.expiry, self.reveal_secs).ok_or_else(|| anyhow!("no auction length fits before the mandate expires"))?;
                 let deadline = now + minutes * 60;
-                let signature = self.submit(&self.l1, &self.wallet, c.list_block(agent, key, m.listings, &m.mint, block_qty, deadline, 0)).await?;
+                // Rollup mode is the private rollup (only the `per` build
+                // takes a validator), where balances show: every bid locks
+                // the same, the block at the market price.
+                let private = c.validator.is_some();
+                let bid_lock = if private {
+                    rules::bid_lock(block_qty, measurement.mid_px, m.min_px).ok_or_else(|| anyhow!("the block's value does not fit"))?
+                } else {
+                    0
+                };
+                let list = if private {
+                    c.list_block_private(agent, key, m.listings, &m.mint, block_qty, deadline, bid_lock)
+                } else {
+                    c.list_block(agent, key, m.listings, &m.mint, block_qty, deadline, 0)
+                };
+                let signature = self.submit(&self.l1, &self.wallet, list).await?;
                 let mut facts = facts;
                 facts.push(("chosen auction length in minutes", minutes.to_string()));
+                if private {
+                    facts.push(("every bid locks, whatever its price", format!("{bid_lock} USDC atoms: the block at the reference price")));
+                }
                 let rule = if m.listings == 0 {
                     "List the whole remainder as one block in a sealed-bid auction"
                 } else {
                     "Relist the remainder: the last auction found no buyer at the reserve"
                 };
-                done("list", rule, json!({"action": "list", "block_qty": block_qty, "minutes": minutes, "deadline": deadline, "auction": m.listings + 1}), facts, signature)
+                done("list", rule, json!({"action": "list", "block_qty": block_qty, "minutes": minutes, "deadline": deadline, "auction": m.listings + 1, "bid_lock": bid_lock}), facts, signature)
             }
             Action::Delegate => {
-                let (l_key, ..) = on_listing()?;
-                let signature = self.submit(&self.l1, &self.wallet, c.delegate_listing(agent, key, l_key)).await?;
+                let (l_key, l, ..) = on_listing()?;
+                let delegate = if private(l) { c.delegate_listing_private(agent, key, l_key, &m.mint) } else { c.delegate_listing(agent, key, l_key) };
+                let signature = self.submit(&self.l1, &self.wallet, delegate).await?;
                 done("delegate", "Move the listing and its book into the rollup before bids are taken", json!({"action": "delegate", "listing": b58(l_key)}), vec![], signature)
             }
             Action::Open => {
                 let (l_key, l, on_mainnet, _) = on_listing()?;
                 let (measurement, _) = market.ok_or_else(|| anyhow!("no market data"))?;
                 let index = self.reference(&m.mint, &measurement).await?;
-                let signature = self.submit(venue(*on_mainnet), &self.wallet, c.open_auction(agent, key, l_key, index)).await?;
+                // In the private rollup the book is sealed and a Hydra crank clears it at the deadline.
+                let open = if private(l) { c.open_auction_private(agent, key, l_key, index, true) } else { c.open_auction(agent, key, l_key, index) };
+                let signature = self.submit(venue(*on_mainnet), &self.wallet, open).await?;
                 let facts = vec![("block", tokens(l.block_qty)), ("bids close at unix time", l.deadline.to_string())];
                 done("open", "Open the auction; the program sets the reserve to the higher of the owner's minimum and the dump price", json!({"action": "open", "listing": b58(l_key)}), facts, signature)
             }
@@ -364,17 +386,24 @@ impl Seller {
             }
             Action::Settle => {
                 let (l_key, l, on_mainnet, _) = on_listing()?;
-                let signature = self.submit(venue(*on_mainnet), &self.wallet, c.settle(key, l_key, &l.winner, &m.mint, l.delegated != 0)).await?;
+                let settle = if private(l) { c.settle_private(key, l_key, &l.winner, &m.mint) } else { c.settle(key, l_key, &l.winner, &m.mint, l.delegated != 0) };
+                let signature = self.submit(venue(*on_mainnet), &self.wallet, settle).await?;
                 done("settle", "Settle: tokens to the winner and its payment to the listing; a listing in the rollup is sent back to mainnet", json!({"action": "settle", "listing": b58(l_key)}), vec![], signature)
             }
             Action::Withdraw => {
                 let (l_key, l, ..) = on_listing()?;
-                let signature = self.submit(&self.l1, &self.wallet, c.withdraw_listing(key, l_key, &m.mint, agent)).await?;
+                // A private listing's winner is paid here, on mainnet.
+                let withdraw = if private(l) {
+                    c.withdraw_listing_private(key, l_key, &m.mint, agent, (l.winner != [0; 32]).then_some(&l.winner))
+                } else {
+                    c.withdraw_listing(key, l_key, &m.mint, agent)
+                };
+                let signature = self.submit(&self.l1, &self.wallet, withdraw).await?;
                 let facts = vec![("sold in the auction", tokens(l.clear_qty)), ("received", format!("{} USDC atoms", l.proceeds))];
                 done("withdraw", "Return the unsold tokens and the proceeds to the mandate's vaults", json!({"action": "withdraw", "listing": b58(l_key), "qty": l.clear_qty, "usdc": l.proceeds}), facts, signature)
             }
             Action::CloseBook => {
-                let (l_key, _, _, book_owner) = on_listing()?;
+                let (l_key, l, _, book_owner) = on_listing()?;
                 // A book the delegation program holds is still in the rollup:
                 // the first call, there, schedules the commit that brings it back.
                 let in_rollup = book_owner.as_ref() == Some(dlp);
@@ -384,10 +413,15 @@ impl Seller {
                 // rollup) the losers are refunded first; refunds are paid
                 // to the bidder whoever sends them. A sealed book is closed
                 // once its bidders have claimed theirs.
-                for bidder in open_locks(rpc, c, l_key).await.unwrap_or_default() {
-                    self.submit(rpc, &self.wallet, c.claim_refund(l_key, &bidder)).await?;
-                }
-                let signature = self.submit(rpc, &self.wallet, c.close_book(key, l_key, &sink, agent, in_rollup)).await?;
+                let close = if private(l) {
+                    c.close_book_private(key, l_key, &sink, agent, in_rollup)
+                } else {
+                    for bidder in open_locks(rpc, c, l_key).await.unwrap_or_default() {
+                        self.submit(rpc, &self.wallet, c.claim_refund(l_key, &bidder)).await?;
+                    }
+                    c.close_book(key, l_key, &sink, agent, in_rollup)
+                };
+                let signature = self.submit(rpc, &self.wallet, close).await?;
                 done("close_book", "Close the empty book", json!({"action": "close_book", "listing": b58(l_key), "in_rollup": in_rollup}), vec![], signature)
             }
             Action::Slice { qty } => {
@@ -440,6 +474,11 @@ impl Seller {
             },
         })
     }
+}
+
+/// The listing is in the private rollup: ephemeral token custody.
+fn private(l: &Listing) -> bool {
+    l.custody == custody_kind::EPHEMERAL
 }
 
 /// The book is readable outside the private rollup (local mode, commit and

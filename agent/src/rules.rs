@@ -183,6 +183,26 @@ fn bid_at(px: u64, want: u64, usdc: u64, listing_min_px: u64, block_qty: u64) ->
     })
 }
 
+/// What every bid on a private listing locks: the whole block at the
+/// reference price, or the owner's minimum if that is higher. The private
+/// rollup shows token balances, so each bid locks the same and the escrow
+/// tells only how many bids there are. A bid may cost no more than this:
+/// the whole block above the market price, or a part of it at any price.
+pub fn bid_lock(block_qty: u64, mid_px: u64, min_px: u64) -> Option<u64> {
+    cost(block_qty, mid_px.max(min_px))
+}
+
+/// What a bidder holding `usdc` may spend on a listing whose bids lock
+/// `bid_lock`: the whole lock, which it must hold, or with no lock (0)
+/// everything it holds. `None`: it cannot bid.
+pub fn budget(usdc: u64, bid_lock: u64) -> Option<u64> {
+    match bid_lock {
+        0 => Some(usdc),
+        lock if usdc >= lock => Some(lock),
+        _ => None,
+    }
+}
+
 /// The house buyer: the dump price of the whole block plus
 /// [`HOUSE_PREMIUM_BPS`], for as much as its inventory room and its USDC
 /// allow. It never pays more than that rule, so a listing whose minimum is
@@ -394,5 +414,21 @@ mod tests {
         // 20 dollars is less than a sixteenth of the block.
         assert!(buyer_bid(USD, 300, block, block, 800_000, 20 * USD).is_none());
         assert!(buyer_bid(USD, 10_001, block, block, 0, 1_000 * USD).is_none());
+    }
+
+    #[test]
+    fn a_private_listing_locks_the_block_at_the_market_and_bidders_need_all_of_it() {
+        let block = 1_000 * TOKEN;
+        // The block at the reference price, or at the owner's minimum when that is higher.
+        assert_eq!(bid_lock(block, USD, 800_000), Some(1_000 * USD));
+        assert_eq!(bid_lock(block, 700_000, 800_000), Some(800 * USD));
+        assert_eq!(bid_lock(u64::MAX, u64::MAX, 0), None);
+        assert_eq!(budget(1_200 * USD, 1_000 * USD), Some(1_000 * USD));
+        assert_eq!(budget(1_000 * USD, 1_000 * USD), Some(1_000 * USD));
+        assert_eq!(budget(999 * USD, 1_000 * USD), None);
+        assert_eq!(budget(999 * USD, 0), Some(999 * USD));
+        // Within the lock: 1% under a mid of 1.00 buys the whole block for 990.
+        let bid = buyer_bid(USD, 100, u64::MAX, block, 800_000, budget(1_200 * USD, 1_000 * USD).unwrap()).unwrap();
+        assert_eq!((bid.qty, bid.locked), (block, 990 * USD));
     }
 }

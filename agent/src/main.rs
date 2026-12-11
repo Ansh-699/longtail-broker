@@ -31,6 +31,7 @@ use broker_agent::{
     jupiter::Jupiter,
     llm::WorkersAi,
     log::Log,
+    net,
     privy::{Privy, Wallet},
     runner::Seller,
 };
@@ -71,10 +72,23 @@ async fn main() -> Result<()> {
     let config_key = find_program_address(&[CONFIG_SEED], &program);
     let config: Config = read(&l1.account(&config_key).await?.ok_or_else(|| anyhow!("the program has no config: run the init script first"))?)?;
     let chain = Chain::from_config(program, &config);
-    let rollup = match (chain.validator, env("TEE_RPC_URL")) {
-        (Some(_), Some(url)) => Arc::new(Rpc::new(&url)?),
+    // Rollup mode is the private rollup (only the `per` build takes a
+    // validator): every key logs in to its front door, TEE_RPC_URL, and sees
+    // and sends through it with its own token.
+    let door = match (chain.validator, env("TEE_RPC_URL")) {
+        (Some(_), Some(url)) => Some(url),
         (Some(_), None) => bail!("the program runs in rollup mode: TEE_RPC_URL is not set"),
-        (None, _) => l1.clone(),
+        (None, _) => None,
+    };
+    let rollup_for = |key: Option<Keypair>| {
+        let (l1, door) = (l1.clone(), door.clone());
+        async move {
+            Ok::<_, anyhow::Error>(match (door, key) {
+                (Some(door), Some(key)) => Arc::new(net::door_rpc(&door, &key).await.with_context(|| format!("logging in to the private rollup at {door}"))?),
+                (Some(_), None) => bail!("the private rollup's door needs a local key to sign its login: a Privy wallet cannot yet"),
+                (None, _) => l1,
+            })
+        }
     };
     let reveal_secs = if config.bid_mode == bid_mode::COMMIT_REVEAL { config.reveal_secs } else { 0 };
 
@@ -85,7 +99,15 @@ async fn main() -> Result<()> {
                 _ => Wallet::Local(Keypair::from_json(&need("AGENT_KEYPAIR_JSON").context("no Privy wallet is configured")?)?),
             };
             let reporter_key = env("REPORTER_KEYPAIR_JSON").map(|json| Keypair::from_json(&json)).transpose()?;
-            let reporter = reporter_key.clone().map(Wallet::Local);
+            let reporter = match &reporter_key {
+                Some(key) => Some((Wallet::Local(key.clone()), rollup_for(Some(key.clone())).await?)),
+                None => None,
+            };
+            let rollup = rollup_for(match &wallet {
+                Wallet::Local(key) => Some(key.clone()),
+                Wallet::Privy(_) => None,
+            })
+            .await?;
             // Rollup mode: the program's fee payer pays every commit, and one
             // left with only its rent cannot commit at all. The reporter's key
             // tops it up from mainnet whenever it falls under the floor.
@@ -172,7 +194,9 @@ async fn main() -> Result<()> {
             for (index, key) in keys.iter().enumerate() {
                 // Each buyer a little less keen than the last: 1%, 2.5%, 4% under the mid price.
                 let kind = Kind::Buyer { discount_bps: 100 + 150 * index as u64, want: u64::MAX };
-                bidders.push(Bidder::new(chain, l1.clone(), rollup.clone(), Keypair::from_json(&key.to_string())?, kind));
+                let key = Keypair::from_json(&key.to_string())?;
+                let rollup = rollup_for(Some(key.clone())).await?;
+                bidders.push(Bidder::new(chain, l1.clone(), rollup, key, kind));
             }
             let last = bidders.pop().expect("at least one buyer");
             for bidder in bidders {
@@ -185,7 +209,9 @@ async fn main() -> Result<()> {
                 inventory_cap: need("HOUSE_INVENTORY_CAP")?.parse().context("HOUSE_INVENTORY_CAP is token atoms")?,
                 agent: pubkey(&need("HOUSE_AGENT")?)?,
             };
-            Bidder::new(chain, l1, rollup, Keypair::from_json(&need("HOUSE_KEYPAIR_JSON")?)?, kind).run().await
+            let key = Keypair::from_json(&need("HOUSE_KEYPAIR_JSON")?)?;
+            let rollup = rollup_for(Some(key.clone())).await?;
+            Bidder::new(chain, l1, rollup, key, kind).run().await
         }
         other => bail!("unknown role {other}: seller, buyer or house"),
     }

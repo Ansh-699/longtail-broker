@@ -20,6 +20,18 @@
 // The authority is the program's upgrade authority, which init_config
 // requires; it is the admin and the reporter here.
 //
+// --private runs the same on a local PRIVATE rollup, with the program's
+// `per` build in rollup mode: the seller lists in ephemeral custody with a
+// fixed lock, delegates, opens a sealed book with a Hydra crank, and settles,
+// withdraws (paying the winner on mainnet) and closes the book; every agent
+// key logs in to the rollup's front door itself. The buyers' dollars are put
+// into the rollup and taken out again by this script, as their owners would.
+//
+//   LOCAL_ROLLUP_PRIVATE=1 LOCAL_ROLLUP_CRANKER=1 LOCAL_ROLLUP_MINUTES=12 ../rollup-kit/scripts/local-rollup.sh \
+//     "<id>=<per broker.so>@<authority file>" "<swap id>=<mock_swap.so>" -- \
+//     node scripts/agents-e2e.mjs --private --program <id> --swap <swap id> --l1 localnet --authority <authority file> \
+//       --agent-bin <...>/broker-agent --data-dir <an empty directory>
+//
 // Local only: it hands freshly generated keys to the agent processes in
 // their environment, which is fine for throwaway keys on a ledger that is
 // deleted afterwards and for nothing else. Takes about eight minutes (the
@@ -29,8 +41,30 @@ import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { address, createKeyPairSignerFromPrivateKeyBytes, lamports } from "@solana/kit";
-import { ATA_PROGRAM_ID, Data, SYSTEM_PROGRAM_ID, TOKEN_PROGRAM_ID, addressBytes, ataPda, instruction, pda, r, rs, w, ws } from "rollup-kit-web";
-import { accountBytes, options, rpcFor, send } from "rollup-kit-web/scripts";
+import {
+  ATA_PROGRAM_ID,
+  Data,
+  SYSTEM_PROGRAM_ID,
+  TOKEN_PROGRAM_ID,
+  addressBytes,
+  ataPda,
+  delegateEphemeralAta,
+  depositSplTokens,
+  eataPda,
+  initializeEphemeralAta,
+  initializeGlobalVault,
+  instruction,
+  pda,
+  r,
+  rs,
+  topUp,
+  topUpRentPoolPda,
+  undelegateEphemeralAta,
+  w,
+  withdrawSplTokens,
+  ws,
+} from "rollup-kit-web";
+import { accountBytes, login, options, rpcFor, send } from "rollup-kit-web/scripts";
 import * as broker from "../clients/broker/src/index.ts";
 
 const TOKEN = 1_000_000_000n;
@@ -38,12 +72,16 @@ const USD = 1_000_000n;
 const SERVICE_TOKEN = "local-test-token";
 const [DATA_PORT, API_PORT] = [18791, 18790];
 
-const o = options({ program: process.env.BROKER_PROGRAM_ID, swap: "", "agent-bin": "", "data-dir": "", authority: "" });
+const o = options({ program: process.env.BROKER_PROGRAM_ID, swap: "", "agent-bin": "", "data-dir": "", authority: "", door: "http://127.0.0.1:6699" });
+const priv = o.has("private");
+o.er = o.get("er") ?? "http://127.0.0.1:7799";
+const VALIDATOR = "mAGicPQYBMvcYveUZA5F5UNNwyHvfYh5xkLS2Fr1mev";
 if (!/127\.0\.0\.1|localhost/.test(o.l1)) throw new Error("this script is for a local validator only: --l1 localnet");
 if (!o.program || !o.swap || !o["agent-bin"] || !o["data-dir"] || !o.authority) throw new Error("--program, --swap, --authority, --agent-bin and --data-dir are all required");
 o.send = true;
 const [program, swap] = [address(o.program), address(o.swap)];
 const rpc = rpcFor(o.l1);
+const er = rpcFor(o.er);
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const results = [];
 function check(name, pass, detail = "") {
@@ -154,9 +192,34 @@ try {
   const mintTo = async (holder, mint, amount) => instruction(TOKEN_PROGRAM_ID, new Data(7).u64(amount), [w(mint), w(await ataPda(holder, mint)), rs(admin.address)]);
   await step("create the token and a test dollar", [...createMint(tokenMint, 9), ...createMint(usdcMint, 6)], admin.signer, [tokenMint.signer, usdcMint.signer]);
   // The buyers get a dollar account only: each creates its own token account before it bids.
+  // In the private rollup every bid locks the whole block at the market price, 1,000 dollars here.
+  const funds = priv ? 1_200n * USD : 500n * USD;
   await step("token accounts", [await tokenAccount(owner.address, T), await tokenAccount(owner.address, U), await tokenAccount(pool, T), await tokenAccount(pool, U), await tokenAccount(keen.address, U), await tokenAccount(cautious.address, U)], admin.signer);
-  await step("balances", [await mintTo(owner.address, T, 1_000n * TOKEN), await mintTo(keen.address, U, 500n * USD), await mintTo(cautious.address, U, 500n * USD), await mintTo(pool, U, 1_000n * USD)], admin.signer);
-  await step("init_config", [await broker.initConfig(program, { admin: admin.address, validator: null, reporter: admin.address, usdcMint: U, swapProgram: swap, bidMode: broker.BidMode.CommitReveal, revealSecs: 15 })], admin.signer);
+  await step("balances", [await mintTo(owner.address, T, 1_000n * TOKEN), await mintTo(keen.address, U, funds), await mintTo(cautious.address, U, funds), await mintTo(pool, U, 1_000n * USD)], admin.signer);
+  if (priv) {
+    // Once per mint and cluster, and for a fresh local validator's empty rent pool.
+    await step("the ephemeral token program's vaults for both mints, and its rent pool", [await initializeGlobalVault({ payer: admin.address, mint: T }), await initializeGlobalVault({ payer: admin.address, mint: U }), transfer(await topUpRentPoolPda(), 50_000_000n)], admin.signer);
+    await step("init_config: rollup mode, direct bids into a sealed book", [await broker.initConfig(program, { admin: admin.address, validator: VALIDATOR, reporter: admin.address, usdcMint: U, swapProgram: swap, bidMode: broker.BidMode.Direct, revealSecs: 0 })], admin.signer);
+    const payer = await broker.payerPda(program);
+    const before = (await accountBytes(er, payer))?.lamports ?? 0n;
+    await step("first top-up of the program's fee payer: 0.05 SOL", [await topUp(admin.address, payer, 50_000_000n)], admin.signer);
+    for (let i = 0; i < 120 && ((await accountBytes(er, payer))?.lamports ?? 0n) < BigInt(before) + 50_000_000n; i++) await wait(250);
+    // The buyers' owners put their dollars into the rollup; the buyer agents only bid.
+    for (const b of [keen, cautious]) {
+      await step("a buyer's dollars into the rollup", [
+        await initializeEphemeralAta({ payer: b.address, owner: b.address, mint: U }),
+        await depositSplTokens({ authority: b.address, owner: b.address, mint: U, source: await ataPda(b.address, U), amount: funds }),
+        await delegateEphemeralAta({ payer: b.address, owner: b.address, mint: U, validator: VALIDATOR }),
+      ], b.signer);
+    }
+    const shown = async (b) => {
+      const found = await accountBytes(er, await ataPda(b.address, U));
+      return found ? new DataView(found.data.buffer, found.data.byteOffset).getBigUint64(64, true) : 0n;
+    };
+    for (let i = 0; i < 120 && !((await shown(keen)) === funds && (await shown(cautious)) === funds); i++) await wait(250);
+  } else {
+    await step("init_config", [await broker.initConfig(program, { admin: admin.address, validator: null, reporter: admin.address, usdcMint: U, swapProgram: swap, bidMode: broker.BidMode.CommitReveal, revealSecs: 15 })], admin.signer);
+  }
 
   const slot = await rpc.getSlot({ commitment: "confirmed" }).send();
   const now = BigInt(await rpc.getBlockTime(slot).send());
@@ -168,8 +231,9 @@ try {
   // --- the agents ------------------------------------------------------------
   console.log("starting the seller and two buyers; from here the script only watches");
   const worker = `http://127.0.0.1:${DATA_PORT}`;
-  run("seller", { AGENT_KEYPAIR_JSON: agent.json, REPORTER_KEYPAIR_JSON: admin.json, WORKER_URL: worker, WORKER_SERVICE_TOKEN: SERVICE_TOKEN, JUPITER_API_URL: `${worker}/jup`, BROKER_DB: `${o["data-dir"]}/decisions.sqlite`, BROKER_API_ADDR: `127.0.0.1:${API_PORT}` });
-  run("buyer", { BUYER_KEYPAIRS_JSON: `[${keen.json},${cautious.json}]` });
+  const door = priv ? { TEE_RPC_URL: o.door } : {};
+  run("seller", { ...door, AGENT_KEYPAIR_JSON: agent.json, REPORTER_KEYPAIR_JSON: admin.json, WORKER_URL: worker, WORKER_SERVICE_TOKEN: SERVICE_TOKEN, JUPITER_API_URL: `${worker}/jup`, BROKER_DB: `${o["data-dir"]}/decisions.sqlite`, BROKER_API_ADDR: `127.0.0.1:${API_PORT}` });
+  run("buyer", { ...door, BUYER_KEYPAIRS_JSON: `[${keen.json},${cautious.json}]` });
 
   const read = async (account, decode) => {
     const found = await accountBytes(rpc, account);
@@ -182,13 +246,16 @@ try {
   let seen = "";
   let state;
   const started = Date.now();
-  // Until two slices have landed, or nine minutes.
+  // Until two slices have landed (the private run sells the whole block in
+  // the auction: until its book is closed), or nine minutes.
   for (;;) {
     state = await read(mandate, broker.decodeMandate);
-    const l = await read(listing, broker.decodeListing);
+    // A delegated listing is read where it is, in the rollup.
+    const l = (await read(listing, broker.decodeListing).catch(() => null)) ?? (priv ? await accountBytes(er, listing).then((a) => a && broker.decodeListing(a.data)).catch(() => null) : null);
     const line = `mandate ${broker.MANDATE_STATUS_NAMES[state.status]}, sold ${state.qtySold}, slices ${state.slices}${l ? `, listing ${broker.LISTING_STATUS_NAMES[l.status]}${l.withdrawn ? " (withdrawn)" : ""}` : ""}`;
     if (line !== seen) console.log(`${Math.round((Date.now() - started) / 1000)} s: ${(seen = line)}`);
-    if (state.slices >= 2 || Date.now() - started > 9 * 60_000) break;
+    const finished = priv ? l?.withdrawn === 1 && (await accountBytes(rpc, book)) === null : state.slices >= 2;
+    if (finished || Date.now() - started > 9 * 60_000) break;
     await wait(3000);
   }
   // The agent's own account of it, through its API, while it is still running. The pause lets it
@@ -203,7 +270,42 @@ try {
 
   // --- what happened -----------------------------------------------------------
   state = await read(mandate, broker.decodeMandate);
-  const l = await read(listing, broker.decodeListing);
+  const l = await read(listing, broker.decodeListing).catch(() => null);
+  if (priv) {
+  const lock = 1_000n * USD;
+  const keenBid = { px: 990_000n, qty: 1_000n * TOKEN };
+  const paid = broker.cost(keenBid.qty, keenBid.px);
+  check("the seller listed everything in ephemeral custody, every bid locking the block at the market price", l?.blockQty === 1_000n * TOKEN && l.custody === broker.Custody.Ephemeral && l.bidLock === lock, `lock ${l?.bidLock}`);
+  check("the keener buyer won the whole block at its own price", l?.winner === keen.address && l.clearPx === keenBid.px && l.clearQty === keenBid.qty, `${l?.clearQty} at ${l?.clearPx}`);
+  check("the listing was settled, withdrawn and its winner paid on mainnet", l?.status === broker.ListingStatus.Settled && l.withdrawn === 1 && l.delivered === 1);
+  const landed = decisions.filter((d) => d.tx_sig).map((d) => d.kind);
+  check("the Hydra crank cleared the auction: the agent never sent clear", !landed.includes("clear"), landed.join(" "));
+  check("the log has every step the agent sent, in order, each with its transaction", JSON.stringify(landed) === JSON.stringify(["list", "delegate", "open", "settle", "withdraw", "close_book", "close_book"]), landed.join(" "));
+  check("the book is closed on mainnet", (await accountBytes(rpc, book)) === null);
+  check("the mandate is sold out: 1,000 tokens for 990 dollars", state.qtySold === 1_000n * TOKEN && state.proceeds === paid, `${state.qtySold} for ${state.proceeds}`);
+  check("the agent's API refuses a caller without the service token", refusals.every((status) => status === 401), refusals.join(" "));
+  // Dumping 1,000 into 100,000/100,000 at 0.30%: 987,128 per token.
+  check("the report sets the achieved price against the dump estimate", Number(report.dump_px) === 987_128 && Number(report.achieved_px) === 990_000 && BigInt(report.sold_in_auction) === keenBid.qty, `achieved ${report.achieved_px}, estimate ${report.dump_px}, ${report.difference_bps} bps`);
+  // The buyers' owners take their dollars out of the rollup again.
+  for (const b of [keen, cautious]) {
+    await send(o, rpcFor(`${o.door}/?token=${await login(o.door, b.signer)}`), "a buyer's dollars back to mainnet", [await undelegateEphemeralAta({ owner: b.address, mint: U })], b.signer, [], () => console.log("  a buyer's dollars back to mainnet"), er);
+  }
+  const eataAmount = async (b) => {
+    const found = await accountBytes(rpc, await eataPda(b.address, U));
+    return found?.owner === "SPLxh1LVZzEkX99H6rqYizhytLWPZVV296zyYDPagv2" ? new DataView(found.data.buffer, found.data.byteOffset).getBigUint64(64, true) : null;
+  };
+  for (let i = 0; i < 120 && ((await eataAmount(keen)) !== funds - lock || (await eataAmount(cautious)) !== funds); i++) await wait(250);
+  for (const [b, amount] of [[keen, funds - lock], [cautious, funds]]) {
+    await step("a buyer's dollars withdrawn to its wallet", [await withdrawSplTokens({ owner: b.address, mint: U, amount })], b.signer);
+  }
+  check("the winner holds the block and paid exactly 990 on mainnet", (await balance(keen.address, T)) === keenBid.qty && (await balance(keen.address, U)) === funds - paid, `${await balance(keen.address, U)}`);
+  check("the other buyer bid under the reserve, lost, and has every dollar back", (await balance(cautious.address, U)) === funds && (await balance(cautious.address, T)) === 0n);
+  console.log("\nthe agent's reasons, as logged:");
+  for (const d of decisions) console.log(`  ${d.kind.padEnd(10)} ${d.tx_sig ? "tx" : "  "} ${d.text.slice(0, 150)}`);
+  const failed = results.filter((result) => !result.pass);
+  console.log(`\n${results.length - failed.length} of ${results.length} checks passed`);
+  process.exitCode = failed.length ? 1 : 0;
+  } else {
   const keenBid = { px: 990_000n, qty: (500n * USD * broker.PX_SCALE) / 990_000n };
   check("the seller listed everything for five minutes", l?.blockQty === 1_000n * TOKEN && l.deadline - now > 280n && l.deadline - now < 420n, `block ${l?.blockQty}, ${l ? l.deadline - now : "?"} s after the mandate`);
   check("the keener buyer won at its own price", l?.winner === keen.address && l.clearPx === keenBid.px && l.clearQty === keenBid.qty, `${l?.clearQty} at ${l?.clearPx}`);
@@ -231,6 +333,7 @@ try {
   const failed = results.filter((result) => !result.pass);
   console.log(`\n${results.length - failed.length} of ${results.length} checks passed`);
   process.exitCode = failed.length ? 1 : 0;
+  }
 } finally {
   stop();
 }

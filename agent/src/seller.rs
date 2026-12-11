@@ -53,7 +53,14 @@ pub struct ListingView {
     /// The auction found a buyer (`clear_qty > 0`). A delegated listing that
     /// sold nothing is still settled, so the status alone does not say.
     pub sold: bool,
+    /// A Hydra crank clears it at the deadline (the private rollup): the
+    /// agent clears by hand only [`CRANK_GRACE`] seconds later.
+    pub cranked: bool,
 }
+
+/// How long after the deadline the agent leaves a cranked auction to its
+/// crank, which is scheduled for one second after it.
+pub const CRANK_GRACE: i64 = 30;
 
 /// What the market looks like, when the agent has a fresh measurement.
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -148,6 +155,12 @@ pub enum Done {
     NoTimeForAuction,
 }
 
+/// When the agent clears by hand: the end of the bids (and reveals), or a
+/// little later when a crank is to clear it.
+fn clear_by_hand(l: &ListingView) -> i64 {
+    l.reveal_until + if l.cranked { CRANK_GRACE } else { 0 }
+}
+
 /// Winds a listing down: clear, settle, withdraw, close the book. `None`
 /// once nothing of it is left to do.
 fn wind_down(now: i64, l: &ListingView, ended: bool) -> Option<Action> {
@@ -156,9 +169,9 @@ fn wind_down(now: i64, l: &ListingView, ended: bool) -> Option<Action> {
     }
     Some(match l.status {
         // A mandate that ended clears at once, as unsold.
-        listing_status::OPEN if ended || now >= l.reveal_until => Action::Clear,
+        listing_status::OPEN if ended || now >= clear_by_hand(l) => Action::Clear,
         listing_status::OPEN => Action::Wait(Wait::AuctionRunning {
-            until: l.reveal_until,
+            until: clear_by_hand(l),
         }),
         // Never left mainnet and nothing to swap: withdraw directly.
         listing_status::UNSOLD if l.on_mainnet && !l.delegated => Action::Withdraw,
@@ -304,6 +317,7 @@ mod tests {
             opened: false,
             book_open: true,
             sold: true,
+            cranked: false,
         }
     }
 
@@ -522,5 +536,22 @@ mod tests {
         assert!(json.contains("impact_too_high") && json.contains("60"), "{json}");
         let json = serde_json::to_string(&Action::Slice { qty: 5 }).unwrap();
         assert_eq!(json, r#"{"action":"slice","qty":5}"#);
+    }
+
+    #[test]
+    fn a_cranked_auction_is_left_to_its_crank_for_a_while() {
+        let mut l = listing(listing_status::OPEN);
+        l.opened = true;
+        l.cranked = true;
+        let mut v = view(mandate(mandate_status::LISTED), Some(l));
+        v.now = l.deadline + 1;
+        assert_eq!(decide(&v), Action::Wait(Wait::AuctionRunning { until: l.deadline + CRANK_GRACE }));
+        v.now = l.deadline + CRANK_GRACE;
+        assert_eq!(decide(&v), Action::Clear, "no crank came: the agent clears");
+        // Without a crank, at the deadline.
+        l.cranked = false;
+        let mut v = view(mandate(mandate_status::LISTED), Some(l));
+        v.now = l.deadline;
+        assert_eq!(decide(&v), Action::Clear);
     }
 }

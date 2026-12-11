@@ -7,12 +7,12 @@ use anyhow::{bail, Result};
 use broker::{
     opcode,
     state::{
-        Book, Config, Listing, Mandate, RefBoard, BLOCK_SEED, BOOK_SEED, CONFIG_SEED, ESCROW_SEED,
-        LISTING_SEED, MANDATE_SEED, PAYER_SEED, PROCEEDS_SEED, REF_SEED, VAULT_SEED,
+        Book, Config, Listing, Mandate, RefBoard, BLOCK_SEED, BOOK_SEED, CONFIG_SEED, CUSTODY_SEED,
+        ESCROW_SEED, LISTING_SEED, MANDATE_SEED, PAYER_SEED, PROCEEDS_SEED, REF_SEED, VAULT_SEED,
     },
     token::ATA_PROGRAM_ID,
 };
-use feed_kit::solana::{find_program_address, AccountMeta, Instruction, Pubkey};
+use feed_kit::solana::{find_program_address, pubkey, AccountMeta, Instruction, Pubkey};
 use rollup_kit::{
     account::Layout,
     magicblock::{
@@ -64,6 +64,45 @@ pub fn ata(owner: &Pubkey, mint: &Pubkey) -> Pubkey {
     find_program_address(&[owner, &TOKEN_PROGRAM, mint], &ATA_PROGRAM_ID.to_bytes())
 }
 
+fn id(text: &str) -> Pubkey {
+    pubkey(text).expect("a constant address")
+}
+/// MagicBlock's ephemeral SPL token program, which takes a private listing's
+/// tokens into the rollup.
+pub fn espl_program() -> Pubkey {
+    id("SPLxh1LVZzEkX99H6rqYizhytLWPZVV296zyYDPagv2")
+}
+fn permission_program() -> Pubkey {
+    id("ACLseoPoyC3cBqoUtkbjZ4aDrkurZW86v19pXz2XQnp1")
+}
+fn hydra_program() -> Pubkey {
+    id("eHyd5BU8QffvHi4GnXwxrK4WpS7pM2x9UGKHBWii7mf")
+}
+/// `owner`'s ephemeral token account (eata) for `mint`.
+pub fn eata(owner: &Pubkey, mint: &Pubkey) -> Pubkey {
+    find_program_address(&[owner, mint], &espl_program())
+}
+/// The ephemeral token program's vault for `mint`, and its token account.
+pub fn global_vault(mint: &Pubkey) -> (Pubkey, Pubkey) {
+    let vault = find_program_address(&[mint], &espl_program());
+    (vault, ata(&vault, mint))
+}
+
+/// A private listing's accounts (ephemeral custody): the block and the
+/// proceeds are associated accounts of the listing's custodian (`seller`),
+/// the escrow the book's custodian's (`keeper`), each backed by an eata.
+pub struct Private {
+    pub book: Pubkey,
+    pub seller: Pubkey,
+    pub keeper: Pubkey,
+    pub block_t: Pubkey,
+    pub proceeds: Pubkey,
+    pub escrow: Pubkey,
+    pub block_eata: Pubkey,
+    pub proceeds_eata: Pubkey,
+    pub escrow_eata: Pubkey,
+}
+
 /// An account of the program, copied out of bytes an RPC returned.
 pub fn read<T: Layout + Copy>(data: &[u8]) -> Result<T> {
     if data.len() < size_of::<T>() || data[..8] != T::DISC {
@@ -106,6 +145,8 @@ pub fn listing_view(l: &Listing, on_mainnet: bool, opened: bool, book_open: bool
         opened,
         book_open,
         sold: l.clear_qty > 0,
+        // The agent schedules the clearing crank whenever it opens a private listing.
+        cranked: l.custody == broker::state::custody_kind::EPHEMERAL,
     }
 }
 
@@ -160,6 +201,25 @@ impl Chain {
     }
     pub fn escrow(&self, listing: &Pubkey) -> Pubkey {
         self.pda(&[ESCROW_SEED, listing])
+    }
+    /// `["custody", of]`: who owns a private listing's token accounts.
+    pub fn custodian(&self, of: &Pubkey) -> Pubkey {
+        self.pda(&[CUSTODY_SEED, of])
+    }
+    pub fn private(&self, listing: &Pubkey, mint: &Pubkey) -> Private {
+        let book = self.book(listing);
+        let (seller, keeper) = (self.custodian(listing), self.custodian(&book));
+        Private {
+            book,
+            seller,
+            keeper,
+            block_t: ata(&seller, mint),
+            proceeds: ata(&seller, &self.usdc_mint),
+            escrow: ata(&keeper, &self.usdc_mint),
+            block_eata: eata(&seller, mint),
+            proceeds_eata: eata(&seller, &self.usdc_mint),
+            escrow_eata: eata(&keeper, &self.usdc_mint),
+        }
     }
 
     fn ix(&self, data: Vec<u8>, accounts: Vec<AccountMeta>) -> Instruction {
@@ -493,6 +553,235 @@ impl Chain {
         self.ix(vec![opcode::CLOSE_BOOK], accounts)
     }
 
+    // --- The private path (a `per` build in rollup mode), the same accounts
+    // as `clients/broker/src/private.ts`, checked against the fixture the
+    // `per` build's LiteSVM run writes (`fixtures/private.json`).
+
+    /// 5 `list_block` in ephemeral custody: opens the custodians' accounts
+    /// and eatas and deposits the block. `bid_lock` is what every bid locks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_block_private(
+        &self,
+        agent: &Pubkey,
+        mandate: &Pubkey,
+        n: u32,
+        mint: &Pubkey,
+        block_qty: u64,
+        deadline: i64,
+        bid_lock: u64,
+    ) -> Instruction {
+        let listing = self.listing(mandate, n);
+        let p = self.private(&listing, mint);
+        let (vault, vault_token) = global_vault(mint);
+        let mut data = vec![opcode::LIST_BLOCK];
+        data.extend_from_slice(&block_qty.to_le_bytes());
+        data.extend_from_slice(&deadline.to_le_bytes());
+        data.extend_from_slice(&bid_lock.to_le_bytes());
+        self.ix(
+            data,
+            vec![
+                ws(*agent),
+                r(self.config()),
+                w(*mandate),
+                w(listing),
+                w(p.book),
+                w(self.vault(mandate, mint)),
+                w(p.block_t),
+                w(p.proceeds),
+                w(p.escrow),
+                r(*mint),
+                r(self.usdc_mint),
+                r(TOKEN_PROGRAM),
+                r(SYSTEM_PROGRAM),
+                r(p.seller),
+                r(p.keeper),
+                r(espl_program()),
+                r(ATA_PROGRAM_ID.to_bytes()),
+                w(p.block_eata),
+                w(p.proceeds_eata),
+                w(p.escrow_eata),
+                r(vault),
+                w(vault_token),
+            ],
+        )
+    }
+
+    /// 6 `delegate_listing` in ephemeral custody: the three eatas, the
+    /// listing and the book go to the rollup.
+    pub fn delegate_listing_private(&self, agent: &Pubkey, mandate: &Pubkey, listing: &Pubkey, mint: &Pubkey) -> Instruction {
+        let p = self.private(listing, mint);
+        let dlp = DELEGATION_PROGRAM_ID.to_bytes();
+        let mut accounts = vec![
+            ws(*agent),
+            r(self.config()),
+            r(*mandate),
+            w(*listing),
+            w(p.book),
+            r(SYSTEM_PROGRAM),
+            r(espl_program()),
+        ];
+        for e in [p.block_eata, p.proceeds_eata, p.escrow_eata] {
+            accounts.extend([
+                w(e),
+                w(find_program_address(&[b"buffer", &e], &espl_program())),
+                w(find_program_address(&[b"delegation", &e], &dlp)),
+                w(find_program_address(&[b"delegation-metadata", &e], &dlp)),
+            ]);
+        }
+        accounts.extend(self.delegation_tail(listing));
+        accounts.extend(self.delegation_tail(&p.book));
+        self.ix(vec![opcode::DELEGATE_LISTING], accounts)
+    }
+
+    /// 9 `open_auction` in the private rollup: seals the book, then the
+    /// reserve; with `crank`, `clear` is scheduled on Hydra at the deadline.
+    pub fn open_auction_private(&self, agent: &Pubkey, mandate: &Pubkey, listing: &Pubkey, index: u8, crank: bool) -> Instruction {
+        let book = self.book(listing);
+        let mut accounts = vec![
+            rs(*agent),
+            r(self.config()),
+            r(*mandate),
+            r(*listing),
+            w(book),
+            r(self.ref_board()),
+            w(self.payer()),
+            w(find_program_address(&[b"permission:", &book], &permission_program())),
+            w(EPHEMERAL_VAULT_ID.to_bytes()),
+            r(MAGIC_PROGRAM_ID.to_bytes()),
+            r(permission_program()),
+        ];
+        if crank {
+            accounts.extend([
+                w(find_program_address(&[b"crank", &self.payer(), listing], &hydra_program())),
+                r(hydra_program()),
+            ]);
+        }
+        self.ix(vec![opcode::OPEN_AUCTION, index], accounts)
+    }
+
+    /// 10 `place_bid` on a sealed book, from the bidder's dollars in the rollup.
+    pub fn place_bid_private(&self, bidder: &Pubkey, listing: &Pubkey, px: u64, qty: u64) -> Instruction {
+        let book = self.book(listing);
+        let mut data = vec![opcode::PLACE_BID];
+        data.extend_from_slice(&px.to_le_bytes());
+        data.extend_from_slice(&qty.to_le_bytes());
+        self.ix(
+            data,
+            vec![
+                rs(*bidder),
+                r(self.config()),
+                r(*listing),
+                w(book),
+                w(ata(bidder, &self.usdc_mint)),
+                w(ata(&self.custodian(&book), &self.usdc_mint)),
+                r(TOKEN_PROGRAM),
+            ],
+        )
+    }
+
+    /// 12 `settle` in the private rollup. The winner's accounts are only
+    /// named (read-only): it is paid on mainnet, by `withdraw_listing`.
+    pub fn settle_private(&self, mandate: &Pubkey, listing: &Pubkey, winner: &Pubkey, mint: &Pubkey) -> Instruction {
+        let p = self.private(listing, mint);
+        let mut accounts = vec![
+            r(self.config()),
+            w(self.payer()),
+            r(*mandate),
+            w(*listing),
+            w(p.book),
+            w(p.block_t),
+            w(p.proceeds),
+            w(p.escrow),
+            r(ata(winner, mint)),
+            r(ata(winner, &self.usdc_mint)),
+            r(TOKEN_PROGRAM),
+            r(p.seller),
+            r(p.keeper),
+            r(espl_program()),
+            r(p.block_eata),
+            r(p.proceeds_eata),
+        ];
+        accounts.extend(self.commit_tail());
+        self.ix(vec![opcode::SETTLE], accounts)
+    }
+
+    /// 13 `claim_refund` in the private rollup, paid to the bidder.
+    pub fn claim_refund_private(&self, listing: &Pubkey, bidder: &Pubkey) -> Instruction {
+        let book = self.book(listing);
+        let keeper = self.custodian(&book);
+        let mut data = vec![opcode::CLAIM_REFUND];
+        data.extend_from_slice(bidder);
+        self.ix(
+            data,
+            vec![
+                w(book),
+                w(ata(&keeper, &self.usdc_mint)),
+                w(ata(bidder, &self.usdc_mint)),
+                r(TOKEN_PROGRAM),
+                r(keeper),
+            ],
+        )
+    }
+
+    /// 14 `withdraw_listing` in ephemeral custody (mainnet): the eatas'
+    /// balances out, the rest to the vaults, and the `winner` (if any) paid
+    /// at its associated token accounts.
+    pub fn withdraw_listing_private(&self, mandate: &Pubkey, listing: &Pubkey, mint: &Pubkey, agent: &Pubkey, winner: Option<&Pubkey>) -> Instruction {
+        let p = self.private(listing, mint);
+        let ((vault, vault_token), (usdc_vault, usdc_vault_token)) = (global_vault(mint), global_vault(&self.usdc_mint));
+        let mut accounts = vec![
+            w(*mandate),
+            w(*listing),
+            w(self.vault(mandate, mint)),
+            w(self.vault(mandate, &self.usdc_mint)),
+            w(p.block_t),
+            w(p.proceeds),
+            w(*agent),
+            r(TOKEN_PROGRAM),
+            r(p.seller),
+            r(espl_program()),
+            r(*mint),
+            r(self.usdc_mint),
+            w(p.block_eata),
+            r(vault),
+            w(vault_token),
+            w(p.proceeds_eata),
+            r(usdc_vault),
+            w(usdc_vault_token),
+        ];
+        if let Some(winner) = winner {
+            accounts.extend([w(ata(winner, mint)), w(ata(winner, &self.usdc_mint))]);
+        }
+        self.ix(vec![opcode::WITHDRAW_LISTING], accounts)
+    }
+
+    /// 16 `close_book` in ephemeral custody: `in_rollup` is the first call,
+    /// which sends the escrow's eata and the book back (the sink and the
+    /// agent go read-only there: the rollup refuses a writable account it
+    /// does not hold that stays unchanged); then the call on mainnet.
+    pub fn close_book_private(&self, mandate: &Pubkey, listing: &Pubkey, sink: &Pubkey, agent: &Pubkey, in_rollup: bool) -> Instruction {
+        let book = self.book(listing);
+        let keeper = self.custodian(&book);
+        let mainnet = if in_rollup { r } else { w };
+        let mut accounts = vec![
+            r(self.config()),
+            w(self.payer()),
+            r(*mandate),
+            r(*listing),
+            w(book),
+            w(ata(&keeper, &self.usdc_mint)),
+            mainnet(*sink),
+            mainnet(*agent),
+            r(TOKEN_PROGRAM),
+            r(keeper),
+        ];
+        if in_rollup {
+            accounts.extend([r(espl_program()), r(eata(&keeper, &self.usdc_mint))]);
+            accounts.extend(self.commit_tail());
+        }
+        self.ix(vec![opcode::CLOSE_BOOK], accounts)
+    }
+
     /// 15 `slice_swap` through `swap_program` with the route as given.
     #[allow(clippy::too_many_arguments)]
     pub fn slice_swap(
@@ -708,6 +997,41 @@ mod tests {
             .collect();
         assert_eq!(skipped, ["initConfig", "setConfig", "cancelMandate", "closeMandate"]);
         assert_eq!(built.len(), 18);
+    }
+
+    /// Every private-path instruction the `per` build accepted in LiteSVM
+    /// (`fixtures/private.json`), rebuilt by the agent byte for byte.
+    #[test]
+    fn every_private_instruction_matches_what_the_per_build_accepted() {
+        let f: Value = serde_json::from_str(include_str!("../../clients/broker/fixtures/private.json")).unwrap();
+        let recorded = f["instructions"].as_array().unwrap();
+        let settle = recorded.iter().find(|ix| ix["name"] == "settlePrivate").unwrap();
+        let c = Chain {
+            program: pubkey(f["programId"].as_str().unwrap()).unwrap(),
+            validator: Some(pubkey(settle["args"]["validator"].as_str().unwrap()).unwrap()),
+            usdc_mint: pubkey(settle["args"]["usdcMint"].as_str().unwrap()).unwrap(),
+        };
+        for ix in recorded {
+            let (name, a) = (ix["name"].as_str().unwrap(), Args(&ix["args"]));
+            let built = match name {
+                "listBlockPrivate" => c.list_block_private(&a.key("agent"), &a.key("mandate"), a.u64("n") as u32, &a.key("mint"), a.u64("blockQty"), a.u64("deadline") as i64, a.u64("bidLock")),
+                "delegateListingPrivate" => {
+                    let mandate = a.key("mandate");
+                    c.delegate_listing_private(&a.key("agent"), &mandate, &c.listing(&mandate, a.u64("n") as u32), &a.key("mint"))
+                }
+                "openAuctionPrivate" => c.open_auction_private(&a.key("agent"), &a.key("mandate"), &a.key("listing"), a.u64("index") as u8, a.0["crank"].as_bool().unwrap()),
+                "placeBidPrivate" => c.place_bid_private(&a.key("bidder"), &a.key("listing"), a.u64("px"), a.u64("qty")),
+                "settlePrivate" => c.settle_private(&a.key("mandate"), &a.key("listing"), &a.key("winner"), &a.key("mint")),
+                "claimRefundPrivate" => c.claim_refund_private(&a.key("listing"), &a.key("bidder")),
+                "withdrawListingPrivate" => c.withdraw_listing_private(&a.key("mandate"), &a.key("listing"), &a.key("mint"), &a.key("agent"), Some(&a.key("winner"))),
+                "closeBookPrivate" => c.close_book_private(&a.key("mandate"), &a.key("listing"), &a.key("sink"), &a.key("agent"), !a.0["validator"].is_null()),
+                other => panic!("no builder for {other}"),
+            };
+            assert_eq!(hex(&built.data), ix["data"].as_str().unwrap(), "{name}: data");
+            let accounts: Vec<Value> = built.accounts.iter().map(|m| serde_json::json!([b58(&m.pubkey), m.is_signer, m.is_writable])).collect();
+            assert_eq!(Value::Array(accounts), ix["accounts"], "{name}: accounts");
+        }
+        assert_eq!(recorded.len(), 10);
     }
 
     #[test]

@@ -12,7 +12,7 @@ use std::{collections::HashMap, io::Read, sync::Mutex};
 use anyhow::{anyhow, Result};
 use broker::{
     auction::commitment,
-    state::{bid_mode, listing_status, Listing, Mandate, RefBoard, REF_MAX_AGE},
+    state::{bid_mode, custody_kind, listing_status, Listing, Mandate, RefBoard, REF_MAX_AGE},
     token::ATA_PROGRAM_ID,
 };
 use feed_kit::{
@@ -132,6 +132,9 @@ impl Bidder {
         let now = now_s() as i64;
         let me = self.key.pubkey();
         let c = &self.chain;
+        // The private rollup: a sealed book, dollars in the rollup, the same
+        // lock for every bid, and the winner paid on mainnet.
+        let private = l.custody == custody_kind::EPHEMERAL;
         match (l.status, self.placed(key)) {
             (listing_status::OPEN, None) if now < l.deadline => {
                 let mandate = self.l1.account(&l.mandate).await?.ok_or_else(|| anyhow!("no mandate"))?;
@@ -142,7 +145,9 @@ impl Bidder {
                     return Ok(());
                 }
                 let pool = rules::Pool { r_token: slot.r_token, r_usdc: slot.r_usdc, fee_bps: slot.fee_bps };
-                let usdc = net::token_balance(&self.rollup, &ata(&me, &c.usdc_mint)).await?;
+                let held = net::token_balance(&self.rollup, &ata(&me, &c.usdc_mint)).await?;
+                // A private listing's bids all lock `bid_lock`: the bidder needs all of it.
+                let Some(usdc) = rules::budget(held, l.bid_lock) else { return Ok(()) };
                 let bid = match &self.kind {
                     Kind::Buyer { discount_bps, want } => rules::buyer_bid(slot.slot.value.max(0) as u64, *discount_bps, *want, l.block_qty, l.min_px, usdc),
                     Kind::House { inventory_cap, .. } => {
@@ -158,6 +163,8 @@ impl Bidder {
                 let salt = if sealed { random_salt()? } else { [0; 32] };
                 let instruction = if sealed {
                     c.place_sealed_bid(&me, key, &commitment(key, &me, bid.px, bid.qty, &salt), bid.locked)
+                } else if private {
+                    c.place_bid_private(&me, key, bid.px, bid.qty)
                 } else {
                     c.place_bid(&me, key, bid.px, bid.qty)
                 };
@@ -175,12 +182,14 @@ impl Bidder {
                     // before it closes a book it can read). Where the book is
                     // readable, claim only a lock that is still there; where
                     // it is sealed, just claim.
-                    let still_locked = match crate::runner::open_locks(&self.rollup, c, key).await {
-                        Ok(bidders) => bidders.contains(&me),
-                        Err(_) => true,
-                    };
+                    let still_locked = private
+                        || match crate::runner::open_locks(&self.rollup, c, key).await {
+                            Ok(bidders) => bidders.contains(&me),
+                            Err(_) => true,
+                        };
                     if still_locked {
-                        self.submit(&self.rollup, c.claim_refund(key, &me)).await?;
+                        let refund = if private { c.claim_refund_private(key, &me) } else { c.claim_refund(key, &me) };
+                        self.submit(&self.rollup, refund).await?;
                     }
                 } else if let (Kind::House { agent, .. }, listing_status::SETTLED) = (&self.kind, status) {
                     // Sell what was won, never below what it cost.
