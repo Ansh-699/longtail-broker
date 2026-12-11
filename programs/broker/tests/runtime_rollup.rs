@@ -230,6 +230,25 @@ fn the_reference_board_is_an_ephemeral_account_in_rollup_mode() {
     }
 }
 
+/// The board's address is fixed (`["ref"]`), so anyone can work it out
+/// before it exists and send it lamports on Solana: the rollup then shows a
+/// system account there, and the Magic program refused to create over one
+/// on the local rollup ("invalid account data for instruction", the kit's
+/// spike 4). The kit refuses first, with `AddressTaken`. With a fixed
+/// address no retry can help: the reference board is never made, and no
+/// auction can open.
+#[test]
+fn a_stranger_who_funds_the_boards_address_blocks_it_for_good() {
+    let Some(mut world) = world(Dlp::Mock) else { return };
+    world.init(VALIDATOR, bid_mode::DIRECT, 0).unwrap();
+    world.env.enter_rollup(&[payer_pda()]);
+    world.env.squat(ref_board());
+    for _ in 0..2 {
+        assert_err(world.init_ref(), KitError::AddressTaken);
+    }
+    assert_eq!(world.env.owner(&ref_board()), Some(SYSTEM), "nothing was created");
+}
+
 fn a_listing_and_its_book_are_delegated(dlp: Dlp) {
     let Some((mut world, owner, m, l)) = listed(dlp) else { return };
     let agent = world.agent.insecure_clone();

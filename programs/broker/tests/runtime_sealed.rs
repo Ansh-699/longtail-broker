@@ -615,6 +615,30 @@ fn opening_seals_the_book_before_the_reserve_and_schedules_the_clearing_crank() 
     assert_err(send_agent(&mut world, again), Error::AuctionOpen);
 }
 
+/// The clearing crank (`["crank", payer, listing]` under Hydra) and the
+/// book's permission (`["permission:", book]` under the permission program)
+/// are made in the rollup at addresses anyone can work out once the listing
+/// exists on Solana, and the listing's address follows from the mandate and
+/// its count. A stranger who sends either address lamports on Solana first
+/// blocks it: Hydra and the permission program refused to create over a
+/// funded address on the local rollup (the kit's spike 4), and the kit now
+/// refuses first, with `AddressTaken`. Neither address can change, so the
+/// auction can never open.
+#[test]
+fn a_stranger_who_funds_the_crank_or_the_permission_blocks_the_auction() {
+    for (what, with_crank) in [("the crank", true), ("the permission", false)] {
+        let mut world = private_world(false).unwrap();
+        let (_owner, m, c) = delegated(&mut world);
+        world.env.squat(if with_crank { crank_of(&c.listing) } else { permission_of(&c.book) });
+        for _ in 0..2 {
+            let open = open_ix(&world, &m, &c, with_crank);
+            assert_err(send_agent(&mut world, open), KitError::AddressTaken);
+        }
+        let book_state = world.book_state(&c.listing);
+        assert_eq!((book_state.sealed, book_state.reserve_px), (0, 0), "{what}: the auction did not open");
+    }
+}
+
 #[test]
 fn opening_without_the_crank_seals_and_leaves_clearing_to_anyone() {
     let mut world = private_world(false).unwrap();
