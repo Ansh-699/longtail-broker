@@ -41,6 +41,8 @@ const esplBuilders: Record<string, (a: Args) => Promise<Instruction>> = {
   delegateEphemeralAta: (a) => delegateEphemeralAta(a as Parameters<typeof delegateEphemeralAta>[0]),
   undelegateEphemeralAta: (a) => undelegateEphemeralAta(a as Parameters<typeof undelegateEphemeralAta>[0]),
   withdrawSplTokens: (a) => withdrawSplTokens(a as Parameters<typeof withdrawSplTokens>[0]),
+  // Not in the kit (a kit gap): the client's own.
+  closeEphemeralAta: (a) => broker.closeEphemeralAta(a as Parameters<typeof broker.closeEphemeralAta>[0]),
 };
 
 describe("the private path's client against the per build", () => {

@@ -758,7 +758,8 @@ impl Chain {
     /// 16 `close_book` in ephemeral custody: `in_rollup` is the first call,
     /// which sends the escrow's eata and the book back (the sink and the
     /// agent go read-only there: the rollup refuses a writable account it
-    /// does not hold that stays unchanged); then the call on mainnet.
+    /// does not hold that stays unchanged); then the call on mainnet, which
+    /// also empties and closes the escrow's eata.
     pub fn close_book_private(&self, mandate: &Pubkey, listing: &Pubkey, sink: &Pubkey, agent: &Pubkey, in_rollup: bool) -> Instruction {
         let book = self.book(listing);
         let keeper = self.custodian(&book);
@@ -778,6 +779,9 @@ impl Chain {
         if in_rollup {
             accounts.extend([r(espl_program()), r(eata(&keeper, &self.usdc_mint))]);
             accounts.extend(self.commit_tail());
+        } else {
+            let (vault, vault_token) = global_vault(&self.usdc_mint);
+            accounts.extend([r(espl_program()), r(self.usdc_mint), w(eata(&keeper, &self.usdc_mint)), r(vault), w(vault_token)]);
         }
         self.ix(vec![opcode::CLOSE_BOOK], accounts)
     }

@@ -50,10 +50,11 @@
 //!   of the winner's associated token accounts are open; anyone may open
 //!   them first.
 //!
-//! Not done here: closing the book's permission, the crank and the three
-//! eatas, so their rent stays behind; and tokens a stranger sends to the
-//! escrow in the rollup end in its eata on mainnet, which nothing
-//! withdraws.
+//! The custodians' eatas are closed once they are back and emptied
+//! (`withdraw_listing`, `close_book` on mainnet), their rent to the agent;
+//! what a stranger sent the escrow in the rollup comes home with it. Not
+//! done here: closing the book's permission and the crank in the rollup,
+//! whose ephemeral rent stays there.
 
 use pinocchio::{
     cpi::{invoke_signed, Seed, Signer},
@@ -401,57 +402,64 @@ pub fn release_custody<'a>(
     Ok(tail)
 }
 
-/// `withdraw_listing` with ephemeral custody (mainnet). After the fixed
-/// accounts and the listing's custodian: `[espl_program, mint, usdc_mint]`,
-/// then for the block and for the proceeds `[eata (w), global_vault,
-/// global_vault_token (w)]`.
-///
-/// Pays whatever the custodian's two eatas hold into its associated token
-/// accounts, from where the caller moves it on. Returns the accounts that
-/// follow.
-pub fn exit_custody<'a>(
+/// `CloseEphemeralAta` as the deployed token program takes it: `[owner
+/// (s), eata (w), recipient (w)]`, for an empty eata whose owner signs; the
+/// rent goes to the recipient. The official builder (0.18.2) names the
+/// owner read-only and has a payer sign instead.
+fn close_eata(owner: &Custodian, eata: &AccountView, recipient: &AccountView) -> ProgramResult {
+    let metas = [
+        InstructionAccount::readonly_signer(owner.account.address()),
+        InstructionAccount::writable(eata.address()),
+        InstructionAccount::writable(recipient.address()),
+    ];
+    let seeds = owner.seeds();
+    invoke_signed(
+        &InstructionView {
+            program_id: &spl::ESPL_TOKEN_PROGRAM_ID,
+            accounts: &metas,
+            data: &[spl::EphemeralSplDiscriminator::CloseEphemeralAta as u8],
+        },
+        &[owner.account, eata, recipient],
+        &[Signer::from(&seeds)],
+    )
+}
+
+/// One of a custodian's accounts on its way home (mainnet): whatever its
+/// eata holds is withdrawn into `account` (the custodian's associated token
+/// account for `mint`, checked by the caller), then the empty eata is
+/// closed and its rent paid to `recipient`, the agent that opened it. An
+/// eata at its own address that no longer exists was closed by an earlier
+/// call: nothing to do.
+#[allow(clippy::too_many_arguments)]
+fn empty_eata(
     custodian: &Custodian,
-    block_t: &AccountView,
-    proceeds: &AccountView,
+    account: &AccountView,
+    mint: &AccountView,
+    eata: &AccountView,
+    vault: &AccountView,
+    vault_token: &AccountView,
     token_program: &AccountView,
-    rest: &'a [AccountView],
-) -> Result<&'a [AccountView], ProgramError> {
-    let [espl_program, mint, usdc_mint, block_eata, block_vault, block_vault_token, proceeds_eata, proceeds_vault, proceeds_vault_token, after @ ..] =
-        rest
-    else {
-        return Err(ProgramError::NotEnoughAccountKeys);
-    };
-    check_espl(espl_program)?;
-    let seeds = custodian.seeds();
-    let signer = [Signer::from(&seeds)];
-    for (account, mint, eata, vault, vault_token) in [
-        (block_t, mint, block_eata, block_vault, block_vault_token),
-        (
-            proceeds,
-            usdc_mint,
-            proceeds_eata,
-            proceeds_vault,
-            proceeds_vault_token,
-        ),
-    ] {
-        // The account's own mint (the caller checked the account): with
-        // another, the eata read below would be the wrong one, and an empty
-        // one is skipped, so the real balance would never come home.
-        if token::mint_of(account)? != mint.address().to_bytes() {
-            return Err(KitError::InvalidAccount.into());
-        }
-        let expected = spl::EphemeralAta::find_pda(custodian.account.address(), mint.address()).0;
-        // The deployed program's eata is exactly 80 bytes.
-        if *eata.address() != expected
-            || !eata.owned_by(&spl::ESPL_TOKEN_PROGRAM_ID)
-            || eata.data_len() != spl::EphemeralAta::LEN
-        {
-            return Err(KitError::InvalidAccount.into());
-        }
-        let amount = spl::EphemeralAta::try_from_bytes(bytes(eata))?.amount;
-        if amount == 0 {
-            continue;
-        }
+    recipient: &AccountView,
+) -> ProgramResult {
+    // The account's own mint: with another, the eata read below would be
+    // the wrong one, and an empty one is skipped, so the real balance would
+    // never come home.
+    if token::mint_of(account)? != mint.address().to_bytes() {
+        return Err(KitError::InvalidAccount.into());
+    }
+    if *eata.address() != spl::EphemeralAta::find_pda(custodian.account.address(), mint.address()).0 {
+        return Err(KitError::InvalidAccount.into());
+    }
+    if eata.lamports() == 0 {
+        return Ok(());
+    }
+    // The deployed program's eata is exactly 80 bytes.
+    if !eata.owned_by(&spl::ESPL_TOKEN_PROGRAM_ID) || eata.data_len() != spl::EphemeralAta::LEN {
+        return Err(KitError::InvalidAccount.into());
+    }
+    let amount = spl::EphemeralAta::try_from_bytes(bytes(eata))?.amount;
+    if amount > 0 {
+        let seeds = custodian.seeds();
         spl::WithdrawSplTokens {
             owner: custodian.account,
             eata,
@@ -462,7 +470,56 @@ pub fn exit_custody<'a>(
             token_program,
             amount,
         }
-        .invoke_signed(&signer)?;
+        .invoke_signed(&[Signer::from(&seeds)])?;
     }
+    close_eata(custodian, eata, recipient)
+}
+
+/// `withdraw_listing` with ephemeral custody (mainnet). After the fixed
+/// accounts and the listing's custodian: `[espl_program, mint, usdc_mint]`,
+/// then for the block and for the proceeds `[eata (w), global_vault,
+/// global_vault_token (w)]`.
+///
+/// Pays whatever the custodian's two eatas hold into its associated token
+/// accounts, from where the caller moves it on, and closes the eatas, their
+/// rent to `recipient` (the agent). Returns the accounts that follow.
+pub fn exit_custody<'a>(
+    custodian: &Custodian,
+    block_t: &AccountView,
+    proceeds: &AccountView,
+    token_program: &AccountView,
+    recipient: &AccountView,
+    rest: &'a [AccountView],
+) -> Result<&'a [AccountView], ProgramError> {
+    let [espl_program, mint, usdc_mint, block_eata, block_vault, block_vault_token, proceeds_eata, proceeds_vault, proceeds_vault_token, after @ ..] =
+        rest
+    else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+    check_espl(espl_program)?;
+    empty_eata(custodian, block_t, mint, block_eata, block_vault, block_vault_token, token_program, recipient)?;
+    empty_eata(custodian, proceeds, usdc_mint, proceeds_eata, proceeds_vault, proceeds_vault_token, token_program, recipient)?;
     Ok(after)
+}
+
+/// `close_book`'s call on mainnet with ephemeral custody. After the book's
+/// custodian: `[espl_program, usdc_mint, escrow_eata (w), global_vault,
+/// global_vault_token (w)]`.
+///
+/// Whatever the escrow's eata holds (only what a stranger sent the escrow
+/// in the rollup: every lock has left it by now) comes into the escrow,
+/// from where the caller sweeps it to the sink, and the eata is closed, its
+/// rent to `recipient` (the agent).
+pub fn exit_escrow(
+    keeper: &Custodian,
+    escrow: &AccountView,
+    token_program: &AccountView,
+    recipient: &AccountView,
+    rest: &[AccountView],
+) -> ProgramResult {
+    let [espl_program, usdc_mint, escrow_eata, vault, vault_token, ..] = rest else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+    check_espl(espl_program)?;
+    empty_eata(keeper, escrow, usdc_mint, escrow_eata, vault, vault_token, token_program, recipient)
 }

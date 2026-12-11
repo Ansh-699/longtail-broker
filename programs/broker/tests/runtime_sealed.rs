@@ -301,6 +301,9 @@ fn close_book_ix(world: &World, mandate: &Address, c: &Custody, in_rollup: bool)
     if in_rollup {
         accounts.extend([r(ESPL), r(eata(&c.keeper, &USDC))]);
         accounts.extend(commit_tail(&VALIDATOR));
+    } else {
+        let gv = global_vault(&USDC);
+        accounts.extend([r(ESPL), r(USDC), w(eata(&c.keeper, &USDC)), r(gv), w(world.env.ata(&gv, &USDC))]);
     }
     world.env.ix(vec![CLOSE_BOOK], accounts)
 }
@@ -323,6 +326,20 @@ fn install_eata(world: &mut World, user: &Address, mint: &Address, amount: u64) 
     data.push(spl::EphemeralAta::find_pda(user, mint).1);
     data.extend_from_slice(&[0; 7]);
     world.env.install(eata(user, mint), data, ESPL);
+}
+
+/// What the ephemeral token program's close does, done by hand: a recorder
+/// stands in for it.
+fn remove(world: &mut World, address: &Address) {
+    world.env.svm.set_account(*address, Default::default()).unwrap();
+}
+
+const CLOSE: u8 = spl::EphemeralSplDiscriminator::CloseEphemeralAta as u8;
+
+/// `CloseEphemeralAta` as the program sends it to the deployed token
+/// program: the eata's owner signs, the rent goes to the recipient.
+fn closing(owner: Address, e: Address, recipient: Address) -> Vec<(Address, bool, bool)> {
+    vec![(owner, true, false), (e, false, true), (recipient, false, true)]
 }
 
 fn send_agent(world: &mut World, ix: Instruction) -> Sent {
@@ -806,13 +823,18 @@ fn the_whole_private_sale_from_listing_to_closed_book() {
 
     let meta = world.env.send_payer(good).expect("withdraw_listing in ephemeral custody");
     let withdrawals = recorded_calls(&meta, &ESPL);
-    assert_eq!(withdrawals.len(), 2, "both eatas hold something: the block and the winner's lock");
+    assert_eq!(withdrawals.len(), 4, "each eata is withdrawn (both hold something: the block and the winner's lock) and closed");
+    let agent = world.agent.pubkey();
+    for (call, e) in [(&withdrawals[1], eata(&c.seller, &MINT)), (&withdrawals[3], eata(&c.seller, &USDC))] {
+        assert_eq!(call.data, [CLOSE]);
+        assert_eq!(seen(call), closing(c.seller, e, agent), "the custodian closes its empty eata, the rent to the agent");
+    }
     let mut data = vec![spl::EphemeralSplDiscriminator::WithdrawSplTokens as u8];
     data.extend_from_slice(&LOCK.to_le_bytes());
-    assert_eq!(withdrawals[1].data, data);
+    assert_eq!(withdrawals[2].data, data);
     let gv = global_vault(&USDC);
     assert_eq!(
-        seen(&withdrawals[1]),
+        seen(&withdrawals[2]),
         [
             // The listing's custodian signs with its seeds, first: the
             // deployed program's order, not the official builder's.
@@ -864,13 +886,51 @@ fn the_whole_private_sale_from_listing_to_closed_book() {
         .env
         .mock_undelegate(&c.book, &[BOOK_SEED, c.listing.as_ref()])
         .expect("the undelegate callback");
+    // The escrow's eata is back, empty: every lock has left it.
+    install_eata(&mut world, &c.keeper, &USDC, 0);
     let meta = world
         .env
         .send_payer(close_book_ix(&world, &m, &c, false))
         .expect("close_book on mainnet");
-    assert!(magic_calls(&meta).is_empty() && recorded_calls(&meta, &ESPL).is_empty());
+    assert!(magic_calls(&meta).is_empty());
+    let closed = recorded_calls(&meta, &ESPL);
+    assert_eq!(closed.len(), 1, "nothing to withdraw: the escrow's eata is only closed");
+    assert_eq!((closed[0].data.as_slice(), seen(&closed[0])), ([CLOSE].as_slice(), closing(c.keeper, eata(&c.keeper, &USDC), world.agent.pubkey())));
     assert!(!world.env.exists(&c.book) && !world.env.exists(&c.escrow));
     assert_eq!(world.env.get::<Payer>(&payer_pda()).commits, 2);
+}
+
+/// Tokens a stranger sends the escrow in the rollup end in its eata when the
+/// book leaves. `close_book` on mainnet withdraws them into the escrow,
+/// sweeps them to the mandate's USDC vault and closes the eata.
+#[test]
+fn a_strangers_deposit_into_the_escrow_comes_home_with_the_book() {
+    let mut world = private_world(false).unwrap();
+    let (_owner, m, c) = delegated(&mut world);
+    let open = open_ix(&world, &m, &c, false);
+    send_agent(&mut world, open).unwrap();
+    world.env.set_time(world.listing_state(&c.listing).deadline);
+    world.clear(&m, &c.listing).unwrap();
+    let stranger = world.wallet(70, 0, 10 * USD);
+    world.give(&stranger, &USDC, &c.escrow, 7 * USD);
+    world.env.send_payer(close_book_ix(&world, &m, &c, true)).expect("close_book in the rollup");
+    world.env.leave_rollup(&[c.book]);
+    world.env.mock_undelegate(&c.book, &[BOOK_SEED, c.listing.as_ref()]).unwrap();
+    // The undelegation wrote the escrow's balance into its eata (one ledger
+    // here: the escrow keeps it too, as the withdrawal would put it there).
+    install_eata(&mut world, &c.keeper, &USDC, 7 * USD);
+    let sink = vault(&m, &USDC);
+    let before = world.env.token_balance(&sink);
+    let meta = world.env.send_payer(close_book_ix(&world, &m, &c, false)).expect("close_book on mainnet");
+    let calls = recorded_calls(&meta, &ESPL);
+    assert_eq!(calls.len(), 2, "withdrawn, then closed");
+    let mut data = vec![spl::EphemeralSplDiscriminator::WithdrawSplTokens as u8];
+    data.extend_from_slice(&(7 * USD).to_le_bytes());
+    assert_eq!(calls[0].data, data);
+    assert_eq!((calls[0].accounts[0].address, calls[0].accounts[5].address), (c.keeper, c.escrow), "into the escrow, the custodian signing");
+    assert_eq!(seen(&calls[1]), closing(c.keeper, eata(&c.keeper, &USDC), world.agent.pubkey()));
+    assert_eq!(world.env.token_balance(&sink), before + 7 * USD, "swept to the mandate's USDC vault");
+    assert!(!world.env.exists(&c.book) && !world.env.exists(&c.escrow));
 }
 
 #[test]
@@ -895,7 +955,10 @@ fn a_winner_without_its_accounts_holds_up_nothing() {
     install_eata(&mut world, &c.seller, &MINT, BLOCK);
     install_eata(&mut world, &c.seller, &USDC, LOCK);
     // The seller's part goes home; the winner's waits in the listing's accounts.
-    world.env.send_payer(withdraw_ix(&world, &m, &c)).expect("withdraw_listing");
+    let meta = world.env.send_payer(withdraw_ix(&world, &m, &c)).expect("withdraw_listing");
+    assert_eq!(recorded_calls(&meta, &ESPL).iter().filter(|call| call.data == [CLOSE]).count(), 2, "both eatas closed already");
+    remove(&mut world, &eata(&c.seller, &MINT));
+    remove(&mut world, &eata(&c.seller, &USDC));
     let state = world.mandate_state(&m);
     assert_eq!((state.qty_sold, state.proceeds, state.live), (BLOCK, 480 * USD, 0));
     assert_eq!(world.env.token_balance(&vault(&m, &MINT)), 600 * TOKEN);
@@ -904,8 +967,10 @@ fn a_winner_without_its_accounts_holds_up_nothing() {
     assert_eq!(world.listing_state(&c.listing).delivered, 0);
     // The owner can close the mandate meanwhile.
     assert_eq!(world.mandate_state(&m).live, 0);
-    // A repeat changes nothing until the winner has an open account.
-    world.env.send_payer(withdraw_ix(&world, &m, &c)).expect("a repeat");
+    // A repeat changes nothing until the winner has an open account (the
+    // closed eatas are passed over).
+    let meta = world.env.send_payer(withdraw_ix(&world, &m, &c)).expect("a repeat");
+    assert!(recorded_calls(&meta, &ESPL).is_empty());
     assert_eq!(world.env.token_balance(&vault(&m, &USDC)), 480 * USD);
     assert_eq!(world.env.token_balance(&c.block_t), BLOCK);
     world.env.mint_to(&MINT, &carol.pubkey(), 0);
@@ -938,8 +1003,9 @@ fn an_unsold_private_listing_comes_home_and_can_be_listed_again() {
     install_eata(&mut world, &c.seller, &USDC, 0);
     let meta = world.env.send_payer(withdraw_ix(&world, &m, &c)).unwrap();
     let withdrawals = recorded_calls(&meta, &ESPL);
-    assert_eq!(withdrawals.len(), 1);
+    assert_eq!(withdrawals.len(), 3, "the block's eata withdrawn and closed, the empty proceeds' closed");
     assert_eq!(withdrawals[0].accounts[1].address, eata(&c.seller, &MINT));
+    assert_eq!(seen(&withdrawals[2]), closing(c.seller, eata(&c.seller, &USDC), world.agent.pubkey()));
     assert_eq!(world.env.token_balance(&vault(&m, &MINT)), 1_000 * TOKEN);
     let state = world.mandate_state(&m);
     assert_eq!((state.status, state.qty_sold, state.listings), (mandate_status::WORKING, 0, 1));
@@ -1077,14 +1143,14 @@ fn withdrawal_reads_the_listings_own_mints() {
     world.env.leave_rollup(&[c.listing]);
     let n = 0u32.to_le_bytes();
     world.env.mock_undelegate(&c.listing, &[LISTING_SEED, m.as_ref(), &n]).unwrap();
-    // The whole block sold: its eata is empty, the proceeds' holds 480.
-    install_eata(&mut world, &c.seller, &MINT, 0);
-    install_eata(&mut world, &c.seller, &USDC, 480 * USD);
+    // The block waits for the winner on mainnet; the proceeds' eata holds its lock.
+    install_eata(&mut world, &c.seller, &MINT, BLOCK);
+    install_eata(&mut world, &c.seller, &USDC, LOCK);
 
     let good = withdraw_ix(&world, &m, &c);
-    // The token's mint in the USDC slot points both reads at the empty
-    // block eata; the USDC mint in the token slot reads the proceeds' eata
-    // for the block.
+    // The token's mint in the USDC slot points both reads at the block's
+    // eata; the USDC mint in the token slot reads the proceeds' eata for the
+    // block.
     for swaps in [[(11, r(MINT)), (15, w(eata(&c.seller, &MINT)))], [(10, r(USDC)), (12, w(eata(&c.seller, &USDC)))]] {
         let mut bad = good.clone();
         for (index, wrong) in swaps {
@@ -1094,12 +1160,15 @@ fn withdrawal_reads_the_listings_own_mints() {
         assert_eq!(world.listing_state(&c.listing).withdrawn, 0, "not marked withdrawn");
     }
     let meta = world.env.send_payer(good).expect("withdraw_listing with the listing's own mints");
-    assert_eq!(recorded_calls(&meta, &ESPL).len(), 1, "the proceeds' eata is paid out");
+    assert_eq!(recorded_calls(&meta, &ESPL).len(), 4, "both eatas are paid out and closed");
 }
+
+/// An eata closed, in [`espl_effects`]: its rent to the account named.
+const CLOSED: u64 = u64::MAX;
 
 /// What the ephemeral token program was asked to do, as `(signer, eata,
 /// token account, amount)`: the amount for a withdrawal, zero for an
-/// undelegation.
+/// undelegation, [`CLOSED`] for a close (with the rent's recipient).
 fn espl_effects(meta: &TransactionMetadata) -> Vec<(Address, Address, Address, u64)> {
     recorded_calls(meta, &ESPL)
         .iter()
@@ -1113,6 +1182,10 @@ fn espl_effects(meta: &TransactionMetadata) -> Vec<(Address, Address, Address, u
             d if d == spl::EphemeralSplDiscriminator::UndelegateEphemeralAta as u8 => {
                 assert!(call.accounts[0].is_signer, "the eata's owner signs an undelegation");
                 (call.accounts[0].address, call.accounts[2].address, call.accounts[1].address, 0)
+            }
+            CLOSE => {
+                assert!(call.accounts[0].is_signer, "the eata's owner signs a close");
+                (call.accounts[0].address, call.accounts[1].address, call.accounts[2].address, CLOSED)
             }
             other => panic!("unexpected call {other} to the ephemeral token program"),
         })
@@ -1135,8 +1208,8 @@ fn sold_and_home(world: &mut World) -> (Address, Custody) {
     world.env.leave_rollup(&[c.listing]);
     let n = 0u32.to_le_bytes();
     world.env.mock_undelegate(&c.listing, &[LISTING_SEED, m.as_ref(), &n]).unwrap();
-    install_eata(world, &c.seller, &MINT, 100 * TOKEN);
-    install_eata(world, &c.seller, &USDC, 360 * USD);
+    install_eata(world, &c.seller, &MINT, BLOCK);
+    install_eata(world, &c.seller, &USDC, LOCK);
     (m, c)
 }
 
@@ -1225,9 +1298,12 @@ fn fresh_withdraw() -> Fresh {
     let (m, c) = sold_and_home(&mut world);
     let pool = suspects(&mut world, &m, &c);
     let good = withdraw_ix(&world, &m, &c);
+    let agent = world.agent.pubkey();
     let honest = vec![
-        (c.seller, eata(&c.seller, &MINT), c.block_t, 100 * TOKEN),
-        (c.seller, eata(&c.seller, &USDC), c.proceeds, 360 * USD),
+        (c.seller, eata(&c.seller, &MINT), c.block_t, BLOCK),
+        (c.seller, eata(&c.seller, &MINT), agent, CLOSED),
+        (c.seller, eata(&c.seller, &USDC), c.proceeds, LOCK),
+        (c.seller, eata(&c.seller, &USDC), agent, CLOSED),
     ];
     (world, good, pool, honest)
 }
@@ -1418,7 +1494,8 @@ fn record_private_sale() -> String {
     let meta = world.env.send_payer(withdraw_ix(&world, &m, &c)).unwrap();
     tape.ix(&world, "withdrawListingPrivate", &with(&[("mandate", q(m)), ("listing", q(c.listing)), ("agent", q(agent)), ("winner", q(carol.pubkey()))]));
     let withdrawal = |mint: Address, amount: u64| ("withdrawSplTokens", vec![("owner", q(c.seller)), ("mint", q(mint)), ("amount", q(amount))]);
-    tape.espl(&meta, &[withdrawal(MINT, BLOCK), withdrawal(USDC, LOCK)]);
+    let close = |owner: Address, mint: Address| ("closeEphemeralAta", vec![("owner", q(owner)), ("mint", q(mint)), ("recipient", q(agent))]);
+    tape.espl(&meta, &[withdrawal(MINT, BLOCK), close(c.seller, MINT), withdrawal(USDC, LOCK), close(c.seller, USDC)]);
 
     let sink = vault(&m, &USDC);
     let close_args = |validator: Option<Address>| {
@@ -1436,8 +1513,10 @@ fn record_private_sale() -> String {
     tape.espl(&meta, &[undelegate(c.keeper, USDC)]);
     world.env.leave_rollup(&[c.book]);
     world.env.mock_undelegate(&c.book, &[BOOK_SEED, c.listing.as_ref()]).unwrap();
-    world.env.send_payer(close_book_ix(&world, &m, &c, false)).unwrap();
+    install_eata(&mut world, &c.keeper, &USDC, 0);
+    let meta = world.env.send_payer(close_book_ix(&world, &m, &c, false)).unwrap();
     tape.ix(&world, "closeBookPrivate", &close_args(None));
+    tape.espl(&meta, &[close(c.keeper, USDC)]);
 
     format!(
         "{{\n  \"programId\": \"{ID}\",\n  \"instructions\": [\n{}\n  ],\n  \"espl\": [\n{}\n  ]\n}}\n",

@@ -117,6 +117,10 @@ PER_MUTANTS = [
     ("withdraw: the sale counted again", "listing.rs", "    let first = l.withdrawn == 0;", "    let first = true;"),
     ("withdraw: the winner is paid again", "listing.rs", "        l.delivered = 1;\n    }\n    token::close(block_t", "    }\n    token::close(block_t"),
     ("withdraw: an account that is not open is paid", "listing.rs", "        if !token::is_open(winner_t) || !token::is_open(winner_usdc) {", "        if false {"),
+    ("withdraw: the custodian's emptied eatas stay open", "sealed.rs", "    close_eata(custodian, eata, recipient)\n}", "    let _ = (eata, recipient);\n    Ok(())\n}"),
+    ("withdraw: an eata that is there is taken for closed", "sealed.rs", "    if eata.lamports() == 0 {", "    if true {"),
+    ("withdraw: the eatas' rent to anyone", "listing.rs", "        || agent.address().to_bytes() != m.agent\n    {\n        return Err(KitError::InvalidAccount.into());\n    }\n    let first", "    {\n        return Err(KitError::InvalidAccount.into());\n    }\n    let first"),
+    ("close_book: the escrow's eata stays, with what a stranger sent", "auction.rs", "            crate::sealed::exit_escrow(&keeper, escrow, token_program, agent, rest)?;\n", ""),
     ("release: any eata is undelegated", "sealed.rs", "        check_eata(eata, owner.account.address(), mint)?;\n        spl::UndelegateEphemeralAta", "        spl::UndelegateEphemeralAta"),
 ]
 

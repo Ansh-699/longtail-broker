@@ -255,7 +255,9 @@ export async function withdrawListingPrivate(program: Address, a: { mandate: Add
 /**
  * 16 `close_book` in ephemeral custody (anyone). With `validator`: the first
  * call, in the rollup, which sends the escrow's eata and the book back.
- * Without: the second, on mainnet, which closes them.
+ * Without: the second, on mainnet, which empties the escrow's eata into the
+ * escrow (only what a stranger sent it), sweeps the escrow to the sink and
+ * closes the eata, the escrow and the book, their rent to the agent.
  *
  * In the rollup the sink and the agent are not used and go read-only: the
  * local rollup refused the call with the sink, a mainnet account it does
@@ -268,5 +270,17 @@ export async function closeBookPrivate(program: Address, a: { mandate: Address; 
   const mainnet = a.validator ? r : w;
   const accounts = [r(config), w(payer), r(a.mandate), r(a.listing), w(book), w(escrow), mainnet(a.sink), mainnet(a.agent), r(TOKEN_PROGRAM_ID), r(keeper)];
   if (a.validator) accounts.push(r(EPHEMERAL_SPL_PROGRAM_ID), r(await eataPda(keeper, a.usdcMint)), ...(await commitTail(a.validator)));
+  else accounts.push(r(EPHEMERAL_SPL_PROGRAM_ID), r(a.usdcMint), w(await eataPda(keeper, a.usdcMint)), r(await globalVaultPda(a.usdcMint)), w(await globalVaultTokenPda(a.usdcMint)));
   return instruction(program, new Data(Opcode.CLOSE_BOOK), accounts);
+}
+
+/**
+ * The ephemeral token program's `CloseEphemeralAta` as the deployed program
+ * takes it: `[owner (s), eata (w), recipient (w)]`, for an empty eata, its
+ * rent to `recipient`. Kit gap: rollup-kit-web has no builder, and the
+ * official Rust one (0.18.2) names the owner read-only with a payer signing.
+ * The program sends it by CPI for its custodians; a wallet closes its own.
+ */
+export async function closeEphemeralAta(a: { owner: Address; mint: Address; recipient: Address }): Promise<Instruction> {
+  return instruction(EPHEMERAL_SPL_PROGRAM_ID, new Uint8Array([10]), [rs(a.owner), w(await eataPda(a.owner, a.mint)), w(a.recipient)]);
 }
