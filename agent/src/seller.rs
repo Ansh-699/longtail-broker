@@ -56,6 +56,9 @@ pub struct ListingView {
     /// A Hydra crank clears it at the deadline (the private rollup): the
     /// agent clears by hand only [`CRANK_GRACE`] seconds later.
     pub cranked: bool,
+    /// A private book's escrow still holds a lock (its balance shows in the
+    /// rollup): a loser has not claimed its refund, so the book cannot close.
+    pub locks_left: bool,
 }
 
 /// How long after the deadline the agent leaves a cranked auction to its
@@ -214,10 +217,10 @@ pub fn decide(v: &View) -> Action {
             };
         }
         match wind_down(v.now, l, ended) {
-            // A private (cranked) book closes once every loser has claimed
-            // its refund, which the agent cannot do for bids it cannot read:
-            // it is tried when nothing else is to be done.
-            Some(Action::CloseBook) if l.cranked => book_waits = true,
+            // A private book closes once every loser has claimed its
+            // refund, which the agent cannot do for bids it cannot read:
+            // while a lock is left it is tried when nothing else is to be done.
+            Some(Action::CloseBook) if l.locks_left => book_waits = true,
             Some(action) => return action,
             None => {}
         }
@@ -333,6 +336,7 @@ mod tests {
             book_open: true,
             sold: true,
             cranked: false,
+            locks_left: false,
         }
     }
 
@@ -421,11 +425,15 @@ mod tests {
         // not claimed its refund, so the book cannot close, and the agent
         // cannot claim it for the loser: the book is sealed.
         let mut l = listing(listing_status::SETTLED);
-        (l.withdrawn, l.cranked) = (true, true);
+        (l.withdrawn, l.cranked, l.locks_left) = (true, true, true);
         let mut m = mandate(mandate_status::WORKING);
         (m.qty_sold, m.listings) = (300 * TOKEN, 1);
         let mut v = view(m, Some(l));
         assert_eq!(decide(&v), Action::Slice { qty: 30 * TOKEN });
+        // Every lock claimed: the book closes first, as in local mode.
+        v.listing.as_mut().unwrap().locks_left = false;
+        assert_eq!(decide(&v), Action::CloseBook);
+        v.listing.as_mut().unwrap().locks_left = true;
         // With nothing else to do, the book is tried.
         v.market = None;
         assert_eq!(decide(&v), Action::CloseBook);

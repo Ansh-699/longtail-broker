@@ -147,6 +147,8 @@ pub fn listing_view(l: &Listing, on_mainnet: bool, opened: bool, book_open: bool
         sold: l.clear_qty > 0,
         // The agent schedules the clearing crank whenever it opens a private listing.
         cranked: l.custody == broker::state::custody_kind::EPHEMERAL,
+        // Read from the rollup by the runner, for a private book.
+        locks_left: false,
     }
 }
 

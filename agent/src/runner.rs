@@ -236,7 +236,13 @@ impl Seller {
         let listing_view = match &listing {
             Some((l_key, l, on_mainnet, book_owner)) => {
                 let opened = self.log.landed(&id, "open", &listing_tag(l_key))?;
-                Some(listing_view(l, *on_mainnet, opened, book_owner.is_some()))
+                let mut view = listing_view(l, *on_mainnet, opened, book_owner.is_some());
+                if private(l) && view.withdrawn && view.book_open {
+                    // Every lock is `bid_lock`, and the escrow's balance shows in the rollup.
+                    let escrow = chain::ata(&self.chain.custodian(&self.chain.book(l_key)), &self.chain.usdc_mint);
+                    view.locks_left = net::token_balance(&self.rollup, &escrow).await? >= l.bid_lock.max(1);
+                }
+                Some(view)
             }
             None => None,
         };
