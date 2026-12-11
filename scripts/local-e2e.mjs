@@ -32,18 +32,25 @@
 // endpoint that port is inside the enclave; this run cannot show that the
 // operator cannot read the book.
 //
-// What it showed (10 Dec 2026, MagicBlock's validators 2.0.3; docs/cost.md
-// has the numbers): (1) a delegated eata shows its balance at the owner's
-// associated token account in the rollup, if that account exists on
-// mainnet when the rollup first loads it, and ordinary token transfers move
-// it there; (2) UndelegateEphemeralAta, signed by the eata's owner and by
-// nobody else, writes that balance back to the eata on mainnet, from where
-// WithdrawSplTokens (the owner first) pays it out; (3) the vault's token
-// account is the vault PDA's associated one. The listing's token accounts
-// belong to custodian PDAs the rollup never holds: with the delegated
-// listing as their owner, the undelegation failed in the Magic program.
+// What it showed (10 and 11 Dec 2026, MagicBlock's validators 2.0.3;
+// docs/cost.md has the numbers): (1) a delegated eata shows its balance at
+// the owner's associated token account in the rollup, if that account
+// exists on mainnet when the rollup first loads it, and ordinary token
+// transfers move it there; (2) UndelegateEphemeralAta, signed by the eata's
+// owner and by nobody else, writes that balance back to the eata on
+// mainnet, from where WithdrawSplTokens (the owner first) pays it out; (3)
+// the vault's token account is the vault PDA's associated one. The
+// listing's token accounts belong to custodian PDAs the rollup never holds:
+// with the delegated listing as their owner, the undelegation failed in the
+// Magic program.
 //
-// There is no post-commit action on this path: withdraw_listing needs 17
+// Since round 4: every bid locks the listing's fixed amount, so the escrow's
+// balance, which anyone reads through the door, counts bids and shows no
+// price; and the winner is paid on mainnet by withdraw_listing, so carol
+// takes her accounts out of the rollup after bidding and settle still goes
+// through (it failed for everyone when it paid her in the rollup).
+//
+// There is no post-commit action on this path: withdraw_listing needs 20
 // accounts and an action carries 12, so it is sent by hand on mainnet once
 // the listing is back, and sent again to show a replay changes nothing.
 //
@@ -62,8 +69,10 @@ import {
   createAtaInstruction,
   createMintInstructions,
   delegateEphemeralAta,
+  delegationPdas,
   depositSplTokens,
   eataPda,
+  feeVaultPda,
   globalVaultPda,
   globalVaultTokenPda,
   initializeEphemeralAta,
@@ -85,6 +94,8 @@ import * as broker from "../clients/broker/src/index.ts";
 const TOKEN = 1_000_000_000n;
 const USD = 1_000_000n;
 const BLOCK = 400n * TOKEN;
+/** What every bid on the listing locks, whatever its price and size: the whole block at 1.60. */
+const LOCK = 640n * USD;
 const AUCTION_SECONDS = 40n;
 const NOT_SEALED = 0x7019;
 
@@ -268,26 +279,29 @@ const [vaultT, vaultU] = await Promise.all([broker.vaultPda(program, mandate, T)
 if (o.send) check("the vault holds the 1,000 tokens on L1", (await balance(l1, vaultT)) === 1_000n * TOKEN);
 
 // --- 4. bidders bring their dollars into the rollup ----------------------------------
-// The rollup shows a delegated eata's balance at its owner's associated token
-// account only when that account exists on mainnet as the rollup first loads
-// it: an eata delegated before its owner had one stayed invisible in the
-// rollup, and a transfer to it failed. So each bidder opens a token account
-// for the token being sold (empty) before its eata goes in.
+// A bidder needs only its dollars there: the winner is paid on mainnet.
+// Carol also puts a token account in, as a winner had to before round 4,
+// and takes both out after bidding (section 8b). The rollup shows a
+// delegated eata's balance at its owner's associated token account only
+// when that account exists on mainnet as the rollup first loads it, so the
+// token account is opened before its eata goes in.
 for (const b of [bob, carol]) {
-  await onL1(`${b === bob ? "bob" : "carol"}: dollars into the rollup, and a token account there to be paid in`, [
+  await onL1(`${b === bob ? "bob" : "carol"}: dollars into the rollup`, [
     await initializeEphemeralAta({ payer: b.address, owner: b.address, mint: U }),
     await depositSplTokens({ authority: b.address, owner: b.address, mint: U, source: await ataPda(b.address, U), amount: 1_000n * USD }),
     await delegateEphemeralAta({ payer: b.address, owner: b.address, mint: U, validator }),
-    await createAtaInstruction(b.address, b.address, T),
-    await initializeEphemeralAta({ payer: b.address, owner: b.address, mint: T }),
-    await delegateEphemeralAta({ payer: b.address, owner: b.address, mint: T, validator }),
   ], b);
 }
+await onL1("carol: a token account into the rollup too", [
+  await createAtaInstruction(carol.address, carol.address, T),
+  await initializeEphemeralAta({ payer: carol.address, owner: carol.address, mint: T }),
+  await delegateEphemeralAta({ payer: carol.address, owner: carol.address, mint: T, validator }),
+], carol);
 if (o.send) {
   const seen = await until(async () => (await balance(er, await ataPda(bob.address, U))) === 1_000n * USD);
   check("the rollup shows bob's 1,000 dollars at his token account (assumption 1)", seen, `L1 now ${await balance(l1, await ataPda(bob.address, U))}`);
-  const payable = await until(async () => (await balance(er, await ataPda(carol.address, T))) === 0n);
-  check("and carol's empty token account for the token, where a win is paid", payable);
+  const shown = await until(async () => (await balance(er, await ataPda(carol.address, T))) === 0n);
+  check("and carol's empty token account for the token", shown);
 }
 
 // --- 5. list and delegate the block ----------------------------------------------------
@@ -295,19 +309,41 @@ const p = await broker.privateAccounts(program, mandate, 0, T, U);
 const deadline = now() + AUCTION_SECONDS + 30n;
 const agentAtStart = o.send ? (await l1.getBalance(agent.address, { commitment: "confirmed" }).send()).value : 0n;
 const agentNow = async () => (await l1.getBalance(agent.address, { commitment: "confirmed" }).send()).value;
-await onL1("list_block: 400 tokens in ephemeral custody", [await P(broker.listBlockPrivate, { agent: agent.address, mandate, n: 0, mint: T, usdcMint: U, blockQty: BLOCK, deadline })], agent);
+await onL1("list_block: 400 tokens in ephemeral custody, every bid locking 640 dollars", [await P(broker.listBlockPrivate, { agent: agent.address, mandate, n: 0, mint: T, usdcMint: U, blockQty: BLOCK, deadline, bidLock: LOCK })], agent);
 if (o.send) {
   const listing = await decoded(l1, p.listing, broker.decodeListing);
-  check("the listing holds the block in ephemeral custody", listing?.custody === broker.Custody.Ephemeral && listing?.blockQty === BLOCK);
+  check("the listing holds the block in ephemeral custody, with the fixed lock", listing?.custody === broker.Custody.Ephemeral && listing?.blockQty === BLOCK && listing?.bidLock === LOCK);
   check("400 left the mandate's vault", (await balance(l1, vaultT)) === 600n * TOKEN);
   check("and sit in the ephemeral token program's vault token account (assumption 3)", (await balance(l1, await globalVaultTokenPda(T))) === BLOCK);
   check("the listing's token accounts belong to its custodians, never created", (await accountBytes(l1, p.seller)) === null && (await accountBytes(l1, p.keeper)) === null);
 }
 const agentListed = o.send ? await agentNow() : 0n;
 if (o.send) measure("list_block, from the agent on L1", `${agentAtStart - agentListed} lamports (the listing, the book, three token accounts and three eatas, and the fee)`);
+// Where delegate_listing's lamports go, and which come back: every account
+// they could reach, read before the delegation, after it, and once the book
+// is closed (section 12).
+const ledgerAccounts = async () => {
+  const named = [["agent", agent.address]];
+  for (const [name, account, ownerProgram] of [["listing", p.listing, program], ["book", p.book, program], ["block eata", p.blockEata, EPHEMERAL_SPL_PROGRAM_ID], ["proceeds eata", p.proceedsEata, EPHEMERAL_SPL_PROGRAM_ID], ["escrow eata", p.escrowEata, EPHEMERAL_SPL_PROGRAM_ID]]) {
+    const { record, metadata } = await delegationPdas(account, ownerProgram);
+    named.push([name, account], [`${name}'s delegation record`, record], [`${name}'s delegation metadata`, metadata]);
+  }
+  named.push(
+    ["delegation program's fees vault", await pda(DELEGATION_PROGRAM_ID, ["fees-vault"])],
+    ["validator's fees vault", await pda(DELEGATION_PROGRAM_ID, ["v-fees-vault", addressBytes(validator)])],
+    ["validator's magic fee vault", await feeVaultPda(validator)],
+    ["ephemeral token program's rent pool", await topUpRentPoolPda()],
+    ["validator identity", validator],
+  );
+  return named;
+};
+const ledger = async () => new Map(await Promise.all((await ledgerAccounts()).map(async ([name, account]) => [name, await lamportsOf(l1, account)])));
+const ledgerBefore = o.send ? await ledger() : null;
 await onL1("delegate_listing: the listing, the book and three eata accounts", [await P(broker.delegateListingPrivate, { agent: agent.address, mandate, n: 0, mint: T, usdcMint: U })], agent);
 if (o.send) {
   measure("delegate_listing, from the agent on L1", `${agentListed - (await agentNow())} lamports (five accounts delegated, and the fee)`);
+  const after = await ledger();
+  measure("delegate_listing moved lamports to", [...after].filter(([name, value]) => value !== ledgerBefore.get(name)).map(([name, value]) => `${name} ${value - ledgerBefore.get(name)}`).join("; "));
   check("listing and book are delegated on L1", (await owner(l1, p.listing)) === DELEGATION_PROGRAM_ID && (await owner(l1, p.book)) === DELEGATION_PROGRAM_ID);
   check("the rollup shows the block at the listing's token account (assumption 1)", await until(async () => (await balance(er, p.blockT)) === BLOCK));
 }
@@ -350,16 +386,33 @@ if (o.send) {
     const instructions = tx.result?.transaction?.message?.instructions ?? [];
     check(`${who} cannot read carol's bid from her transaction`, !instructions.some((ix) => ix.data && ix.data.length > 2), `${instructions.length} instructions returned`);
   }
-  // Not a promise this product makes: what a watcher learns from token balances and signature lists.
+  // What a watcher of balances learns: token balances are not hidden, and
+  // every bid locks the same, so the escrow counts bids and a bidder's
+  // account shows that it bid, not at what price or for how much.
   const amountAs = async (account, token) => {
     const read = await readAs(account, token);
-    return read.data?.length >= 72 ? `${u64(read.data, 64)} atoms` : shown(read);
+    return read.data?.length >= 72 ? u64(read.data, 64) : shown(read);
   };
-  measure("an outsider reads the escrow's balance through the door", `${await amountAs(p.escrow, tokens[outsider.address])} (both locks: 330 + 480 dollars)`);
-  measure("a caller with no token reads it too", await amountAs(p.escrow, null));
-  measure("an outsider reads bob's dollar account", `${await amountAs(await ataPda(bob.address, U), tokens[outsider.address])} (1,000 less his 330 lock)`);
+  const escrowSeen = await amountAs(p.escrow, tokens[outsider.address]);
+  check("an outsider reads the escrow at 2 x 640 dollars: two bids, not their prices (330 and 480)", escrowSeen === 2n * LOCK, `${escrowSeen} atoms`);
+  check("a caller with no token reads the same", (await amountAs(p.escrow, null)) === 2n * LOCK);
+  const accountsSeen = await Promise.all([bob, carol].map(async (b) => amountAs(await ataPda(b.address, U), tokens[outsider.address])));
+  check("an outsider reads bob's and carol's dollar accounts at 1,000 less the same 640", accountsSeen.every((seen) => seen === 1_000n * USD - LOCK), accountsSeen.join(", "));
   const history = await door("getSignaturesForAddress", [bob.address], tokens[outsider.address]);
   measure("an outsider lists bob's rollup signatures", history.result ? `${history.result.length} listed` : JSON.stringify(history.error ?? null));
+}
+
+// --- 8b. the winner-to-be takes everything out of the rollup ---------------------------------
+// Settle used to pay the winner at these accounts in the rollup, where they
+// are read-only once undelegated: it failed for everyone, holding the block
+// and every lock. Now the winner is paid on mainnet (section 11).
+const [carolDollars, carolTokens] = await Promise.all([eataPda(carol.address, U), eataPda(carol.address, T)]);
+for (const [what, mint] of [["her token account", T], ["her dollars", U]]) {
+  await inRollup(`carol takes ${what} out of the rollup after bidding`, [await undelegateEphemeralAta({ owner: carol.address, mint })], carol);
+}
+if (o.send) {
+  const out = await until(async () => (await owner(l1, carolDollars)) === EPHEMERAL_SPL_PROGRAM_ID && (await owner(l1, carolTokens)) === EPHEMERAL_SPL_PROGRAM_ID && u64((await accountBytes(l1, carolDollars)).data, 64) === 1_000n * USD - LOCK);
+  check("carol's eatas are back on L1: 360 dollars, no tokens", out);
 }
 
 // --- 9. clearing: the crank, or anyone by hand -----------------------------------------------------
@@ -385,36 +438,37 @@ if (o.send) {
 // --- 10. settlement in the rollup, the listing back on L1 ---------------------------------------------
 const payerBeforeSettle = o.send ? await lamportsOf(er, payer) : 0n;
 const settledAt = Date.now();
-const settled = await inRollup("settle, by an outsider", [await P(broker.settlePrivate, { mandate, listing: p.listing, winner: carol.address, mint: T, usdcMint: U, validator })], outsider);
+const settled = await inRollup("settle, by an outsider, the winner out of the rollup", [await P(broker.settlePrivate, { mandate, listing: p.listing, winner: carol.address, mint: T, usdcMint: U, validator })], outsider);
 await inRollup("claim_refund for bob, by an outsider (paid to bob)", [await P(broker.claimRefundPrivate, { listing: p.listing, bidder: bob.address, usdcMint: U })], outsider);
 if (o.send) {
-  check("in the rollup carol holds 400 tokens and 520 dollars", (await balance(er, await ataPda(carol.address, T))) === BLOCK && (await balance(er, await ataPda(carol.address, U))) === 520n * USD);
   check("in the rollup bob has every dollar back", (await balance(er, await ataPda(bob.address, U))) === 1_000n * USD);
   const back = await until(async () => (await owner(l1, p.listing)) === program && (await listingState(l1))?.status === broker.ListingStatus.Settled);
   check("the listing is back on L1, settled (commit and undelegate)", back);
   measure("settle to the listing back on L1", since(settledAt));
-  measure("settle, compute units (three transfers, two undelegations, the commit)", await unitsOf(settled));
-  const eatas = await until(async () => (await owner(l1, p.proceedsEata)) === EPHEMERAL_SPL_PROGRAM_ID && (await accountBytes(l1, p.proceedsEata)).data.length === 80 && u64((await accountBytes(l1, p.proceedsEata)).data, 64) === 480n * USD);
-  check("the proceeds' eata holds 480 dollars on L1 (assumption 2)", eatas);
-  const blockHome = await until(async () => (await owner(l1, p.blockEata)) === EPHEMERAL_SPL_PROGRAM_ID && u64((await accountBytes(l1, p.blockEata)).data, 64) === 0n);
-  check("the block's eata is back on L1, empty: the whole block sold", blockHome);
+  measure("settle, compute units (one transfer, two undelegations, the commit)", await unitsOf(settled));
+  const eatas = await until(async () => (await owner(l1, p.proceedsEata)) === EPHEMERAL_SPL_PROGRAM_ID && (await accountBytes(l1, p.proceedsEata)).data.length === 80 && u64((await accountBytes(l1, p.proceedsEata)).data, 64) === LOCK);
+  check("the proceeds' eata holds carol's whole lock, 640 dollars, on L1 (assumption 2)", eatas);
+  const blockHome = await until(async () => (await owner(l1, p.blockEata)) === EPHEMERAL_SPL_PROGRAM_ID && u64((await accountBytes(l1, p.blockEata)).data, 64) === BLOCK);
+  check("the block's eata holds the block on L1: nothing was paid to carol in the rollup", blockHome);
   measure("settle to both eatas back on L1", since(settledAt));
   measure("settle's commit and undelegate of the listing, from the program's payer", `${payerBeforeSettle - (await lamportsOf(er, payer))} lamports in the rollup (the custodian's two undelegations are sponsored)`);
 }
 
 // --- 11. the withdrawal by hand, then its replay ------------------------------------------------------
-const withdraw = async () => P(broker.withdrawListingPrivate, { mandate, listing: p.listing, mint: T, usdcMint: U, agent: agent.address });
+const withdraw = async () => P(broker.withdrawListingPrivate, { mandate, listing: p.listing, mint: T, usdcMint: U, agent: agent.address, winner: carol.address });
 await onL1("withdraw_listing, by hand (no action carries it on this path)", [await withdraw()], outsider);
 const settledState = async () => (o.send ? decoded(l1, mandate, broker.decodeMandate) : null);
 if (o.send) {
   const m = await settledState();
   check("the mandate counts the auction: 400 sold for 480", m?.qtySold === BLOCK && m?.proceeds === 480n * USD && m?.status === broker.MandateStatus.Working);
   check("the vaults hold 600 tokens and 480 dollars on L1 (assumptions 2 and 3)", (await balance(l1, vaultT)) === 600n * TOKEN && (await balance(l1, vaultU)) === 480n * USD);
+  check("carol is paid on L1: 400 tokens and her 160 dollars of change", (await balance(l1, await ataPda(carol.address, T))) === BLOCK && (await balance(l1, await ataPda(carol.address, U))) === LOCK - 480n * USD);
+  check("the listing records the delivery and its two token accounts are closed", (await decoded(l1, p.listing, broker.decodeListing))?.delivered === 1 && (await accountBytes(l1, p.blockT)) === null && (await accountBytes(l1, p.proceeds)) === null);
 }
 await onL1("withdraw_listing again: a replay", [await withdraw()], outsider);
 if (o.send) {
   const m = await settledState();
-  check("the replay changed nothing", m?.qtySold === BLOCK && m?.proceeds === 480n * USD && (await balance(l1, vaultU)) === 480n * USD);
+  check("the replay changed nothing", m?.qtySold === BLOCK && m?.proceeds === 480n * USD && (await balance(l1, vaultU)) === 480n * USD && (await balance(l1, await ataPda(carol.address, T))) === BLOCK);
 }
 
 // --- 12. the book: out of the rollup, then closed ---------------------------------------------------------
@@ -430,6 +484,8 @@ await onL1("close_book on L1", [await P(broker.closeBookPrivate, { mandate, list
 if (o.send) {
   const eatas = await Promise.all([p.blockEata, p.proceedsEata, p.escrowEata].map((eata) => lamportsOf(l1, eata)));
   measure("the agent's net cost on L1 for the listing, once withdrawn and its book closed", `${agentAtStart - (await agentNow())} lamports, of which ${eatas.reduce((a, b) => a + b, 0n)} sit in the three eatas left behind (${eatas.join(", ")})`);
+  const end = await ledger();
+  measure("from before delegate_listing to the book closed, lamports moved", [...end].filter(([name, value]) => value !== ledgerBefore.get(name)).map(([name, value]) => `${name} ${value - ledgerBefore.get(name)}`).join("; "));
 }
 if (o.send) check("book and escrow are closed on L1", (await accountBytes(l1, p.book)) === null && (await accountBytes(l1, p.escrow)) === null);
 
@@ -452,15 +508,16 @@ if (o.send) {
   const error = await inRollup("bob's dollars undelegated by the outsider", [forged], outsider).then(() => null, (e) => String(e.message));
   check("an undelegation signed by anyone but the eata's owner is refused", /InvalidSeeds/.test(error ?? ""), error ? error.split("\n")[0] : "it was accepted");
 }
-for (const [who, b, mint, amount] of [["carol's tokens", carol, T, BLOCK], ["carol's change", carol, U, 520n * USD], ["bob's dollars", bob, U, 1_000n * USD]]) {
-  await inRollup(`${who}: back to L1`, [await undelegateEphemeralAta({ owner: b.address, mint })], b);
-  const eata = await eataPda(b.address, mint);
+await inRollup("bob's dollars: back to L1", [await undelegateEphemeralAta({ owner: bob.address, mint: U })], bob);
+if (o.send) {
   const sent = Date.now();
-  if (o.send) {
-    await until(async () => (await owner(l1, eata)) === EPHEMERAL_SPL_PROGRAM_ID && u64((await accountBytes(l1, eata)).data, 64) === amount);
-    measure(`${who}: undelegation to the eata on L1 holding it`, since(sent));
-  }
-  await onL1(`${who}: withdrawn to the wallet`, [await createAtaInstruction(b.address, b.address, mint), await withdrawSplTokens({ owner: b.address, mint, amount })], b);
+  const eata = await eataPda(bob.address, U);
+  await until(async () => (await owner(l1, eata)) === EPHEMERAL_SPL_PROGRAM_ID && u64((await accountBytes(l1, eata)).data, 64) === 1_000n * USD);
+  measure("bob's dollars: undelegation to the eata on L1 holding them", since(sent));
+}
+// Carol's eatas came back in section 8b: only her unlocked dollars are left to withdraw.
+for (const [who, b, amount] of [["bob's dollars", bob, 1_000n * USD], ["carol's unlocked dollars", carol, 1_000n * USD - LOCK]]) {
+  await onL1(`${who}: withdrawn to the wallet`, [await withdrawSplTokens({ owner: b.address, mint: U, amount })], b);
 }
 
 // --- 15. the owner closes and is paid --------------------------------------------------------------------------------------
