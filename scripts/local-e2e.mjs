@@ -461,7 +461,8 @@ if (o.send) {
   check("the sealed bids exist in the rollup only", made?.owner === program && (await accountBytes(l1, bids)) === null);
   const permission = await accountBytes(er, await broker.permissionPda(bids));
   check("the sealed bids' permission exists in the rollup", permission?.owner === broker.PERMISSION_PROGRAM_ID);
-  check("the book has no permission: nothing in it is secret", (await accountBytes(er, await broker.permissionPda(p.book))) === null);
+  // (With --squat the address holds the stranger's lamports: a system account, no permission.)
+  check("the book has no permission: nothing in it is secret", (await owner(er, await broker.permissionPda(p.book))) !== broker.PERMISSION_PROGRAM_ID);
   const crankAccount = crank ? await accountBytes(er, await broker.clearCrankPda(program, p.listing, auctionNonce)) : null;
   if (crank) check("the clearing crank exists in the rollup, owned by Hydra", crankAccount?.owner === HYDRA_EPHEMERAL_PROGRAM_ID);
   measure(
