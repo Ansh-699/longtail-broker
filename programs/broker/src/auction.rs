@@ -307,6 +307,11 @@ pub fn reveal_bid(program_id: &Address, accounts: &[AccountView], data: &mut Rea
 /// `clear`'s one data byte in the form Hydra's crank sends: nothing to do is
 /// not an error.
 pub const QUIET: u8 = 1;
+/// `close_book`'s data byte for scheduling the book's commit again.
+pub const RETRY: u8 = 1;
+/// `settle`'s and `close_book`'s data byte for sending a private listing's
+/// eatas back again (`sealed::release_listing`, `sealed::release_escrow`).
+pub const RELEASE: u8 = 2;
 
 /// 11 `clear` (rollup; anyone, normally the crank): `[mandate, listing (w),
 /// book (w)]`, then once a private listing's auction opened its sealed
@@ -392,8 +397,19 @@ pub fn clear(program_id: &Address, accounts: &[AccountView], data: &mut Reader) 
 ///
 /// A delegated listing that is settled and still in the rollup, because
 /// that commit never landed, takes the call again `COMMIT_RETRY_SECONDS`
-/// later: nothing moves and the commit is scheduled once more.
-pub fn settle(program_id: &Address, accounts: &[AccountView]) -> ProgramResult {
+/// later: nothing moves and only the listing's commit is scheduled once
+/// more. In ephemeral custody the eatas' undelegations land in their own
+/// Solana transactions (local rollup), and the rollup refuses to undelegate
+/// again an eata already home, so the retry leaves them alone; one whose
+/// undelegation did not land is sent again by the release form, data
+/// `[RELEASE, mask]` (`sealed::release_listing`).
+pub fn settle(program_id: &Address, accounts: &[AccountView], data: &mut Reader) -> ProgramResult {
+    match data.u8().ok() {
+        None => {}
+        #[cfg(feature = "per")]
+        Some(RELEASE) => return crate::sealed::release_listing(program_id, accounts, data.u8()?),
+        Some(_) => return Err(Error::InvalidParameter.into()),
+    }
     let [config, payer, mandate, listing, book, block_t, proceeds, escrow, winner_t, winner_usdc, token_program, rest @ ..] =
         accounts
     else {
@@ -408,6 +424,9 @@ pub fn settle(program_id: &Address, accounts: &[AccountView]) -> ProgramResult {
         return Err(KitError::InvalidAccount.into());
     }
     let now = now()?;
+    // The first settle, not a retry of its commit.
+    #[cfg(feature = "per")]
+    let first = l.status != listing_status::SETTLED;
     // In ephemeral custody the token accounts are the custodians', which
     // lead the accounts that follow and sign where the listing and the book
     // sign in SPL custody.
@@ -504,7 +523,7 @@ pub fn settle(program_id: &Address, accounts: &[AccountView]) -> ProgramResult {
         // mainnet needs more accounts than an action carries, so it is not
         // scheduled here: see `sealed.rs`.
         let (mint, usdc) = (Address::new_from_array(m.mint), Address::new_from_array(state.usdc_mint));
-        let rest = crate::sealed::release_custody(seller, &[(block_t, &mint), (proceeds, &usdc)], rest)?;
+        let rest = crate::sealed::release_custody(seller, &[(block_t, &mint, first), (proceeds, &usdc, first)], rest)?;
         return Commit::parse(rest, payer, &state.validator)?.commit_and_undelegate(
             listing,
             None,
@@ -614,13 +633,26 @@ pub fn claim_refund(
 /// the first, in the rollup, schedules the commit that hands the book back
 /// (it holds nothing derived from the reference board by then: `clear`
 /// zeroed the reserve); the second, on mainnet, closes it. A book that
-/// was never delegated closes in one. Closing sweeps anything a stranger
+/// was never delegated closes in one. If the first call's commit does not
+/// land, the retry form, data `[RETRY]`, schedules it again
+/// `COMMIT_RETRY_SECONDS` after the last (without it every later call took
+/// the path for mainnet and the book stayed in the rollup); in ephemeral
+/// custody the escrow's eata lands on its own and, if its undelegation did
+/// not, is sent again by the release form, data `[RELEASE]`
+/// (`sealed::release_escrow`). Closing sweeps anything a stranger
 /// left in the escrow to `sink` (the mandate's USDC vault, or the owner's
 /// associated USDC account once the mandate is closed) and returns the rent
 /// of the escrow and the book to the agent that paid it. In ephemeral
 /// custody the escrow's eata is emptied into the escrow first and closed,
 /// its rent to the agent too.
-pub fn close_book(program_id: &Address, accounts: &[AccountView]) -> ProgramResult {
+pub fn close_book(program_id: &Address, accounts: &[AccountView], data: &mut Reader) -> ProgramResult {
+    let retry = match data.u8().ok() {
+        None => false,
+        Some(RETRY) => true,
+        #[cfg(feature = "per")]
+        Some(RELEASE) => return crate::sealed::release_escrow(program_id, accounts),
+        Some(_) => return Err(Error::InvalidParameter.into()),
+    };
     let [config, payer, mandate, listing, book, escrow, sink, agent, token_program, rest @ ..] =
         accounts
     else {
@@ -637,8 +669,14 @@ pub fn close_book(program_id: &Address, accounts: &[AccountView]) -> ProgramResu
     if b.count != 0 {
         return Err(Error::BookNotEmpty.into());
     }
-    if b.delegated != 0 && b.released == 0 {
+    if b.delegated != 0 && (b.released == 0 || retry) {
+        let now = now()?;
+        let first = b.released == 0;
+        if !first && now.saturating_sub(b.released_at) < COMMIT_RETRY_SECONDS {
+            return Err(Error::NotCleared.into());
+        }
         b.released = 1;
+        b.released_at = now;
         let p = load_payer(payer, program_id)?;
         p.commits += 1;
         let pb = [p.bump];
@@ -649,7 +687,7 @@ pub fn close_book(program_id: &Address, accounts: &[AccountView]) -> ProgramResu
             (custody_kind::EPHEMERAL, [custody, rest @ ..]) => {
                 let keeper = crate::sealed::Custodian::check(program_id, custody, book.address(), &b.custody_nonce)?;
                 let usdc = Address::new_from_array(state.usdc_mint);
-                crate::sealed::release_custody(&keeper, &[(escrow, &usdc)], rest)?
+                crate::sealed::release_custody(&keeper, &[(escrow, &usdc, first)], rest)?
             }
             (custody_kind::EPHEMERAL, []) => return Err(ProgramError::NotEnoughAccountKeys),
             _ => rest,

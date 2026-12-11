@@ -433,9 +433,10 @@ pub fn open_auction(
 }
 
 /// Sends token accounts back to mainnet (rollup): each of `accounts` is
-/// `(token account, its mint)`, all of them `owner`'s, which signs. Before
-/// the commit tail: `[espl_program]`, then the `eata` of each account in
-/// order. Returns the commit tail, whose Magic accounts it also uses.
+/// `(token account, its mint, send)`, all of them `owner`'s, which signs
+/// for the ones to `send` (the rest are only checked). Before the commit
+/// tail: `[espl_program]`, then the `eata` of each account in order.
+/// Returns the commit tail, whose Magic accounts it also uses.
 ///
 /// Only the eata's owner may undelegate it: the deployed token program
 /// derives the eata from its signer and refused anyone else on the local
@@ -446,7 +447,7 @@ pub fn open_auction(
 /// undelegated in the listing's name.
 pub fn release_custody<'a>(
     owner: &Custodian,
-    accounts: &[(&AccountView, &Address)],
+    accounts: &[(&AccountView, &Address, bool)],
     rest: &'a [AccountView],
 ) -> Result<&'a [AccountView], ProgramError> {
     let (head, tail) = rest
@@ -459,11 +460,14 @@ pub fn release_custody<'a>(
     let owner_key = owner.account.address().to_bytes();
     let seeds = owner.seeds();
     let signer = Signer::from(&seeds);
-    for (&(account, mint), eata) in accounts.iter().zip(&head[1..]) {
+    for (&(account, mint, send), eata) in accounts.iter().zip(&head[1..]) {
         if *account.address() != token::canonical(&owner_key, &mint.to_bytes()) {
             return Err(KitError::InvalidAccount.into());
         }
         check_eata(eata, owner.account.address(), mint)?;
+        if !send {
+            continue;
+        }
         spl::UndelegateEphemeralAta {
             payer: owner.account,
             user_ata: account,
@@ -474,6 +478,73 @@ pub fn release_custody<'a>(
         .invoke_signed(core::slice::from_ref(&signer))?;
     }
     Ok(tail)
+}
+
+/// `settle`'s release form (rollup; anyone): data `[RELEASE, mask]`, the
+/// accounts as `settle`'s in ephemeral custody, all read-only but the
+/// token accounts it sends back (`mask` 1: the block's, 2: the
+/// proceeds', 3: both).
+///
+/// Sends again those of a settled listing's two eatas whose undelegation,
+/// scheduled by `settle`, did not land: settle's three undelegations (the
+/// listing and its two eatas) land in separate Solana transactions (local
+/// rollup, 11 Dec 2026), so one can fail alone, and `withdraw_listing`
+/// waits for both eatas. It reads the listing only, so it works whether the
+/// listing went home or not. An eata already home is refused by the rollup
+/// (the Magic program: "instruction modified data of a read-only account").
+pub fn release_listing(program_id: &Address, accounts: &[AccountView], mask: u8) -> ProgramResult {
+    let [config, _payer, mandate, listing, _book, block_t, proceeds, _escrow, _winner_t, _winner_usdc, _token_program, seller, _keeper, _bids, rest @ ..] =
+        accounts
+    else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+    let state = load_config(config, program_id)?;
+    let m = load_mandate(mandate, program_id)?;
+    let l = load_listing(listing, program_id, true)?;
+    if l.mandate != mandate.address().to_bytes() {
+        return Err(KitError::InvalidAccount.into());
+    }
+    if l.custody != custody_kind::EPHEMERAL || !(1..=3).contains(&mask) {
+        return Err(crate::Error::InvalidParameter.into());
+    }
+    if l.status != listing_status::SETTLED {
+        return Err(crate::Error::NotCleared.into());
+    }
+    let custodian = Custodian::check(program_id, seller, listing.address(), &l.custody_nonce)?;
+    let (mint, usdc) = (Address::new_from_array(m.mint), Address::new_from_array(state.usdc_mint));
+    release_custody(&custodian, &[(block_t, &mint, mask & 1 != 0), (proceeds, &usdc, mask & 2 != 0)], rest)?;
+    Ok(())
+}
+
+/// `close_book`'s release form (rollup; anyone): data `[RELEASE]`, the
+/// accounts of its first call in the rollup, all read-only but the escrow.
+///
+/// Sends the escrow's eata back again once the book is released, if its
+/// undelegation did not land (close_book's two undelegations land in
+/// separate Solana transactions, local rollup): `close_book` on mainnet
+/// waits for it. Reads the book only, so it works whether the book went
+/// home or not.
+pub fn release_escrow(program_id: &Address, accounts: &[AccountView]) -> ProgramResult {
+    let [config, _payer, _mandate, listing, book, escrow, _sink, _agent, _token_program, custody, rest @ ..] = accounts else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+    let state = load_config(config, program_id)?;
+    let l = load_listing(listing, program_id, true)?;
+    let listing_key = listing.address().to_bytes();
+    let b = rollup_kit::account::load::<Book, 2>(book, &[BOOK_SEED, &listing_key], program_id, true)?;
+    if b.listing != listing_key || escrow.address().to_bytes() != b.escrow {
+        return Err(KitError::InvalidAccount.into());
+    }
+    if l.custody != custody_kind::EPHEMERAL {
+        return Err(crate::Error::InvalidParameter.into());
+    }
+    if b.released == 0 {
+        return Err(crate::Error::NotCleared.into());
+    }
+    let keeper = Custodian::check(program_id, custody, book.address(), &b.custody_nonce)?;
+    let usdc = Address::new_from_array(state.usdc_mint);
+    release_custody(&keeper, &[(escrow, &usdc, true)], rest)?;
+    Ok(())
 }
 
 /// One of a custodian's accounts on its way home (mainnet): whatever its

@@ -101,11 +101,11 @@ pub fn process_instruction(
         OPEN_AUCTION => auction::open_auction(program_id, accounts, data),
         PLACE_BID => auction::place_bid(program_id, accounts, data),
         CLEAR => auction::clear(program_id, accounts, data),
-        SETTLE => auction::settle(program_id, accounts),
+        SETTLE => auction::settle(program_id, accounts, data),
         CLAIM_REFUND => auction::claim_refund(program_id, accounts, data),
         WITHDRAW_LISTING => listing::withdraw_listing(program_id, accounts),
         SLICE_SWAP => slice::slice_swap(program_id, accounts, data),
-        CLOSE_BOOK => auction::close_book(program_id, accounts),
+        CLOSE_BOOK => auction::close_book(program_id, accounts, data),
         REVEAL_BID => auction::reveal_bid(program_id, accounts, data),
         _ => Err(Error::InvalidInstruction.into()),
     }

@@ -23,7 +23,7 @@ import {
   ws,
   type Int,
 } from "rollup-kit-web";
-import { Opcode } from "./constants.ts";
+import { Opcode, RETRY } from "./constants.ts";
 import { bidsPda, bookPda, blockPda, configPda, escrowPda, listingAccounts, mandatePda, nonceBytes, payerPda, proceedsPda, refPda, vaultPda, type Nonce } from "./pda.ts";
 
 const rollup = (validator?: Address | null): validator is Address => !!validator && validator !== ZERO_ADDRESS;
@@ -309,7 +309,8 @@ export interface CloseBook {
 }
 
 /** 16 `close_book` (anyone). */
-export async function closeBook(program: Address, a: CloseBook): Promise<Instruction> {
+export async function closeBook(program: Address, a: CloseBook & { retry?: boolean }): Promise<Instruction> {
   const [config, payer, book, escrow, tail] = await Promise.all([configPda(program), payerPda(program), bookPda(program, a.listing), escrowPda(program, a.listing), commitTail(a.validator)]);
-  return instruction(program, new Data(Opcode.CLOSE_BOOK), [r(config), w(payer), r(a.mandate), r(a.listing), w(book), w(escrow), w(a.sink), w(a.agent), r(TOKEN_PROGRAM_ID), ...tail]);
+  const data = a.retry ? new Data(Opcode.CLOSE_BOOK).u8(RETRY) : new Data(Opcode.CLOSE_BOOK);
+  return instruction(program, data, [r(config), w(payer), r(a.mandate), r(a.listing), w(book), w(escrow), w(a.sink), w(a.agent), r(TOKEN_PROGRAM_ID), ...tail]);
 }

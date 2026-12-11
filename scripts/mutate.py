@@ -118,6 +118,15 @@ PER_MUTANTS = [
     ("withdraw: the caller's mints pick the eata", "sealed.rs", "    if token::mint_of(account)? != mint.address().to_bytes() {\n        return Err(KitError::InvalidAccount.into());\n    }\n", ""),
     ("list: a private listing without a fixed lock", "listing.rs", "        (_, 0) => kind != custody_kind::EPHEMERAL,", "        (_, 0) => true,"),
     ("list: a private listing with commit and reveal", "listing.rs", "        (bid_mode::COMMIT_REVEAL, 0) => kind != custody_kind::EPHEMERAL,", "        (bid_mode::COMMIT_REVEAL, 0) => true,"),
+    ("settle: the retry sends the eatas again", "auction.rs", "&[(block_t, &mint, first), (proceeds, &usdc, first)]", "&[(block_t, &mint, true), (proceeds, &usdc, true)]"),
+    ("settle: the first settle leaves the eatas", "auction.rs", "&[(block_t, &mint, first), (proceeds, &usdc, first)]", "&[(block_t, &mint, false), (proceeds, &usdc, false)]"),
+    ("release: what it only checks is undelegated too", "sealed.rs", "        if !send {\n            continue;\n        }\n", ""),
+    ("release: a listing not settled yet", "sealed.rs", "    if l.status != listing_status::SETTLED {\n        return Err(crate::Error::NotCleared.into());\n    }\n    let custodian", "    let custodian"),
+    ("release: any mask", "sealed.rs", "    if l.custody != custody_kind::EPHEMERAL || !(1..=3).contains(&mask) {", "    if l.custody != custody_kind::EPHEMERAL {"),
+    ("release: the escrow of a book not released", "sealed.rs", "    if b.released == 0 {\n        return Err(crate::Error::NotCleared.into());\n    }\n", ""),
+    ("close_book: no retry form", "auction.rs", "    if b.delegated != 0 && (b.released == 0 || retry) {", "    if b.delegated != 0 && b.released == 0 {"),
+    ("close_book: the retry at once", "auction.rs", "        if !first && now.saturating_sub(b.released_at) < COMMIT_RETRY_SECONDS {", "        if false {"),
+    ("close_book: the retry sends the escrow again", "auction.rs", "&[(escrow, &usdc, first)]", "&[(escrow, &usdc, true)]"),
     ("custody: the custodians at their old guessable address", "sealed.rs", "    Address::find_program_address(&[CUSTODY_SEED, of.as_ref(), nonce], program_id)", "    Address::find_program_address(&[CUSTODY_SEED, of.as_ref()], program_id)"),
     ("list: the listing forgets its custody nonce", "listing.rs", "    l.custody_nonce = custody_nonce;\n", ""),
     ("list: the book forgets its custody nonce", "listing.rs", "    b.custody_nonce = custody_nonce;\n", ""),
@@ -139,7 +148,7 @@ PER_MUTANTS = [
     ("withdraw: a later call reads the eatas again", "sealed.rs", "    if first {\n        empty_eata(", "    if true {\n        empty_eata("),
     ("withdraw: the eatas' rent to anyone", "listing.rs", "        || agent.address().to_bytes() != m.agent\n    {\n        return Err(KitError::InvalidAccount.into());\n    }\n    let first", "    {\n        return Err(KitError::InvalidAccount.into());\n    }\n    let first"),
     ("close_book: the escrow's eata stays, with what a stranger sent", "auction.rs", "            crate::sealed::exit_escrow(&keeper, escrow, token_program, agent, b.delegated != 0, rest)?;\n", ""),
-    ("release: any eata is undelegated", "sealed.rs", "        check_eata(eata, owner.account.address(), mint)?;\n        spl::UndelegateEphemeralAta", "        spl::UndelegateEphemeralAta"),
+    ("release: any eata is undelegated", "sealed.rs", "        check_eata(eata, owner.account.address(), mint)?;\n        if !send {", "        if !send {"),
 ]
 
 

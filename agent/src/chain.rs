@@ -5,6 +5,7 @@
 
 use anyhow::{bail, Result};
 use broker::{
+    auction::RELEASE,
     opcode,
     state::{
         Book, Config, Listing, Mandate, Payer, RefBoard, BIDS_SEED, BLOCK_SEED, BOOK_SEED, CONFIG_SEED, CUSTODY_SEED,
@@ -761,29 +762,36 @@ impl Chain {
 
     /// 12 `settle` in the private rollup. The winner's accounts are only
     /// named (read-only): it is paid on mainnet, by `withdraw_listing`.
-    pub fn settle_private(&self, mandate: &Pubkey, listing: &Pubkey, winner: &Pubkey, mint: &Pubkey, nonce: &Nonce, custody: &Nonce) -> Instruction {
+    /// `release` other than 0 is settle's release form: the eatas it names
+    /// (1: the block's, 2: the proceeds', 3: both) of a settled listing sent
+    /// back again, every other account read-only.
+    #[allow(clippy::too_many_arguments)]
+    pub fn settle_private(&self, mandate: &Pubkey, listing: &Pubkey, winner: &Pubkey, mint: &Pubkey, nonce: &Nonce, custody: &Nonce, release: u8) -> Instruction {
         let p = self.private(listing, mint, custody);
+        let own = if release == 0 { w } else { r };
+        let sends = |bit: u8| if release == 0 || release & bit != 0 { w } else { r };
         let mut accounts = vec![
             r(self.config()),
-            w(self.payer()),
+            own(self.payer()),
             r(*mandate),
-            w(*listing),
-            w(p.book),
-            w(p.block_t),
-            w(p.proceeds),
-            w(p.escrow),
+            own(*listing),
+            own(p.book),
+            sends(1)(p.block_t),
+            sends(2)(p.proceeds),
+            own(p.escrow),
             r(ata(winner, mint)),
             r(ata(winner, &self.usdc_mint)),
             r(TOKEN_PROGRAM),
             r(p.seller),
             r(p.keeper),
-            w(self.bids(&p.book, nonce)),
+            own(self.bids(&p.book, nonce)),
             r(espl_program()),
             r(p.block_eata),
             r(p.proceeds_eata),
         ];
         accounts.extend(self.commit_tail());
-        self.ix(vec![opcode::SETTLE], accounts)
+        let data = if release == 0 { vec![opcode::SETTLE] } else { vec![opcode::SETTLE, RELEASE, release] };
+        self.ix(data, accounts)
     }
 
     /// 13 `claim_refund` in the private rollup, paid to the bidder.
@@ -842,16 +850,21 @@ impl Chain {
     /// agent go read-only there: the rollup refuses a writable account it
     /// does not hold that stays unchanged); then the call on mainnet, which
     /// also empties and closes the escrow's eata.
-    pub fn close_book_private(&self, mandate: &Pubkey, listing: &Pubkey, sink: &Pubkey, agent: &Pubkey, in_rollup: bool, custody: &Nonce) -> Instruction {
+    /// `flag`: 0, or in the rollup `RETRY` (the book's commit scheduled
+    /// again) or `RELEASE` (the escrow's eata sent back again, every account
+    /// but the escrow and the commit tail read-only).
+    #[allow(clippy::too_many_arguments)]
+    pub fn close_book_private(&self, mandate: &Pubkey, listing: &Pubkey, sink: &Pubkey, agent: &Pubkey, in_rollup: bool, custody: &Nonce, flag: u8) -> Instruction {
         let book = self.book(listing);
         let keeper = self.custodian(&book, custody);
         let mainnet = if in_rollup { r } else { w };
+        let own = if flag == RELEASE { r } else { w };
         let mut accounts = vec![
             r(self.config()),
-            w(self.payer()),
+            own(self.payer()),
             r(*mandate),
             r(*listing),
-            w(book),
+            own(book),
             w(ata(&keeper, &self.usdc_mint)),
             mainnet(*sink),
             mainnet(*agent),
@@ -865,7 +878,8 @@ impl Chain {
             let (vault, vault_token) = global_vault(&self.usdc_mint);
             accounts.extend([r(espl_program()), r(self.usdc_mint), w(eata(&keeper, &self.usdc_mint)), r(vault), w(vault_token)]);
         }
-        self.ix(vec![opcode::CLOSE_BOOK], accounts)
+        let data = if flag == 0 { vec![opcode::CLOSE_BOOK] } else { vec![opcode::CLOSE_BOOK, flag] };
+        self.ix(data, accounts)
     }
 
     /// 15 `slice_swap` through `swap_program` with the route as given.
@@ -1113,17 +1127,20 @@ mod tests {
                 "openAuctionPrivate" => c.open_auction_private(&a.key("agent"), &a.key("mandate"), &a.key("listing"), a.u64("index") as u8, a.0["crank"].as_bool().unwrap(), &a.nonce("refNonce"), &a.nonce("nonce")),
                 "placeBidPrivate" => c.place_bid_private(&a.key("bidder"), &a.key("listing"), a.u64("px"), a.u64("qty"), &a.nonce("nonce"), &a.nonce("custodyNonce")),
                 "clearPrivate" => c.clear(&a.key("mandate"), &a.key("listing"), Some(&a.nonce("nonce"))),
-                "settlePrivate" => c.settle_private(&a.key("mandate"), &a.key("listing"), &a.key("winner"), &a.key("mint"), &a.nonce("nonce"), &a.nonce("custodyNonce")),
+                "settlePrivate" => c.settle_private(&a.key("mandate"), &a.key("listing"), &a.key("winner"), &a.key("mint"), &a.nonce("nonce"), &a.nonce("custodyNonce"), a.0["release"].as_u64().unwrap_or(0) as u8),
                 "claimRefundPrivate" => c.claim_refund_private(&a.key("listing"), &a.key("bidder"), &a.nonce("nonce"), &a.nonce("custodyNonce")),
                 "withdrawListingPrivate" => c.withdraw_listing_private(&a.key("mandate"), &a.key("listing"), &a.key("mint"), &a.key("agent"), Some(&a.key("winner")), &a.nonce("custodyNonce")),
-                "closeBookPrivate" => c.close_book_private(&a.key("mandate"), &a.key("listing"), &a.key("sink"), &a.key("agent"), !a.0["validator"].is_null(), &a.nonce("custodyNonce")),
+                "closeBookPrivate" => {
+                    let flag = if a.0["release"] == true { RELEASE } else if a.0["retry"] == true { broker::auction::RETRY } else { 0 };
+                    c.close_book_private(&a.key("mandate"), &a.key("listing"), &a.key("sink"), &a.key("agent"), !a.0["validator"].is_null(), &a.nonce("custodyNonce"), flag)
+                }
                 other => panic!("no builder for {other}"),
             };
             assert_eq!(hex(&built.data), ix["data"].as_str().unwrap(), "{name}: data");
             let accounts: Vec<Value> = built.accounts.iter().map(|m| serde_json::json!([b58(&m.pubkey), m.is_signer, m.is_writable])).collect();
             assert_eq!(Value::Array(accounts), ix["accounts"], "{name}: accounts");
         }
-        assert_eq!(recorded.len(), 11);
+        assert_eq!(recorded.len(), 14);
     }
 
     #[test]

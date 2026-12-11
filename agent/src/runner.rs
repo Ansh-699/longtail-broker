@@ -10,7 +10,7 @@
 use std::{sync::Arc, time::Duration};
 
 use anyhow::{anyhow, bail, Result};
-use broker::state::{custody_kind, Book, Listing, Mandate, REF_MAX_AGE};
+use broker::state::{custody_kind, Book, Listing, Mandate, COMMIT_RETRY_SECONDS, REF_MAX_AGE};
 use feed_kit::{
     budget::Poll,
     cache::Cache,
@@ -402,7 +402,7 @@ impl Seller {
             Action::Settle => {
                 let (l_key, l, on_mainnet, _) = on_listing()?;
                 let settle = if private(l) {
-                    c.settle_private(key, l_key, &l.winner, &m.mint, &chain::book_nonce(&self.rollup, c, l_key).await?, &l.custody_nonce)
+                    c.settle_private(key, l_key, &l.winner, &m.mint, &chain::book_nonce(&self.rollup, c, l_key).await?, &l.custody_nonce, 0)
                 } else {
                     c.settle(key, l_key, &l.winner, &m.mint, l.delegated != 0)
                 };
@@ -416,6 +416,25 @@ impl Seller {
             }
             Action::Withdraw => {
                 let (l_key, l, ..) = on_listing()?;
+                if private(l) {
+                    // Settle's three undelegations land in separate Solana
+                    // transactions: an eata still delegated a minute after
+                    // the listing came home did not land, and the withdrawal
+                    // waits for it. Settle's release form sends it again.
+                    let p = c.private(l_key, &m.mint, &l.custody_nonce);
+                    let mut stranded = 0u8;
+                    for (bit, eata) in [(1u8, p.block_eata), (2, p.proceeds_eata)] {
+                        if net::info(&self.l1, &eata).await?.is_some_and(|(owner, _)| owner == *dlp) {
+                            stranded |= bit;
+                        }
+                    }
+                    if stranded != 0 && now.saturating_sub(l.committed_at) >= COMMIT_RETRY_SECONDS {
+                        let nonce = chain::book_nonce(&self.rollup, c, l_key).await?;
+                        let release = c.settle_private(key, l_key, &l.winner, &m.mint, &nonce, &l.custody_nonce, stranded);
+                        let signature = self.submit(&self.rollup, &self.wallet, release).await?;
+                        return Ok(done("release", "Send back again the listing's token accounts whose undelegation did not land", json!({"action": "release", "listing": b58(l_key), "mask": stranded}), vec![], signature));
+                    }
+                }
                 // A private listing's winner is paid here, on mainnet.
                 let withdraw = if private(l) {
                     c.withdraw_listing_private(key, l_key, &m.mint, agent, (l.winner != [0; 32]).then_some(&l.winner), &l.custody_nonce)
@@ -443,7 +462,26 @@ impl Seller {
                 // to the bidder whoever sends them. A sealed book is closed
                 // once its bidders have claimed theirs.
                 let close = if private(l) {
-                    c.close_book_private(key, l_key, &sink, agent, in_rollup, &l.custody_nonce)
+                    // A first call whose commit did not land a minute later
+                    // takes the retry form; an escrow eata still delegated
+                    // a minute after the book came home, the release form.
+                    let book = match self.rollup.account(&c.book(l_key)).await? {
+                        Some(data) => Some(read::<Book>(&data)?),
+                        None => None,
+                    };
+                    let late = |b: &Book| b.released != 0 && now.saturating_sub(b.released_at) >= COMMIT_RETRY_SECONDS;
+                    let escrow_eata = c.private(l_key, &m.mint, &l.custody_nonce).escrow_eata;
+                    let stranded = !in_rollup && net::info(&self.l1, &escrow_eata).await?.is_some_and(|(owner, _)| owner == *dlp);
+                    match book.as_ref() {
+                        Some(b) if in_rollup && b.released != 0 && !late(b) => bail!("the book's commit is on its way to mainnet"),
+                        Some(b) if in_rollup && late(b) => c.close_book_private(key, l_key, &sink, agent, true, &l.custody_nonce, broker::auction::RETRY),
+                        Some(b) if stranded && late(b) => {
+                            let release = c.close_book_private(key, l_key, &sink, agent, true, &l.custody_nonce, broker::auction::RELEASE);
+                            let signature = self.submit(&self.rollup, &self.wallet, release).await?;
+                            return Ok(done("release", "Send the escrow's token account back again: its undelegation did not land", json!({"action": "release", "listing": b58(l_key), "escrow": true}), vec![], signature));
+                        }
+                        _ => c.close_book_private(key, l_key, &sink, agent, in_rollup, &l.custody_nonce, 0),
+                    }
                 } else {
                     for bidder in open_locks(rpc, c, l_key).await.unwrap_or_default() {
                         self.submit(rpc, &self.wallet, c.claim_refund(l_key, &bidder)).await?;

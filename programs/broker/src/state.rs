@@ -331,6 +331,10 @@ pub struct Book {
     /// the auction and is gone before the book is ever committed.
     pub reserve_px: u64,
     pub opened_at: i64,
+    /// When `close_book` last scheduled the commit that hands a delegated
+    /// book back to mainnet: its retry form may schedule it again
+    /// `COMMIT_RETRY_SECONDS` later.
+    pub released_at: i64,
     /// The private rollup's auction nonce, picked by the agent in
     /// `open_auction`: the sealed [`Bids`] account is `["bids", book,
     /// nonce]` and the clearing crank's seed ends with it, so nobody can
@@ -427,7 +431,7 @@ const _: () = {
     assert!(size_of::<Mandate>() == 256);
     assert!(size_of::<Listing>() == 240);
     assert!(size_of::<Entry>() == 96);
-    assert!(size_of::<Book>() == 1680);
+    assert!(size_of::<Book>() == 1688);
     assert!(size_of::<Bids>() == 1592);
     assert!(size_of::<RefSlot>() == 88);
     assert!(size_of::<RefBoard>() == 1424);

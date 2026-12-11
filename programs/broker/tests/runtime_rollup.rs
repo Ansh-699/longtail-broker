@@ -533,6 +533,41 @@ fn a_commit_that_never_landed_can_be_scheduled_again_a_minute_later() {
     assert_err(world.settle(&m, &l), Error::NotCleared);
 }
 
+/// The same for the book: close_book's first call in the rollup schedules
+/// its commit, and its retry form schedules it again a minute after the
+/// last if the book is still in the rollup. Without it every later call took
+/// the path for mainnet and the book stayed in the rollup for good.
+#[test]
+fn a_books_commit_that_never_landed_can_be_scheduled_again_a_minute_later() {
+    let Some((mut world, m, l, bob, _carol, _call)) = settled(Dlp::Mock) else {
+        return;
+    };
+    world.refund(&l, &bob.pubkey()).unwrap();
+    world.close_book(&m, &l).expect("close_book in the rollup");
+    let retry = |world: &World| {
+        let mut accounts = vec![
+            r(config()),
+            w(payer_pda()),
+            r(m),
+            r(l),
+            w(book(&l)),
+            w(escrow(&l)),
+            r(vault(&m, &USDC)),
+            r(world.agent.pubkey()),
+            r(TOKEN_PROGRAM),
+        ];
+        accounts.extend(commit_tail(&VALIDATOR));
+        world.env.ix(vec![CLOSE_BOOK, broker::auction::RETRY], accounts)
+    };
+    world.advance(COMMIT_RETRY_SECONDS - 1);
+    assert_err(world.env.send_payer(retry(&world)), Error::NotCleared);
+    world.advance(1);
+    let meta = world.env.send_payer(retry(&world)).expect("the book's commit, scheduled again");
+    assert_eq!(magic_calls(&meta)[0].undelegated(), [book(&l)]);
+    assert_eq!(world.book_state(&l).released_at, world.now());
+    assert_err(world.env.send_payer(retry(&world)), Error::NotCleared);
+}
+
 #[test]
 fn an_unsold_listing_in_the_rollup_comes_back_the_same_way() {
     let Some((mut world, _owner, m, l)) = in_rollup(Dlp::Mock) else {

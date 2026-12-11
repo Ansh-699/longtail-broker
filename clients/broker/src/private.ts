@@ -41,7 +41,7 @@ import {
   ws,
   type Int,
 } from "rollup-kit-web";
-import { Opcode } from "./constants.ts";
+import { Opcode, RELEASE, RETRY } from "./constants.ts";
 import type { ListBlock } from "./instructions.ts";
 import { bidsPda, bookPda, configPda, listingPda, nonceBytes, payerPda, refPda, vaultPda, type Nonce } from "./pda.ts";
 
@@ -177,8 +177,14 @@ export async function placeBidPrivate(program: Address, a: { bidder: Address; li
  * its two token accounts are named read-only: a winner that took them out of
  * the rollup after bidding cannot hold this up. No action follows: send
  * `withdrawListingPrivate` on mainnet once they are back; it pays the winner.
+ *
+ * Sent again a minute later while the listing is still in the rollup, it
+ * schedules only the listing's commit. With `release` (1: the block's eata,
+ * 2: the proceeds', 3: both) it is the release form: those eatas of a settled
+ * listing are sent back again, for an undelegation that did not land; it reads
+ * the listing only, so every account but those token accounts goes read-only.
  */
-export async function settlePrivate(program: Address, a: { mandate: Address; listing: Address; winner: Address; mint: Address; usdcMint: Address; validator: Address; nonce: Nonce; custodyNonce: Nonce }): Promise<Instruction> {
+export async function settlePrivate(program: Address, a: { mandate: Address; listing: Address; winner: Address; mint: Address; usdcMint: Address; validator: Address; nonce: Nonce; custodyNonce: Nonce; release?: number }): Promise<Instruction> {
   const book = await bookPda(program, a.listing);
   const bids = await bidsPda(program, book, a.nonce);
   const [seller, keeper] = await Promise.all([custodianPda(program, a.listing, a.custodyNonce), custodianPda(program, book, a.custodyNonce)]);
@@ -194,21 +200,24 @@ export async function settlePrivate(program: Address, a: { mandate: Address; lis
     eataPda(seller, a.usdcMint),
     commitTail(a.validator),
   ]);
-  return instruction(program, new Data(Opcode.SETTLE), [
+  const mask = a.release ?? 0;
+  const own = mask ? r : w;
+  const data = mask ? new Data(Opcode.SETTLE).u8(RELEASE).u8(mask) : new Data(Opcode.SETTLE);
+  return instruction(program, data, [
     r(config),
-    w(payer),
+    own(payer),
     r(a.mandate),
-    w(a.listing),
-    w(book),
-    w(blockT),
-    w(proceeds),
-    w(escrow),
+    own(a.listing),
+    own(book),
+    (!mask || mask & 1 ? w : r)(blockT),
+    (!mask || mask & 2 ? w : r)(proceeds),
+    own(escrow),
     r(winnerT),
     r(winnerUsdc),
     r(TOKEN_PROGRAM_ID),
     r(seller),
     r(keeper),
-    w(bids),
+    own(bids),
     r(EPHEMERAL_SPL_PROGRAM_ID),
     r(blockEata),
     r(proceedsEata),
@@ -277,18 +286,25 @@ export async function withdrawListingPrivate(program: Address, a: { mandate: Add
  * escrow (only what a stranger sent it), sweeps the escrow to the sink and
  * closes the eata, the escrow and the book, their rent to the agent.
  *
+ * In the rollup, `retry`: the book's commit scheduled again, a minute after the
+ * last, when it did not land; `release`: the escrow's eata sent back again,
+ * once the book is released, when its own undelegation did not land.
+ *
  * In the rollup the sink and the agent are not used and go read-only: the
  * local rollup refused the call with the sink, a mainnet account it does
  * not hold, writable ("Immutable account ... has been modified").
  */
-export async function closeBookPrivate(program: Address, a: { mandate: Address; listing: Address; usdcMint: Address; sink: Address; agent: Address; validator?: Address | null; custodyNonce: Nonce }): Promise<Instruction> {
+export async function closeBookPrivate(program: Address, a: { mandate: Address; listing: Address; usdcMint: Address; sink: Address; agent: Address; validator?: Address | null; custodyNonce: Nonce; retry?: boolean; release?: boolean }): Promise<Instruction> {
   const book = await bookPda(program, a.listing);
   const keeper = await custodianPda(program, book, a.custodyNonce);
   const [config, payer, escrow] = await Promise.all([configPda(program), payerPda(program), ataPda(keeper, a.usdcMint)]);
   const mainnet = a.validator ? r : w;
-  const accounts = [r(config), w(payer), r(a.mandate), r(a.listing), w(book), w(escrow), mainnet(a.sink), mainnet(a.agent), r(TOKEN_PROGRAM_ID), r(keeper)];
+  // The release form reads the book only: everything but the escrow and the commit tail is read-only.
+  const own = a.release ? r : w;
+  const accounts = [r(config), own(payer), r(a.mandate), r(a.listing), own(book), w(escrow), mainnet(a.sink), mainnet(a.agent), r(TOKEN_PROGRAM_ID), r(keeper)];
   if (a.validator) accounts.push(r(EPHEMERAL_SPL_PROGRAM_ID), r(await eataPda(keeper, a.usdcMint)), ...(await commitTail(a.validator)));
   else accounts.push(r(EPHEMERAL_SPL_PROGRAM_ID), r(a.usdcMint), w(await eataPda(keeper, a.usdcMint)), r(await globalVaultPda(a.usdcMint)), w(await globalVaultTokenPda(a.usdcMint)));
-  return instruction(program, new Data(Opcode.CLOSE_BOOK), accounts);
+  const data = a.release ? new Data(Opcode.CLOSE_BOOK).u8(RELEASE) : a.retry ? new Data(Opcode.CLOSE_BOOK).u8(RETRY) : new Data(Opcode.CLOSE_BOOK);
+  return instruction(program, data, accounts);
 }
 

@@ -343,6 +343,32 @@ fn close_book_ix(world: &World, mandate: &Address, c: &Custody, in_rollup: bool)
     world.env.ix(vec![CLOSE_BOOK], accounts)
 }
 
+/// `settle`'s release form: the settle accounts, all read-only but the
+/// token accounts `mask` sends back again (1: the block's, 2: the
+/// proceeds').
+fn release_listing_ix(world: &World, mandate: &Address, c: &Custody, mask: u8) -> Instruction {
+    let mut ix = settle_ix(world, mandate, c, &SYSTEM);
+    for (index, meta) in ix.accounts.iter_mut().enumerate() {
+        let sent = (index == 5 && mask & 1 != 0) || (index == 6 && mask & 2 != 0) || index >= 17;
+        meta.is_writable = meta.is_writable && sent;
+    }
+    ix.data = vec![SETTLE, broker::auction::RELEASE, mask];
+    ix
+}
+
+/// `close_book`'s call in the rollup with a data byte: its retry form
+/// (`RETRY`) or its release form (`RELEASE`, all read-only but the escrow).
+fn close_book_again_ix(world: &World, mandate: &Address, c: &Custody, flag: u8) -> Instruction {
+    let mut ix = close_book_ix(world, mandate, c, true);
+    if flag == broker::auction::RELEASE {
+        for (index, meta) in ix.accounts.iter_mut().enumerate() {
+            meta.is_writable = meta.is_writable && (index == 5 || index >= 12);
+        }
+    }
+    ix.data = vec![CLOSE_BOOK, flag];
+    ix
+}
+
 /// Rewrites a token account's balance: what the ephemeral token program
 /// would have moved, done by hand because a recorder stands in for it.
 fn set_balance(world: &mut World, account: &Address, amount: u64) {
@@ -1144,35 +1170,85 @@ fn an_unsold_private_listing_comes_home_and_can_be_listed_again() {
     assert_eq!(world.mandate_state(&m).status, mandate_status::LISTED);
 }
 
-/// Round 4's review suspected settle's retry in ephemeral custody. A minute
-/// after a settle whose commit did not land, settle schedules the listing's
-/// commit again, and in the same instruction first sends the custodian's
-/// two `UndelegateEphemeralAta` again: whether the rollup takes those for
-/// eatas whose first undelegation landed decides whether the retry can ever
-/// work (`local-e2e.mjs` measures it).
+/// Round 4's review suspected settle's retry in ephemeral custody, and the
+/// local rollup showed it (11 Dec 2026): settle's three undelegations land
+/// in separate Solana transactions, so the eatas can be home while the
+/// listing's commit is not, and the rollup refuses to undelegate an eata
+/// that is home ("instruction modified data of a read-only account"); the
+/// retry sent both eata undelegations again with the commit (b91bfc1), so
+/// it could never re-commit such a listing. Now the retry schedules only the
+/// listing's commit, and an eata whose own undelegation did not land is sent
+/// again by settle's release form.
 #[test]
-fn settles_retry_sends_the_eata_undelegations_again_with_the_commit() {
+fn settles_retry_schedules_only_the_listings_commit() {
     let mut world = private_world(false).unwrap();
     let (_owner, m, c) = delegated(&mut world);
     let open = open_ix(&world, &m, &c, false);
     send_agent(&mut world, open).unwrap();
     world.env.set_time(world.listing_state(&c.listing).deadline);
     world.clear(&m, &c.listing).unwrap();
-    world.env.send_payer(settle_ix(&world, &m, &c, &SYSTEM)).unwrap();
+    let first = world.env.send_payer(settle_ix(&world, &m, &c, &SYSTEM)).unwrap();
+    assert_eq!(recorded_calls(&first, &ESPL).len(), 2, "the first settle sends both eatas home");
     world.advance(COMMIT_RETRY_SECONDS);
     let meta = world.env.send_payer(settle_ix(&world, &m, &c, &SYSTEM)).expect("the retry");
-    let calls = recorded_calls(&meta, &ESPL);
-    assert_eq!(calls.len(), 2, "both eatas undelegated again");
-    assert!(calls.iter().all(|call| call.data == [spl::EphemeralSplDiscriminator::UndelegateEphemeralAta as u8]));
-    assert_eq!(magic_calls(&meta)[0].undelegated(), [c.listing], "with the listing's commit");
+    assert!(recorded_calls(&meta, &ESPL).is_empty(), "no eata is undelegated again");
+    assert_eq!(magic_calls(&meta)[0].undelegated(), [c.listing], "only the listing's commit");
+    // Unknown data is refused.
+    let mut odd = settle_ix(&world, &m, &c, &SYSTEM);
+    odd.data = vec![SETTLE, 9];
+    assert_err(world.env.send_payer(odd), Error::InvalidParameter);
 }
 
-/// Round 4's review suspected close_book's call in the rollup: it marks the
-/// book released before its commit lands, and every later call takes the
-/// path for Solana, so nothing can schedule that commit again. A second
-/// call in the rollup, however late, is refused and schedules nothing.
+/// settle's release form sends again one or both of a settled listing's
+/// eatas, reading the listing only: it works with the listing still in the
+/// rollup or home again, and changes nothing else.
 #[test]
-fn close_books_call_in_the_rollup_cannot_be_sent_again() {
+fn settles_release_form_sends_a_settled_listings_eatas_back_again() {
+    let mut world = private_world(false).unwrap();
+    let (_owner, m, c) = delegated(&mut world);
+    let open = open_ix(&world, &m, &c, false);
+    send_agent(&mut world, open).unwrap();
+    world.env.set_time(world.listing_state(&c.listing).deadline);
+    world.clear(&m, &c.listing).unwrap();
+    // Not before the listing is settled.
+    assert_err(world.env.send_payer(release_listing_ix(&world, &m, &c, 3)), Error::NotCleared);
+    world.env.send_payer(settle_ix(&world, &m, &c, &SYSTEM)).unwrap();
+    for mask in [0, 4] {
+        assert_err(world.env.send_payer(release_listing_ix(&world, &m, &c, mask)), Error::InvalidParameter);
+    }
+    // Another custodian, or another eata, is refused.
+    let mut wrong = release_listing_ix(&world, &m, &c, 2);
+    wrong.accounts[11] = r(c.keeper);
+    assert_err(world.env.send_payer(wrong), KitError::InvalidAccount);
+    let mut wrong = release_listing_ix(&world, &m, &c, 2);
+    wrong.accounts[16] = r(eata(&c.keeper, &USDC));
+    assert_err(world.env.send_payer(wrong), KitError::InvalidAccount);
+    let commits = world.env.get::<Payer>(&payer_pda()).commits;
+    for (mask, sent) in [(1, vec![(c.block_t, eata(&c.seller, &MINT))]), (2, vec![(c.proceeds, eata(&c.seller, &USDC))]), (3, vec![(c.block_t, eata(&c.seller, &MINT)), (c.proceeds, eata(&c.seller, &USDC))])] {
+        let meta = world.env.send_payer(release_listing_ix(&world, &m, &c, mask)).expect("the release form");
+        let calls = recorded_calls(&meta, &ESPL);
+        let got: Vec<(Address, Address)> = calls.iter().map(|call| (call.accounts[1].address, call.accounts[2].address)).collect();
+        assert_eq!(got, sent, "mask {mask}");
+        assert!(calls.iter().all(|call| call.accounts[0].address == c.seller && call.accounts[0].is_signer));
+        assert!(magic_calls(&meta).is_empty(), "no commit");
+    }
+    assert_eq!(world.env.get::<Payer>(&payer_pda()).commits, commits, "nothing written");
+    // The listing home again: the release form only reads it.
+    world.env.leave_rollup(&[c.listing]);
+    let n = 0u32.to_le_bytes();
+    world.env.mock_undelegate(&c.listing, &[LISTING_SEED, m.as_ref(), &n]).unwrap();
+    world.env.send_payer(release_listing_ix(&world, &m, &c, 2)).expect("with the listing home");
+}
+
+/// Round 4's review suspected close_book's call in the rollup: it marked the
+/// book released before its commit landed, and every later call took the
+/// path for mainnet, so if that commit was dropped the book stayed in the
+/// rollup for good; the local rollup refused a second call (0x6b01,
+/// b418405). Now the retry form schedules the book's commit again a minute
+/// after the last, and only the book's: the escrow's eata lands on its own
+/// and is sent again by the release form.
+#[test]
+fn close_books_retry_form_schedules_the_books_commit_again() {
     let mut world = private_world(false).unwrap();
     let (_owner, m, c) = delegated(&mut world);
     let open = open_ix(&world, &m, &c, false);
@@ -1181,10 +1257,51 @@ fn close_books_call_in_the_rollup_cannot_be_sent_again() {
     world.clear(&m, &c.listing).unwrap();
     world.env.send_payer(settle_ix(&world, &m, &c, &SYSTEM)).unwrap();
     world.env.send_payer(close_book_ix(&world, &m, &c, true)).expect("close_book in the rollup");
-    assert_eq!(world.book_state(&c.listing).released, 1);
-    world.advance(10 * COMMIT_RETRY_SECONDS);
-    assert!(world.env.send_payer(close_book_ix(&world, &m, &c, true)).is_err(), "the book's commit cannot be scheduled again");
-    assert_eq!(world.env.get::<Payer>(&payer_pda()).commits, 2, "settle's and the first close_book's, nothing more");
+    let released_at = world.book_state(&c.listing).released_at;
+    assert_eq!((world.book_state(&c.listing).released, released_at), (1, world.now()));
+    // Without the retry form a second call still takes the path for mainnet.
+    assert!(world.env.send_payer(close_book_ix(&world, &m, &c, true)).is_err());
+    let retry = broker::auction::RETRY;
+    world.advance(COMMIT_RETRY_SECONDS - 1);
+    assert_err(world.env.send_payer(close_book_again_ix(&world, &m, &c, retry)), Error::NotCleared);
+    world.advance(1);
+    let meta = world.env.send_payer(close_book_again_ix(&world, &m, &c, retry)).expect("the book's commit, scheduled again");
+    assert!(recorded_calls(&meta, &ESPL).is_empty(), "the escrow's eata is left alone");
+    assert_eq!(magic_calls(&meta)[0].undelegated(), [c.book]);
+    assert_eq!(world.book_state(&c.listing).released_at, world.now());
+    assert_eq!(world.env.get::<Payer>(&payer_pda()).commits, 3, "settle's, the first close_book's and the retry");
+    assert_err(world.env.send_payer(close_book_again_ix(&world, &m, &c, retry)), Error::NotCleared);
+    let mut odd = close_book_again_ix(&world, &m, &c, retry);
+    odd.data = vec![CLOSE_BOOK, 9];
+    assert_err(world.env.send_payer(odd), Error::InvalidParameter);
+}
+
+/// close_book's release form sends the escrow's eata back again once the
+/// book is released, reading the book only.
+#[test]
+fn close_books_release_form_sends_the_escrow_back_again() {
+    let mut world = private_world(false).unwrap();
+    let (_owner, m, c) = delegated(&mut world);
+    let open = open_ix(&world, &m, &c, false);
+    send_agent(&mut world, open).unwrap();
+    world.env.set_time(world.listing_state(&c.listing).deadline);
+    world.clear(&m, &c.listing).unwrap();
+    world.env.send_payer(settle_ix(&world, &m, &c, &SYSTEM)).unwrap();
+    let release = broker::auction::RELEASE;
+    assert_err(world.env.send_payer(close_book_again_ix(&world, &m, &c, release)), Error::NotCleared);
+    world.env.send_payer(close_book_ix(&world, &m, &c, true)).unwrap();
+    let mut wrong = close_book_again_ix(&world, &m, &c, release);
+    wrong.accounts[9] = r(c.seller);
+    assert_err(world.env.send_payer(wrong), KitError::InvalidAccount);
+    let meta = world.env.send_payer(close_book_again_ix(&world, &m, &c, release)).expect("the release form");
+    let calls = recorded_calls(&meta, &ESPL);
+    assert_eq!(calls.len(), 1);
+    assert_eq!((calls[0].accounts[0].address, calls[0].accounts[1].address, calls[0].accounts[2].address), (c.keeper, c.escrow, eata(&c.keeper, &USDC)));
+    assert!(magic_calls(&meta).is_empty(), "no commit");
+    // The book home again: the release form only reads it.
+    world.env.leave_rollup(&[c.book]);
+    world.env.mock_undelegate(&c.book, &[BOOK_SEED, c.listing.as_ref()]).unwrap();
+    world.env.send_payer(close_book_again_ix(&world, &m, &c, release)).expect("with the book home");
 }
 
 /// `settle` and the first `close_book` have the listing and the book sign the
@@ -1699,6 +1816,10 @@ fn record_private_sale() -> String {
     tape.ix(&world, "settlePrivate", &with(&[("mandate", q(m)), ("listing", q(c.listing)), ("winner", q(carol.pubkey())), ("validator", q(validator)), ("nonce", q(hex(&OPEN_NONCE))), ("custodyNonce", q(hex(&LIST_NONCE)))]));
     let undelegate = |owner: Address, mint: Address| ("undelegateEphemeralAta", vec![("owner", q(owner)), ("mint", q(mint))]);
     tape.espl(&meta, &[undelegate(c.seller, MINT), undelegate(c.seller, USDC)]);
+    // settle's release form, for the proceeds' eata.
+    let meta = world.env.send_payer(release_listing_ix(&world, &m, &c, 2)).unwrap();
+    tape.ix(&world, "settlePrivate", &with(&[("mandate", q(m)), ("listing", q(c.listing)), ("winner", q(SYSTEM)), ("validator", q(validator)), ("nonce", q(hex(&OPEN_NONCE))), ("custodyNonce", q(hex(&LIST_NONCE))), ("release", "2".into())]));
+    tape.espl(&meta, &[undelegate(c.seller, USDC)]);
     world.env.send_payer(refund_ix(&world, &c, &bob.pubkey())).unwrap();
     tape.ix(&world, "claimRefundPrivate", &[("listing", q(c.listing)), ("bidder", q(bob.pubkey())), ("usdcMint", q(USDC)), ("nonce", q(hex(&OPEN_NONCE))), ("custodyNonce", q(hex(&LIST_NONCE)))]);
 
@@ -1728,6 +1849,13 @@ fn record_private_sale() -> String {
     let meta = world.env.send_payer(close_book_ix(&world, &m, &c, true)).unwrap();
     tape.ix(&world, "closeBookPrivate", &close_args(Some(validator)));
     tape.espl(&meta, &[undelegate(c.keeper, USDC)]);
+    // close_book's release form, then its retry form a minute later.
+    let meta = world.env.send_payer(close_book_again_ix(&world, &m, &c, broker::auction::RELEASE)).unwrap();
+    tape.ix(&world, "closeBookPrivate", &[close_args(Some(validator)), vec![("release", "true".into())]].concat());
+    tape.espl(&meta, &[undelegate(c.keeper, USDC)]);
+    world.advance(COMMIT_RETRY_SECONDS);
+    world.env.send_payer(close_book_again_ix(&world, &m, &c, broker::auction::RETRY)).unwrap();
+    tape.ix(&world, "closeBookPrivate", &[close_args(Some(validator)), vec![("retry", "true".into())]].concat());
     world.env.leave_rollup(&[c.book]);
     world.env.mock_undelegate(&c.book, &[BOOK_SEED, c.listing.as_ref()]).unwrap();
     install_eata(&mut world, &c.keeper, &USDC, 0);

@@ -13,6 +13,10 @@ export const REF_MAX_AGE = 120;
 export const MAX_MANDATE_SECONDS = 30 * 24 * 3600;
 export const MAX_AUCTION_SECONDS = 24 * 3600;
 export const COMMIT_RETRY_SECONDS = 60;
+/** `close_book`'s data byte: schedule the book's commit again (`COMMIT_RETRY_SECONDS` after the last). */
+export const RETRY = 1;
+/** `settle`'s and `close_book`'s data byte: send a private listing's eatas back again. */
+export const RELEASE = 2;
 export const MAX_REVEAL_SECONDS = 3600;
 /** Accounts a swap route may carry. */
 export const MAX_ROUTE_ACCOUNTS = 32;
