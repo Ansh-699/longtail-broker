@@ -1144,6 +1144,49 @@ fn an_unsold_private_listing_comes_home_and_can_be_listed_again() {
     assert_eq!(world.mandate_state(&m).status, mandate_status::LISTED);
 }
 
+/// Round 4's review suspected settle's retry in ephemeral custody. A minute
+/// after a settle whose commit did not land, settle schedules the listing's
+/// commit again, and in the same instruction first sends the custodian's
+/// two `UndelegateEphemeralAta` again: whether the rollup takes those for
+/// eatas whose first undelegation landed decides whether the retry can ever
+/// work (`local-e2e.mjs` measures it).
+#[test]
+fn settles_retry_sends_the_eata_undelegations_again_with_the_commit() {
+    let mut world = private_world(false).unwrap();
+    let (_owner, m, c) = delegated(&mut world);
+    let open = open_ix(&world, &m, &c, false);
+    send_agent(&mut world, open).unwrap();
+    world.env.set_time(world.listing_state(&c.listing).deadline);
+    world.clear(&m, &c.listing).unwrap();
+    world.env.send_payer(settle_ix(&world, &m, &c, &SYSTEM)).unwrap();
+    world.advance(COMMIT_RETRY_SECONDS);
+    let meta = world.env.send_payer(settle_ix(&world, &m, &c, &SYSTEM)).expect("the retry");
+    let calls = recorded_calls(&meta, &ESPL);
+    assert_eq!(calls.len(), 2, "both eatas undelegated again");
+    assert!(calls.iter().all(|call| call.data == [spl::EphemeralSplDiscriminator::UndelegateEphemeralAta as u8]));
+    assert_eq!(magic_calls(&meta)[0].undelegated(), [c.listing], "with the listing's commit");
+}
+
+/// Round 4's review suspected close_book's call in the rollup: it marks the
+/// book released before its commit lands, and every later call takes the
+/// path for Solana, so nothing can schedule that commit again. A second
+/// call in the rollup, however late, is refused and schedules nothing.
+#[test]
+fn close_books_call_in_the_rollup_cannot_be_sent_again() {
+    let mut world = private_world(false).unwrap();
+    let (_owner, m, c) = delegated(&mut world);
+    let open = open_ix(&world, &m, &c, false);
+    send_agent(&mut world, open).unwrap();
+    world.env.set_time(world.listing_state(&c.listing).deadline);
+    world.clear(&m, &c.listing).unwrap();
+    world.env.send_payer(settle_ix(&world, &m, &c, &SYSTEM)).unwrap();
+    world.env.send_payer(close_book_ix(&world, &m, &c, true)).expect("close_book in the rollup");
+    assert_eq!(world.book_state(&c.listing).released, 1);
+    world.advance(10 * COMMIT_RETRY_SECONDS);
+    assert!(world.env.send_payer(close_book_ix(&world, &m, &c, true)).is_err(), "the book's commit cannot be scheduled again");
+    assert_eq!(world.env.get::<Payer>(&payer_pda()).commits, 2, "settle's and the first close_book's, nothing more");
+}
+
 /// `settle` and the first `close_book` have the listing and the book sign the
 /// undelegation of their own token accounts, and
 /// anyone may send both. Only the listing's own associated accounts and
