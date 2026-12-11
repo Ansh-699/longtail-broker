@@ -43,7 +43,7 @@ import {
 } from "rollup-kit-web";
 import { Opcode } from "./constants.ts";
 import type { ListBlock } from "./instructions.ts";
-import { bookPda, configPda, listingPda, nonceBytes, payerPda, refPda, vaultPda, type Nonce } from "./pda.ts";
+import { bidsPda, bookPda, configPda, listingPda, nonceBytes, payerPda, refPda, vaultPda, type Nonce } from "./pda.ts";
 
 export const PERMISSION_PROGRAM_ID = address("ACLseoPoyC3cBqoUtkbjZ4aDrkurZW86v19pXz2XQnp1");
 
@@ -137,24 +137,26 @@ export async function delegateListingPrivate(program: Address, a: DelegatePrivat
 }
 
 /**
- * 9 `open_auction` in the private rollup (the agent): seals the book, then
- * sets the reserve. With `crank` it also schedules `clear` at the deadline on
- * Hydra; without, `clear` is sent by hand (it takes no signer). `nonce` is
- * fresh (rollup-kit-web's `newNonce`; `withFreshNonce` retries while the
- * program answers `AddressTaken`) and the book keeps it.
+ * 9 `open_auction` in the private rollup (the agent): makes the listing's
+ * sealed bids (`bidsPda`) and seals them, then sets the reserve there. With
+ * `crank` it also schedules `clear` at the deadline on Hydra; without,
+ * `clear` is sent by hand (it takes no signer). `nonce` is fresh
+ * (rollup-kit-web's `newNonce`; `withFreshNonce` retries while the program
+ * answers `AddressTaken`) and the book keeps it.
  */
 export async function openAuctionPrivate(program: Address, a: { agent: Address; mandate: Address; listing: Address; index: number; crank: boolean; refNonce: Nonce; nonce: Nonce }): Promise<Instruction> {
   const [config, book, board, payer] = await Promise.all([configPda(program), bookPda(program, a.listing), refPda(program, a.refNonce), payerPda(program)]);
-  const accounts = [rs(a.agent), r(config), r(a.mandate), r(a.listing), w(book), r(board), w(payer), w(await permissionPda(book)), w(MAGIC_VAULT_ID), r(MAGIC_PROGRAM_ID), r(PERMISSION_PROGRAM_ID)];
+  const bids = await bidsPda(program, book, a.nonce);
+  const accounts = [rs(a.agent), r(config), r(a.mandate), r(a.listing), w(book), r(board), w(payer), w(bids), w(await permissionPda(bids)), w(MAGIC_VAULT_ID), r(MAGIC_PROGRAM_ID), r(PERMISSION_PROGRAM_ID)];
   if (a.crank) accounts.push(w(await clearCrankPda(program, a.listing, a.nonce)), r(HYDRA_EPHEMERAL_PROGRAM_ID));
   return instruction(program, new Data(Opcode.OPEN_AUCTION).u8(a.index).raw(nonceBytes(a.nonce)), accounts);
 }
 
-/** 10 `place_bid` on a sealed book (the bidder, in the rollup): locks the listing's `bidLock`, which the bid may cost no more than, from the bidder's associated USDC account. */
-export async function placeBidPrivate(program: Address, a: { bidder: Address; listing: Address; usdcMint: Address; px: Int; qty: Int }): Promise<Instruction> {
+/** 10 `place_bid` into the sealed bids at the book's `nonce` (the bidder, in the rollup): locks the listing's `bidLock`, which the bid may cost no more than, from the bidder's associated USDC account. */
+export async function placeBidPrivate(program: Address, a: { bidder: Address; listing: Address; usdcMint: Address; px: Int; qty: Int; nonce: Nonce }): Promise<Instruction> {
   const book = await bookPda(program, a.listing);
-  const [config, source, escrow] = await Promise.all([configPda(program), ataPda(a.bidder, a.usdcMint), custodianPda(program, book).then((keeper) => ataPda(keeper, a.usdcMint))]);
-  return instruction(program, new Data(Opcode.PLACE_BID).u64(a.px).u64(a.qty), [rs(a.bidder), r(config), r(a.listing), w(book), w(source), w(escrow), r(TOKEN_PROGRAM_ID)]);
+  const [config, source, escrow, bids] = await Promise.all([configPda(program), ataPda(a.bidder, a.usdcMint), custodianPda(program, book).then((keeper) => ataPda(keeper, a.usdcMint)), bidsPda(program, book, a.nonce)]);
+  return instruction(program, new Data(Opcode.PLACE_BID).u64(a.px).u64(a.qty), [rs(a.bidder), r(config), r(a.listing), w(book), w(source), w(escrow), r(TOKEN_PROGRAM_ID), w(bids)]);
 }
 
 /**
@@ -165,8 +167,9 @@ export async function placeBidPrivate(program: Address, a: { bidder: Address; li
  * the rollup after bidding cannot hold this up. No action follows: send
  * `withdrawListingPrivate` on mainnet once they are back; it pays the winner.
  */
-export async function settlePrivate(program: Address, a: { mandate: Address; listing: Address; winner: Address; mint: Address; usdcMint: Address; validator: Address }): Promise<Instruction> {
+export async function settlePrivate(program: Address, a: { mandate: Address; listing: Address; winner: Address; mint: Address; usdcMint: Address; validator: Address; nonce: Nonce }): Promise<Instruction> {
   const book = await bookPda(program, a.listing);
+  const bids = await bidsPda(program, book, a.nonce);
   const [seller, keeper] = await Promise.all([custodianPda(program, a.listing), custodianPda(program, book)]);
   const [config, payer, blockT, proceeds, escrow, winnerT, winnerUsdc, blockEata, proceedsEata, tail] = await Promise.all([
     configPda(program),
@@ -194,6 +197,7 @@ export async function settlePrivate(program: Address, a: { mandate: Address; lis
     r(TOKEN_PROGRAM_ID),
     r(seller),
     r(keeper),
+    w(bids),
     r(EPHEMERAL_SPL_PROGRAM_ID),
     r(blockEata),
     r(proceedsEata),
@@ -201,12 +205,12 @@ export async function settlePrivate(program: Address, a: { mandate: Address; lis
   ]);
 }
 
-/** 13 `claim_refund` in the private rollup (anyone; paid to the bidder's associated USDC account, signed by the book's custodian). */
-export async function claimRefundPrivate(program: Address, a: { listing: Address; bidder: Address; usdcMint: Address }): Promise<Instruction> {
+/** 13 `claim_refund` in the private rollup (anyone; paid to the bidder's associated USDC account, signed by the book's custodian), from the sealed bids at the book's `nonce`. */
+export async function claimRefundPrivate(program: Address, a: { listing: Address; bidder: Address; usdcMint: Address; nonce: Nonce }): Promise<Instruction> {
   const book = await bookPda(program, a.listing);
   const keeper = await custodianPda(program, book);
-  const [escrow, destination] = await Promise.all([ataPda(keeper, a.usdcMint), ataPda(a.bidder, a.usdcMint)]);
-  return instruction(program, new Data(Opcode.CLAIM_REFUND).key(a.bidder), [w(book), w(escrow), w(destination), r(TOKEN_PROGRAM_ID), r(keeper)]);
+  const [escrow, destination, bids] = await Promise.all([ataPda(keeper, a.usdcMint), ataPda(a.bidder, a.usdcMint), bidsPda(program, book, a.nonce)]);
+  return instruction(program, new Data(Opcode.CLAIM_REFUND).key(a.bidder), [w(book), w(escrow), w(destination), r(TOKEN_PROGRAM_ID), r(keeper), w(bids)]);
 }
 
 /**

@@ -32,6 +32,8 @@ export const bookPda = (program: Address, listing: Address) => pda(program, ["bo
 export const blockPda = (program: Address, listing: Address) => pda(program, ["block", addressBytes(listing)]);
 /** Where the winner's payment lands (SPL custody). */
 export const proceedsPda = (program: Address, listing: Address) => pda(program, ["proceeds", addressBytes(listing)]);
+/** A private listing's sealed bids: `["bids", book, nonce]`, the nonce kept by the book (`decodeBook(..).nonce`). */
+export const bidsPda = (program: Address, book: Address, nonce: Nonce) => pda(program, ["bids", addressBytes(book), nonceBytes(nonce)]);
 /** Every bid's lock (SPL custody). */
 export const escrowPda = (program: Address, listing: Address) => pda(program, ["escrow", addressBytes(listing)]);
 

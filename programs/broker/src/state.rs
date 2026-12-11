@@ -59,6 +59,8 @@ pub const REF_SEED: &[u8] = b"ref";
 /// `["custody", listing]` and `["custody", book]`: who owns a private
 /// listing's token accounts (`sealed::custodian`).
 pub const CUSTODY_SEED: &[u8] = b"custody";
+/// `["bids", book, nonce]`: a private listing's sealed bids ([`Bids`]).
+pub const BIDS_SEED: &[u8] = b"bids";
 
 /// `Mandate.status`.
 pub mod mandate_status {
@@ -308,8 +310,10 @@ pub struct Book {
     pub delegated: u8,
     /// 1 once `close_book` scheduled the commit that brings it back.
     pub released: u8,
-    /// 1 once `open_auction` sealed it in the private rollup. A listing in
-    /// ephemeral custody takes no bid before that (`Listing::needs_seal`).
+    /// 1 once `open_auction` made the listing's sealed [`Bids`] account in
+    /// the private rollup: its bids and reserve are there, not here. A
+    /// listing in ephemeral custody takes no bid before that
+    /// (`Listing::needs_seal`).
     pub sealed: u8,
     pub _pad: [u8; 1],
     pub listing: [u8; 32],
@@ -324,19 +328,39 @@ pub struct Book {
     pub reserve_px: u64,
     pub opened_at: i64,
     /// The private rollup's auction nonce, picked by the agent in
-    /// `open_auction`: the clearing crank's seed ends with it, so nobody
-    /// can know the crank's address before it exists. Zero before then.
+    /// `open_auction`: the sealed [`Bids`] account is `["bids", book,
+    /// nonce]` and the clearing crank's seed ends with it, so nobody can
+    /// know their addresses before they exist. Zero before then.
     pub nonce: [u8; 8],
     pub entries: [Entry; MAX_BIDS],
 }
 
-impl Book {
-    pub fn find(&self, bidder: &[u8; 32]) -> Option<usize> {
-        if *bidder == [0; 32] {
-            return None;
-        }
-        self.entries.iter().position(|e| e.bidder == *bidder)
+/// The entry of `bidder` among `entries`.
+pub fn find(entries: &[Entry], bidder: &[u8; 32]) -> Option<usize> {
+    if *bidder == [0; 32] {
+        return None;
     }
+    entries.iter().position(|e| e.bidder == *bidder)
+}
+
+/// A private listing's bids and reserve: an ephemeral account at `["bids",
+/// book, nonce]` (the nonce kept by the book), which `open_auction` makes
+/// and seals (a private permission with no members, so only this program
+/// reads it) in one instruction. Its address, and so its permission's, is
+/// unknown until then, so nobody can block either by funding the address on
+/// Solana first; the delegated book's own permission could be blocked that
+/// way, its address following from the book's. It never reaches mainnet.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Bids {
+    pub disc: [u8; 8],
+    pub version: u8,
+    pub bump: u8,
+    pub _pad: [u8; 6],
+    pub book: [u8; 32],
+    /// As `Book.reserve_px`.
+    pub reserve_px: u64,
+    pub entries: [Entry; MAX_BIDS],
 }
 
 /// One token of the reference board.
@@ -383,6 +407,9 @@ unsafe impl Layout for Listing {
 unsafe impl Layout for Book {
     const DISC: [u8; 8] = *b"BRKBOOK_";
 }
+unsafe impl Layout for Bids {
+    const DISC: [u8; 8] = *b"BRKBIDS_";
+}
 unsafe impl Layout for RefBoard {
     const DISC: [u8; 8] = *b"BRKREFBD";
 }
@@ -394,6 +421,7 @@ const _: () = {
     assert!(size_of::<Listing>() == 232);
     assert!(size_of::<Entry>() == 96);
     assert!(size_of::<Book>() == 1672);
+    assert!(size_of::<Bids>() == 1592);
     assert!(size_of::<RefSlot>() == 88);
     assert!(size_of::<RefBoard>() == 1424);
 };
@@ -452,6 +480,26 @@ pub fn load_listing_mut<'a>(view: &'a AccountView, program_id: &Address) -> Load
 pub fn load_book_mut<'a>(view: &'a AccountView, program_id: &Address) -> LoadedMut<'a, Book> {
     let listing = cast::<Book>(bytes(view))?.listing;
     load_mut::<Book, 2>(view, &[BOOK_SEED, &listing], program_id)
+}
+
+/// The bids and the reserve of `book`: its own `entries` and `reserve_px`,
+/// or once `open_auction` sealed them (`sealed`, the private rollup) those of
+/// its [`Bids`] account at `["bids", book, nonce]`, which `bids` must be.
+pub fn ledger<'a>(
+    program_id: &Address,
+    book: &AccountView,
+    sealed: u8,
+    nonce: &[u8; 8],
+    entries: &'a mut [Entry; MAX_BIDS],
+    reserve_px: &'a mut u64,
+    bids: Option<&'a AccountView>,
+) -> Result<(&'a mut [Entry; MAX_BIDS], &'a mut u64), ProgramError> {
+    if sealed == 0 {
+        return Ok((entries, reserve_px));
+    }
+    let view = bids.ok_or(ProgramError::NotEnoughAccountKeys)?;
+    let state = load_mut::<Bids, 3>(view, &[BIDS_SEED, book.address().as_ref(), nonce], program_id)?;
+    Ok((&mut state.entries, &mut state.reserve_px))
 }
 
 /// The reference board at the nonce the payer keeps (`Payer.ref_nonce`).

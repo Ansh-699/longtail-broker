@@ -364,30 +364,46 @@ if (o.send) {
 }
 
 // --- 6. the refusal: no bid before the book is sealed -----------------------------------
-const bid = (b, px, qty) => P(broker.placeBidPrivate, { bidder: b.address, listing: p.listing, usdcMint: U, px, qty });
+// The auction's nonce: the book keeps it from open_auction on, and the sealed
+// bids are at ["bids", book, nonce]; zeros before (no bids account yet).
+let auctionNonce = "0000000000000000";
+const bid = (b, px, qty) => P(broker.placeBidPrivate, { bidder: b.address, listing: p.listing, usdcMint: U, px, qty, nonce: auctionNonce });
 await refused("a bid before open_auction (the book is not sealed) is refused", async () => inRollup("place_bid before the seal", [await bid(bob, 1_100_000n, 300n * TOKEN)], bob), NOT_SEALED);
 
-// --- 7. open: seal, then the reserve ------------------------------------------------------
+// --- 7. open: the sealed bids made and sealed, then the reserve ------------------------------
 const payerBeforeOpen = o.send ? await lamportsOf(er, payer) : 0n;
-// A fresh auction nonce, which the book keeps: the crank's seed ends with it.
-const opened = await withFreshNonce(async (nonce) => inRollup(`post_ref and open_auction${crank ? " with the clearing crank" : ""}`, [await post(), await P(broker.openAuctionPrivate, { agent: agent.address, mandate, listing: p.listing, index: 0, crank, refNonce, nonce })], agent, [admin]));
+// A fresh auction nonce, which the book keeps: the sealed bids' address ends
+// with it and so does the crank's seed. One someone funded is refused
+// (AddressTaken) and the next is tried.
+const opened = await withFreshNonce(async (nonce) => {
+  const sent = await inRollup(`post_ref and open_auction${crank ? " with the clearing crank" : ""}`, [await post(), await P(broker.openAuctionPrivate, { agent: agent.address, mandate, listing: p.listing, index: 0, crank, refNonce, nonce })], agent, [admin]);
+  auctionNonce = Buffer.from(nonce).toString("hex");
+  return sent;
+});
+const bids = await broker.bidsPda(program, p.book, auctionNonce);
 if (o.send) {
-  const permission = await accountBytes(er, await broker.permissionPda(p.book));
-  check("the book's permission exists in the rollup", permission?.owner === broker.PERMISSION_PROGRAM_ID);
-  const auctionNonce = (await decoded(er, p.book, broker.decodeBook))?.nonce ?? "";
+  check("the book keeps the auction's nonce", (await decoded(er, p.book, broker.decodeBook))?.nonce === auctionNonce);
+  const made = await accountBytes(er, bids);
+  check("the sealed bids exist in the rollup only", made?.owner === program && (await accountBytes(l1, bids)) === null);
+  const permission = await accountBytes(er, await broker.permissionPda(bids));
+  check("the sealed bids' permission exists in the rollup", permission?.owner === broker.PERMISSION_PROGRAM_ID);
+  check("the book has no permission: nothing in it is secret", (await accountBytes(er, await broker.permissionPda(p.book))) === null);
   const crankAccount = crank ? await accountBytes(er, await broker.clearCrankPda(program, p.listing, auctionNonce)) : null;
   if (crank) check("the clearing crank exists in the rollup, owned by Hydra", crankAccount?.owner === HYDRA_EPHEMERAL_PROGRAM_ID);
   measure(
     "open_auction's ephemeral rent, paid by the program's payer",
-    `${payerBeforeOpen - (await lamportsOf(er, payer))} lamports (permission ${permission?.data.length} bytes, ${permission?.lamports} lamports${crankAccount ? `; crank ${crankAccount.data.length} bytes, ${crankAccount.lamports} lamports` : ""})`,
+    `${payerBeforeOpen - (await lamportsOf(er, payer))} lamports (sealed bids ${made?.data.length} bytes, ${made?.lamports} lamports; permission ${permission?.data.length} bytes, ${permission?.lamports} lamports${crankAccount ? `; crank ${crankAccount.data.length} bytes, ${crankAccount.lamports} lamports` : ""})`,
   );
   measure("post_ref and open_auction, compute units", await unitsOf(opened));
-  const book = await decoded(er, p.book, broker.decodeBook);
-  check("sealed, with a reserve (read on the rollup's own port)", book?.sealed === 1 && book?.reservePx > 0n, `reserve ${book?.reservePx}`);
+  const sealed = await decoded(er, bids, broker.decodeBids);
+  check("the reserve is in the sealed bids (read on the rollup's own port)", (await decoded(er, p.book, broker.decodeBook))?.sealed === 1 && sealed?.reservePx > 0n, `reserve ${sealed?.reservePx}`);
   for (const [who, token] of [["an outsider", tokens[outsider.address]], ["the agent that opened it", tokens[agent.address]], ["a caller with no token", null]]) {
-    const read = await readAs(p.book, token);
-    check(`${who} cannot read the book (reserve and bids)`, !read.data, shown(read));
+    const read = await readAs(bids, token);
+    check(`${who} cannot read the sealed bids (reserve and bids)`, !read.data, shown(read));
   }
+  const open = await readAs(p.book, tokens[outsider.address]);
+  const shownBook = open.data ? safely(() => broker.decodeBook(open.data)) : null;
+  check("an outsider reads the book, which holds no reserve and no bid", shownBook?.reservePx === 0n && shownBook?.entries.length === 0, shown(open));
 }
 
 // --- 8. sealed bids ---------------------------------------------------------------------------
@@ -395,9 +411,10 @@ await inRollup("place_bid: bob, 300 at 1.10", [await bid(bob, 1_100_000n, 300n *
 const carolBid = await inRollup("place_bid: carol, 400 at 1.20", [await bid(carol, 1_200_000n, BLOCK)], carol);
 if (o.send) {
   const book = await decoded(er, p.book, broker.decodeBook);
-  check("two bids in the book (rollup's own port)", book?.count === 2, `count ${book?.count}`);
+  const sealed = await decoded(er, bids, broker.decodeBids);
+  check("two bids in the sealed bids (rollup's own port), the book counting them", book?.count === 2 && sealed?.entries.length === 2 && book?.entries.length === 0, `count ${book?.count}`);
   for (const [who, token] of [["bob, another bidder", tokens[bob.address]], ["an outsider", tokens[outsider.address]]]) {
-    const read = await readAs(p.book, token);
+    const read = await readAs(bids, token);
     check(`${who} cannot read the bids`, !read.data, shown(read));
     const tx = await door("getTransaction", [carolBid.signature, { encoding: "json", maxSupportedTransactionVersion: 0 }], token);
     const instructions = tx.result?.transaction?.message?.instructions ?? [];
@@ -452,10 +469,10 @@ if (o.has("stranger-permission")) {
     };
     check("the door no longer shows the escrow's 2 x 640 to an outsider", await until(async () => (await seen()) !== 2n * LOCK, 30_000), String(await seen()));
     while (now() <= deadline + 1n) await wait(1000);
-    const cleared = await attempt(async () => inRollup("clear, by an outsider", [await P(broker.clear, { mandate, listing: p.listing })], outsider));
+    const cleared = await attempt(async () => inRollup("clear, by an outsider", [await P(broker.clear, { mandate, listing: p.listing, nonce: auctionNonce })], outsider));
     check("clear goes through the door (it does not touch the escrow)", cleared === "accepted", cleared);
-    const refund = async () => [await P(broker.claimRefundPrivate, { listing: p.listing, bidder: bob.address, usdcMint: U })];
-    const settle = async () => [await P(broker.settlePrivate, { mandate, listing: p.listing, winner: carol.address, mint: T, usdcMint: U, validator })];
+    const refund = async () => [await P(broker.claimRefundPrivate, { listing: p.listing, bidder: bob.address, usdcMint: U, nonce: auctionNonce })];
+    const settle = async () => [await P(broker.settlePrivate, { mandate, listing: p.listing, winner: carol.address, mint: T, usdcMint: U, validator, nonce: auctionNonce })];
     const doorRefund = await attempt(async () => inRollup("claim_refund for bob through the door", await refund(), outsider));
     check("the door refuses bob's refund: his 640 are held", doorRefund.includes("403"), doorRefund);
     const doorSettle = await attempt(async () => inRollup("settle through the door", await settle(), outsider));
@@ -495,19 +512,19 @@ if (o.send) {
     if (cleared) measure("the crank's clear", `seen ${(Date.now() / 1000 - Number(deadline)).toFixed(2)} s after the deadline ${new Date(Number(deadline) * 1000).toISOString()} (scheduled for 1 s after it)`);
   }
   while (now() <= deadline + 1n) await wait(1000);
-  if (!cleared) await inRollup("clear, by an outsider (it takes no signer)", [await P(broker.clear, { mandate, listing: p.listing })], outsider);
+  if (!cleared) await inRollup("clear, by an outsider (it takes no signer)", [await P(broker.clear, { mandate, listing: p.listing, nonce: auctionNonce })], outsider);
   const l = await listingState(er);
   check("carol won 400 at 1.20", l?.status === broker.ListingStatus.Cleared && l?.winner === carol.address && l?.clearPx === 1_200_000n && l?.clearQty === BLOCK);
-  check("the reserve is gone from the book", (await decoded(er, p.book, broker.decodeBook))?.reservePx === 0n);
+  check("the reserve is gone from the sealed bids", (await decoded(er, bids, broker.decodeBids))?.reservePx === 0n);
 } else {
-  await inRollup("clear", [await P(broker.clear, { mandate, listing: p.listing })], outsider);
+  await inRollup("clear", [await P(broker.clear, { mandate, listing: p.listing, nonce: auctionNonce })], outsider);
 }
 
 // --- 10. settlement in the rollup, the listing back on L1 ---------------------------------------------
 const payerBeforeSettle = o.send ? await lamportsOf(er, payer) : 0n;
 const settledAt = Date.now();
-const settled = await inRollup("settle, by an outsider, the winner out of the rollup", [await P(broker.settlePrivate, { mandate, listing: p.listing, winner: carol.address, mint: T, usdcMint: U, validator })], outsider);
-await inRollup("claim_refund for bob, by an outsider (paid to bob)", [await P(broker.claimRefundPrivate, { listing: p.listing, bidder: bob.address, usdcMint: U })], outsider);
+const settled = await inRollup("settle, by an outsider, the winner out of the rollup", [await P(broker.settlePrivate, { mandate, listing: p.listing, winner: carol.address, mint: T, usdcMint: U, validator, nonce: auctionNonce })], outsider);
+await inRollup("claim_refund for bob, by an outsider (paid to bob)", [await P(broker.claimRefundPrivate, { listing: p.listing, bidder: bob.address, usdcMint: U, nonce: auctionNonce })], outsider);
 if (o.send) {
   check("in the rollup bob has every dollar back", (await balance(er, await ataPda(bob.address, U))) === 1_000n * USD);
   const back = await until(async () => (await owner(l1, p.listing)) === program && (await listingState(l1))?.status === broker.ListingStatus.Settled);

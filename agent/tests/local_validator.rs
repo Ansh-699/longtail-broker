@@ -94,7 +94,7 @@ async fn the_agent_reads_and_writes_a_real_ledger() {
     assert_eq!((after.qty_sold, after.proceeds), (450 * TOKEN, 525 * USD), "nothing was counted twice");
 
     // A refusal comes back as an error that names the transaction.
-    let late = chain.clear(mandate_key, listing_key);
+    let late = chain.clear(mandate_key, listing_key, None);
     let wire = wallet.sign(&program, &[late], &rpc.latest_blockhash().await.unwrap()).await.unwrap();
     let refused = net::send(&rpc, &wire).await.unwrap_err().to_string();
     assert!(refused.contains("failed"), "{refused}");

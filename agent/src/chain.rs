@@ -7,7 +7,7 @@ use anyhow::{bail, Result};
 use broker::{
     opcode,
     state::{
-        Book, Config, Listing, Mandate, Payer, RefBoard, BLOCK_SEED, BOOK_SEED, CONFIG_SEED, CUSTODY_SEED,
+        Book, Config, Listing, Mandate, Payer, RefBoard, BIDS_SEED, BLOCK_SEED, BOOK_SEED, CONFIG_SEED, CUSTODY_SEED,
         ESCROW_SEED, LISTING_SEED, MANDATE_SEED, PAYER_SEED, PROCEEDS_SEED, REF_SEED, VAULT_SEED,
     },
     token::ATA_PROGRAM_ID,
@@ -41,6 +41,16 @@ pub async fn ref_board(rpc: &feed_kit::rpc::Rpc, chain: &Chain) -> Result<(Nonce
     }
     let board = rpc.account(&chain.ref_board(&nonce)).await?;
     Ok((nonce, board.map(|data| read::<RefBoard>(&data)).transpose()?))
+}
+
+/// A private listing's auction nonce, which its book keeps (the book is
+/// readable: the bids are sealed in their own account); zeros before the
+/// auction opened.
+pub async fn book_nonce(rpc: &feed_kit::rpc::Rpc, chain: &Chain, listing: &Pubkey) -> Result<Nonce> {
+    let Some(data) = rpc.account(&chain.book(listing)).await? else {
+        bail!("no book for the listing");
+    };
+    Ok(read::<Book>(&data)?.nonce)
 }
 
 /// A fresh nonce: 8 random bytes, never all zeros (zeros mean "none yet").
@@ -208,6 +218,11 @@ impl Chain {
     }
     pub fn payer(&self) -> Pubkey {
         self.pda(&[PAYER_SEED])
+    }
+    /// A private listing's sealed bids: `["bids", book, nonce]`, the nonce
+    /// kept by the book.
+    pub fn bids(&self, book: &Pubkey, nonce: &Nonce) -> Pubkey {
+        self.pda(&[BIDS_SEED, book, nonce])
     }
     /// The reference board at the payer's nonce (`Payer.ref_nonce`).
     pub fn ref_board(&self, nonce: &Nonce) -> Pubkey {
@@ -496,11 +511,15 @@ impl Chain {
     }
 
     /// 11 `clear`.
-    pub fn clear(&self, mandate: &Pubkey, listing: &Pubkey) -> Instruction {
-        self.ix(
-            vec![opcode::CLEAR],
-            vec![r(*mandate), w(*listing), w(self.book(listing))],
-        )
+    /// 11 `clear`; `nonce` is a private listing's auction nonce once it
+    /// opened, for its sealed bids.
+    pub fn clear(&self, mandate: &Pubkey, listing: &Pubkey, nonce: Option<&Nonce>) -> Instruction {
+        let book = self.book(listing);
+        let mut accounts = vec![r(*mandate), w(*listing), w(book)];
+        if let Some(nonce) = nonce.filter(|nonce| **nonce != [0; 8]) {
+            accounts.push(w(self.bids(&book, nonce)));
+        }
+        self.ix(vec![opcode::CLEAR], accounts)
     }
 
     /// 12 `settle`; `delegated` is the listing's flag and adds the commit
@@ -678,6 +697,7 @@ impl Chain {
     #[allow(clippy::too_many_arguments)]
     pub fn open_auction_private(&self, agent: &Pubkey, mandate: &Pubkey, listing: &Pubkey, index: u8, crank: bool, ref_nonce: &Nonce, nonce: &Nonce) -> Instruction {
         let book = self.book(listing);
+        let bids = self.bids(&book, nonce);
         let mut accounts = vec![
             rs(*agent),
             r(self.config()),
@@ -686,7 +706,8 @@ impl Chain {
             w(book),
             r(self.ref_board(ref_nonce)),
             w(self.payer()),
-            w(find_program_address(&[b"permission:", &book], &permission_program())),
+            w(bids),
+            w(find_program_address(&[b"permission:", &bids], &permission_program())),
             w(EPHEMERAL_VAULT_ID.to_bytes()),
             r(MAGIC_PROGRAM_ID.to_bytes()),
             r(permission_program()),
@@ -709,7 +730,7 @@ impl Chain {
     }
 
     /// 10 `place_bid` on a sealed book, from the bidder's dollars in the rollup.
-    pub fn place_bid_private(&self, bidder: &Pubkey, listing: &Pubkey, px: u64, qty: u64) -> Instruction {
+    pub fn place_bid_private(&self, bidder: &Pubkey, listing: &Pubkey, px: u64, qty: u64, nonce: &Nonce) -> Instruction {
         let book = self.book(listing);
         let mut data = vec![opcode::PLACE_BID];
         data.extend_from_slice(&px.to_le_bytes());
@@ -724,13 +745,14 @@ impl Chain {
                 w(ata(bidder, &self.usdc_mint)),
                 w(ata(&self.custodian(&book), &self.usdc_mint)),
                 r(TOKEN_PROGRAM),
+                w(self.bids(&book, nonce)),
             ],
         )
     }
 
     /// 12 `settle` in the private rollup. The winner's accounts are only
     /// named (read-only): it is paid on mainnet, by `withdraw_listing`.
-    pub fn settle_private(&self, mandate: &Pubkey, listing: &Pubkey, winner: &Pubkey, mint: &Pubkey) -> Instruction {
+    pub fn settle_private(&self, mandate: &Pubkey, listing: &Pubkey, winner: &Pubkey, mint: &Pubkey, nonce: &Nonce) -> Instruction {
         let p = self.private(listing, mint);
         let mut accounts = vec![
             r(self.config()),
@@ -746,6 +768,7 @@ impl Chain {
             r(TOKEN_PROGRAM),
             r(p.seller),
             r(p.keeper),
+            w(self.bids(&p.book, nonce)),
             r(espl_program()),
             r(p.block_eata),
             r(p.proceeds_eata),
@@ -755,7 +778,7 @@ impl Chain {
     }
 
     /// 13 `claim_refund` in the private rollup, paid to the bidder.
-    pub fn claim_refund_private(&self, listing: &Pubkey, bidder: &Pubkey) -> Instruction {
+    pub fn claim_refund_private(&self, listing: &Pubkey, bidder: &Pubkey, nonce: &Nonce) -> Instruction {
         let book = self.book(listing);
         let keeper = self.custodian(&book);
         let mut data = vec![opcode::CLAIM_REFUND];
@@ -768,6 +791,7 @@ impl Chain {
                 w(ata(bidder, &self.usdc_mint)),
                 r(TOKEN_PROGRAM),
                 r(keeper),
+                w(self.bids(&book, nonce)),
             ],
         )
     }
@@ -991,7 +1015,7 @@ mod tests {
                 local.place_sealed_bid(&bidder, &listing, &hash, a.u64("locked"))
             }
             "revealBid" => local.reveal_bid(&a.key("listing"), &a.key("bidder"), a.u64("px"), a.u64("qty"), &a.bytes32("salt")),
-            "clear" => rollup.clear(&a.key("mandate"), &a.key("listing")),
+            "clear" => rollup.clear(&a.key("mandate"), &a.key("listing"), None),
             "settle" => rollup.settle(&a.key("mandate"), &a.key("listing"), &a.key("winner"), &a.key("mint"), true),
             "settleLocal" => local.settle(&a.key("mandate"), &a.key("listing"), &a.key("winner"), &a.key("mint"), false),
             "claimRefund" => rollup.claim_refund(&a.key("listing"), &a.key("bidder")),
@@ -1077,9 +1101,10 @@ mod tests {
                     c.delegate_listing_private(&a.key("agent"), &mandate, &c.listing(&mandate, a.u64("n") as u32), &a.key("mint"))
                 }
                 "openAuctionPrivate" => c.open_auction_private(&a.key("agent"), &a.key("mandate"), &a.key("listing"), a.u64("index") as u8, a.0["crank"].as_bool().unwrap(), &a.nonce("refNonce"), &a.nonce("nonce")),
-                "placeBidPrivate" => c.place_bid_private(&a.key("bidder"), &a.key("listing"), a.u64("px"), a.u64("qty")),
-                "settlePrivate" => c.settle_private(&a.key("mandate"), &a.key("listing"), &a.key("winner"), &a.key("mint")),
-                "claimRefundPrivate" => c.claim_refund_private(&a.key("listing"), &a.key("bidder")),
+                "placeBidPrivate" => c.place_bid_private(&a.key("bidder"), &a.key("listing"), a.u64("px"), a.u64("qty"), &a.nonce("nonce")),
+                "clearPrivate" => c.clear(&a.key("mandate"), &a.key("listing"), Some(&a.nonce("nonce"))),
+                "settlePrivate" => c.settle_private(&a.key("mandate"), &a.key("listing"), &a.key("winner"), &a.key("mint"), &a.nonce("nonce")),
+                "claimRefundPrivate" => c.claim_refund_private(&a.key("listing"), &a.key("bidder"), &a.nonce("nonce")),
                 "withdrawListingPrivate" => c.withdraw_listing_private(&a.key("mandate"), &a.key("listing"), &a.key("mint"), &a.key("agent"), Some(&a.key("winner"))),
                 "closeBookPrivate" => c.close_book_private(&a.key("mandate"), &a.key("listing"), &a.key("sink"), &a.key("agent"), !a.0["validator"].is_null()),
                 other => panic!("no builder for {other}"),
@@ -1088,7 +1113,7 @@ mod tests {
             let accounts: Vec<Value> = built.accounts.iter().map(|m| serde_json::json!([b58(&m.pubkey), m.is_signer, m.is_writable])).collect();
             assert_eq!(Value::Array(accounts), ix["accounts"], "{name}: accounts");
         }
-        assert_eq!(recorded.len(), 10);
+        assert_eq!(recorded.len(), 11);
     }
 
     #[test]

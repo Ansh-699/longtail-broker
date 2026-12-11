@@ -391,13 +391,19 @@ impl Seller {
                 done("open", "Open the auction; the program sets the reserve to the higher of the owner's minimum and the dump price", json!({"action": "open", "listing": b58(l_key)}), facts, signature)
             }
             Action::Clear => {
-                let (l_key, _, on_mainnet, _) = on_listing()?;
-                let signature = self.submit(venue(*on_mainnet), &self.wallet, c.clear(key, l_key)).await?;
+                let (l_key, l, on_mainnet, _) = on_listing()?;
+                // A private listing's sealed bids, at the nonce its book keeps.
+                let nonce = if private(l) { Some(chain::book_nonce(&self.rollup, c, l_key).await?) } else { None };
+                let signature = self.submit(venue(*on_mainnet), &self.wallet, c.clear(key, l_key, nonce.as_ref())).await?;
                 done("clear", "Clear the auction: the highest bid at or above the reserve wins", json!({"action": "clear", "listing": b58(l_key)}), vec![], signature)
             }
             Action::Settle => {
                 let (l_key, l, on_mainnet, _) = on_listing()?;
-                let settle = if private(l) { c.settle_private(key, l_key, &l.winner, &m.mint) } else { c.settle(key, l_key, &l.winner, &m.mint, l.delegated != 0) };
+                let settle = if private(l) {
+                    c.settle_private(key, l_key, &l.winner, &m.mint, &chain::book_nonce(&self.rollup, c, l_key).await?)
+                } else {
+                    c.settle(key, l_key, &l.winner, &m.mint, l.delegated != 0)
+                };
                 let signature = self.submit(venue(*on_mainnet), &self.wallet, settle).await?;
                 let rule = if private(l) {
                     "Settle: the winner's lock pays for the block and the listing goes back to mainnet, where the winner is paid"

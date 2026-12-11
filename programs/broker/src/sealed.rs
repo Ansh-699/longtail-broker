@@ -64,7 +64,7 @@ use pinocchio::{
     AccountView, Address, ProgramResult,
 };
 use rollup_kit::{
-    account::bytes,
+    account::{bytes, bytes_mut, init_header, Layout},
     magicblock::{self, DelegationTail},
     per::{acl, crank, spl},
     seeds, Error as KitError,
@@ -78,9 +78,10 @@ pub const SLOTS_PER_SECOND: u64 = 20;
 /// the rollup's clock and its slots disagree about when the deadline is.
 pub const CLEAR_ATTEMPTS: u64 = 5;
 pub const CLEAR_RETRY_SLOTS: u64 = 2 * SLOTS_PER_SECOND;
-/// Lamports of ephemeral rent the payer needs for one auction: the book's
-/// permission and its crank.
-pub const AUCTION_RENT: u64 = magicblock::ephemeral_rent(acl::EphemeralPermission::size_of(0))
+/// Lamports of ephemeral rent the payer needs for one auction: the sealed
+/// bids, their permission and the crank.
+pub const AUCTION_RENT: u64 = magicblock::ephemeral_rent(Bids::LEN)
+    + magicblock::ephemeral_rent(acl::EphemeralPermission::size_of(0))
     + magicblock::ephemeral_rent(crank::SCHEDULE_DATA_MAX);
 
 /// The PDA that owns a private listing's token accounts: `of` is the
@@ -272,59 +273,81 @@ pub fn delegate_custody<'a>(
 }
 
 /// `open_auction` in the private rollup. After the fixed accounts (the
-/// payer among them, writable here): `[permission (w), magic_vault (w),
-/// magic_program, permission_program]`, then optionally `[crank (w),
-/// hydra_program]`.
+/// payer among them, writable here): `[bids (w), permission (w),
+/// magic_vault (w), magic_program, permission_program]`, then optionally
+/// `[crank (w), hydra_program]`.
 ///
-/// Seals the book (a private permission with no members, so only this
-/// program reads it), paid by the program's payer. With the two crank
-/// accounts it also schedules `clear` from `clear_at` on a Hydra crank,
-/// which the payer pays for too (`AUCTION_RENT` covers both). Without them
-/// nothing is scheduled: `clear` takes no signer, so the agent, or anyone,
-/// sends it after the deadline instead. The crank only saves that call.
+/// Makes the listing's sealed bids: an ephemeral account at `["bids", book,
+/// nonce]` that the program's payer sponsors, sealed in the same
+/// instruction (a private permission with no members, so only this program
+/// reads it), holding the `reserve`. With the two crank accounts it also
+/// schedules `clear` from `clear_at` on a Hydra crank, which the payer pays
+/// for too (`AUCTION_RENT` covers all three). Without them nothing is
+/// scheduled: `clear` takes no signer, so the agent, or anyone, sends it
+/// after the deadline instead. The crank only saves that call.
 ///
-/// The crank's seed is the listing's address with `nonce` in its last 8
-/// bytes (`crank::nonce_seed`), so nobody can know the crank's address
-/// before this runs: with the listing's address alone anyone could fund it
-/// on Solana first and Hydra would never make it. One someone did fund is
-/// refused (`AddressTaken`): the agent sends again with a fresh nonce.
+/// Nothing here is at an address anyone can know before this runs: the
+/// bids' address ends with `nonce`, their permission's follows from it, and
+/// the crank's seed is the listing's address with `nonce` in its last 8
+/// bytes (`crank::nonce_seed`). The book's own permission, which sealed the
+/// bids before, follows from the book's address, public since `list_block`:
+/// anyone could fund it on Solana first, and the permission program would
+/// never make it. An address someone did fund is refused (`AddressTaken`):
+/// the agent sends again with a fresh nonce.
 #[allow(clippy::too_many_arguments)]
 pub fn open_auction(
     program_id: &Address,
     mandate: &AccountView,
     listing: &AccountView,
     book: &AccountView,
-    book_bump: u8,
     payer: &AccountView,
     nonce: &magicblock::Nonce,
     clear_at: i64,
+    reserve: u64,
     rest: &[AccountView],
 ) -> ProgramResult {
-    let [permission, magic_vault, magic_program, permission_program, cranks @ ..] = rest else {
+    let [bids, permission, magic_vault, magic_program, permission_program, cranks @ ..] = rest else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
     let pb = [load_payer(payer, program_id)?.bump];
     let payer_seeds = seeds!(PAYER_SEED, &pb);
-    let listing_key = listing.address().to_bytes();
+    let (listing_key, book_key) = (listing.address().to_bytes(), book.address().to_bytes());
     let crank_accounts = match cranks {
         [crank_account, hydra_program, ..] => Some((crank_account, hydra_program)),
         [_] => return Err(ProgramError::NotEnoughAccountKeys),
         [] => None,
     };
-    if *permission.address() != acl::permission_pda_from_permissioned_account(book.address()) {
+    let (bids_address, bids_bump) = Address::find_program_address(&[BIDS_SEED, &book_key, nonce], program_id);
+    if *bids.address() != bids_address
+        || *permission.address() != acl::permission_pda_from_permissioned_account(bids.address())
+    {
         return Err(KitError::InvalidAccount.into());
     }
-    let bb = [book_bump];
-    let book_seeds = seeds!(BOOK_SEED, &listing_key, &bb);
+    let bb = [bids_bump];
+    let bids_seeds = seeds!(BIDS_SEED, &book_key, nonce, &bb);
+    // `create_ephemeral` checks the vault and the Magic program, and refuses
+    // an address someone funded.
+    magicblock::create_ephemeral(
+        payer,
+        bids,
+        magic_vault,
+        magic_program,
+        Bids::LEN as u32,
+        &[Signer::from(&payer_seeds), Signer::from(&bids_seeds)],
+    )?;
+    let state = init_header::<Bids>(bytes_mut(bids), bids_bump)?;
+    state.book = book_key;
+    state.reserve_px = reserve;
+    // Sealed in the instruction that makes it, which nobody can see into:
     // `seal` checks the vault, the Magic program and the permission program.
     acl::seal(
-        book,
+        bids,
         permission,
         payer,
         magic_vault,
         magic_program,
         permission_program,
-        &[Signer::from(&payer_seeds), Signer::from(&book_seeds)],
+        &[Signer::from(&payer_seeds), Signer::from(&bids_seeds)],
     )?;
     let Some((crank_account, hydra_program)) = crank_accounts else {
         return Ok(());
@@ -332,14 +355,15 @@ pub fn open_auction(
     let clock = Clock::get()?;
     let wait = clear_at.saturating_sub(clock.unix_timestamp).max(0) as u64;
     // Exactly what Hydra will send: the quiet `clear` over the mandate, the
-    // listing and the book. No signer, and neither the crank nor the
-    // cranker. Quiet, because a run that fails is retried and ten failures
-    // park the crank: its runs after the one that clears, or one that comes
-    // early, end Ok with nothing done.
+    // listing, the book and its bids. No signer, and neither the crank nor
+    // the cranker. Quiet, because a run that fails is retried and ten
+    // failures park the crank: its runs after the one that clears, or one
+    // that comes early, end Ok with nothing done.
     let metas = [
         crank::SchedMeta::readonly(mandate.address().to_bytes()),
         crank::SchedMeta::writable(listing_key),
-        crank::SchedMeta::writable(book.address().to_bytes()),
+        crank::SchedMeta::writable(book_key),
+        crank::SchedMeta::writable(bids_address.to_bytes()),
     ];
     // `schedule_at` checks the vault, the Magic and Hydra programs and the
     // crank's address. Its authority is zero: nobody can cancel it.

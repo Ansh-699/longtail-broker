@@ -71,6 +71,10 @@ pub fn proceeds(listing: &Address) -> Address {
 pub fn escrow(listing: &Address) -> Address {
     pda(&[ESCROW_SEED, listing.as_ref()])
 }
+/// A private listing's sealed bids: `["bids", book, nonce]`.
+pub fn bids_at(book: &Address, nonce: &[u8; 8]) -> Address {
+    pda(&[BIDS_SEED, book.as_ref(), nonce])
+}
 /// The mock swap program's pool authority.
 pub fn pool() -> Address {
     Address::find_program_address(&[b"pool"], &SWAP).0
@@ -558,7 +562,15 @@ impl World {
     }
 
     pub fn clear_ix(&self, mandate: &Address, listing: &Address) -> Instruction {
-        let accounts = vec![r(*mandate), w(*listing), w(book(listing))];
+        let mut accounts = vec![r(*mandate), w(*listing), w(book(listing))];
+        // A private listing's sealed bids, once its auction opened.
+        let data = self.env.data(&book(listing));
+        if data.len() >= size_of::<Book>() {
+            let state = read::<Book>(&data);
+            if state.sealed != 0 {
+                accounts.push(w(bids_at(&book(listing), &state.nonce)));
+            }
+        }
         self.env.ix(vec![CLEAR], accounts)
     }
 

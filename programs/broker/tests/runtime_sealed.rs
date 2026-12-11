@@ -192,7 +192,19 @@ fn open_ix(world: &World, mandate: &Address, c: &Custody, with_crank: bool) -> I
     open_ix_at(world, mandate, c, with_crank, OPEN_NONCE)
 }
 
+/// The sealed bids `open_auction` makes at `nonce`, staged for the mock
+/// Magic program to hand over.
+fn stage_bids(world: &mut World, c: &Custody, nonce: &[u8; 8]) {
+    world.env.stage_ephemeral(bids_at(&c.book, nonce), size_of::<Bids>());
+}
+
+/// The listing's sealed bids at the book's nonce (zeros before the auction opened).
+fn bids_of(world: &World, c: &Custody) -> Address {
+    bids_at(&c.book, &world.book_state(&c.listing).nonce)
+}
+
 fn open_ix_at(world: &World, mandate: &Address, c: &Custody, with_crank: bool, nonce: [u8; 8]) -> Instruction {
+    let bids = bids_at(&c.book, &nonce);
     let mut accounts = vec![
         rs(world.agent.pubkey()),
         r(config()),
@@ -201,7 +213,8 @@ fn open_ix_at(world: &World, mandate: &Address, c: &Custody, with_crank: bool, n
         w(c.book),
         r(ref_board()),
         w(payer_pda()),
-        w(permission_of(&c.book)),
+        w(bids),
+        w(permission_of(&bids)),
         w(MAGIC_VAULT),
         r(MAGIC_PROGRAM),
         r(PERMISSION),
@@ -226,6 +239,7 @@ fn bid_ix(world: &World, bidder: &Address, c: &Custody, px: u64, qty: u64) -> In
         w(world.env.ata(bidder, &USDC)),
         w(c.escrow),
         r(TOKEN_PROGRAM),
+        w(bids_of(world, c)),
     ];
     world.env.ix(data, accounts)
 }
@@ -246,6 +260,7 @@ fn settle_ix(world: &World, mandate: &Address, c: &Custody, winner: &Address) ->
         r(TOKEN_PROGRAM),
         r(c.seller),
         r(c.keeper),
+        w(bids_of(world, c)),
         r(ESPL),
         r(eata(&c.seller, &MINT)),
         r(eata(&c.seller, &USDC)),
@@ -263,6 +278,7 @@ fn refund_ix(world: &World, c: &Custody, bidder: &Address) -> Instruction {
         w(world.env.ata(bidder, &USDC)),
         r(TOKEN_PROGRAM),
         r(c.keeper),
+        w(bids_of(world, c)),
     ];
     world.env.ix(data, accounts)
 }
@@ -385,6 +401,7 @@ fn delegated(world: &mut World) -> (Keypair, Address, Custody) {
     let ix = delegate_ix(world, &m, &c);
     send_agent(world, ix).expect("delegate_listing in ephemeral custody");
     world.env.enter_rollup(&[c.listing, c.book]);
+    stage_bids(world, &c, &OPEN_NONCE);
     world.post(Quote::new());
     (owner, m, c)
 }
@@ -528,45 +545,63 @@ fn delegation_hands_over_the_listing_book_and_token_accounts_with_the_mock() {
 }
 
 #[test]
-fn opening_seals_the_book_before_the_reserve_and_schedules_the_clearing_crank() {
+fn opening_makes_and_seals_the_bids_and_schedules_the_clearing_crank() {
     let mut world = private_world(false).unwrap();
     let (_owner, m, c) = delegated(&mut world);
     let good = open_ix(&world, &m, &c, true);
+    let bids = bids_at(&c.book, &OPEN_NONCE);
 
-    // Every account the seal and the crank need is checked, and a refusal
-    // leaves the book as it was: no reserve, not sealed.
+    // Every account the bids, their seal and the crank need is checked, and
+    // a refusal leaves the book as it was: not sealed, no nonce.
     for (index, wrong, error) in [
-        (7, w(permission_of(&c.listing)), ProgramError::from(KitError::InvalidAccount)),
-        (8, w(config()), KitError::MagicBlockInvalidAccount.into()),
-        (9, r(SYSTEM), KitError::MagicBlockInvalidAccount.into()),
-        (10, r(SWAP), KitError::MagicBlockInvalidAccount.into()),
-        (11, w(crank::crank_address(&payer_pda(), &[9; 32])), KitError::MagicBlockInvalidAccount.into()),
-        (12, r(SWAP), KitError::MagicBlockInvalidAccount.into()),
+        (7, w(bids_at(&c.book, &[6; 8])), ProgramError::from(KitError::InvalidAccount)),
+        (8, w(permission_of(&c.book)), KitError::InvalidAccount.into()),
+        (9, w(config()), KitError::MagicBlockInvalidAccount.into()),
+        (10, r(SYSTEM), KitError::MagicBlockInvalidAccount.into()),
+        (11, r(SWAP), KitError::MagicBlockInvalidAccount.into()),
+        (12, w(crank::crank_address(&payer_pda(), &[9; 32])), KitError::MagicBlockInvalidAccount.into()),
+        (13, r(SWAP), KitError::MagicBlockInvalidAccount.into()),
     ] {
         let mut bad = good.clone();
         bad.accounts[index] = wrong;
         assert_err(send_agent(&mut world, bad), error);
     }
+    // Bids at another nonce than the one sent, with their own permission.
+    let elsewhere = bids_at(&c.book, &[6; 8]);
+    stage_bids(&mut world, &c, &[6; 8]);
+    let mut bad = good.clone();
+    bad.accounts[7] = w(elsewhere);
+    bad.accounts[8] = w(permission_of(&elsewhere));
+    assert_err(send_agent(&mut world, bad), KitError::InvalidAccount);
     let mut lone = good.clone();
-    lone.accounts.truncate(12);
+    lone.accounts.truncate(13);
     assert_err(send_agent(&mut world, lone), ProgramError::NotEnoughAccountKeys);
     let mut bare = good.clone();
     bare.accounts.truncate(6);
     assert_err(send_agent(&mut world, bare), ProgramError::NotEnoughAccountKeys);
     let book_state = world.book_state(&c.listing);
-    assert_eq!((book_state.sealed, book_state.reserve_px), (0, 0));
+    assert_eq!((book_state.sealed, book_state.reserve_px, book_state.nonce), (0, 0, [0; 8]));
 
     let slot = clock_slot(&world);
     let wait = (world.listing_state(&c.listing).reveal_until - world.now()) as u64;
     let meta = send_agent(&mut world, good).expect("open_auction");
     let book_state = world.book_state(&c.listing);
-    assert_eq!(book_state.sealed, 1);
-    assert_eq!(book_state.nonce, OPEN_NONCE, "the book keeps the crank's nonce");
+    assert_eq!((book_state.sealed, book_state.nonce), (1, OPEN_NONCE), "the book keeps the auction's nonce");
+    // The reserve is in the sealed bids, not in the book, which nothing seals now.
+    assert_eq!(book_state.reserve_px, 0);
+    let state = world.env.get::<Bids>(&bids);
+    assert_eq!((world.env.owner(&bids), state.book), (Some(ID), c.book.to_bytes()));
     // max(0.80, dump price of 400 into 10,000 / 10,000 at 0.30%) = 0.958653.
-    assert_eq!(book_state.reserve_px, 958_653);
+    assert_eq!(state.reserve_px, 958_653);
 
-    // The seal: a private permission with no members, the payer paying and
-    // the book signing with its seeds.
+    // The bids: an ephemeral account the payer sponsors, both signing.
+    let made = magic_calls(&meta);
+    assert_eq!(made.len(), 1);
+    assert_eq!(made[0].instruction(), MagicBlockInstruction::CreateEphemeralAccount { data_len: size_of::<Bids>() as u32 });
+    assert_eq!(seen(&made[0]), [(payer_pda(), true, true), (bids, true, true), (MAGIC_VAULT, false, true)]);
+
+    // The seal: a private permission with no members on the bids, the payer
+    // paying and the bids signing with their seeds.
     let sealed = recorded_calls(&meta, &PERMISSION);
     assert_eq!(sealed.len(), 1);
     let mut expected = sdk::acl::CREATE_EPHEMERAL_PERMISSION_DISCRIMINATOR.to_le_bytes().to_vec();
@@ -580,15 +615,15 @@ fn opening_seals_the_book_before_the_reserve_and_schedules_the_clearing_crank() 
         seen(&sealed[0]),
         [
             (payer_pda(), true, true),
-            (c.book, true, false),
-            (permission_of(&c.book), false, true),
+            (bids, true, false),
+            (permission_of(&bids), false, true),
             (MAGIC_VAULT, false, true),
             (MAGIC_PROGRAM, false, false),
         ]
     );
 
-    // The crank: the quiet `clear` over the mandate, the listing and the
-    // book, five tries two seconds apart from one second after the
+    // The crank: the quiet `clear` over the mandate, the listing, the book
+    // and its bids, five tries two seconds apart from one second after the
     // deadline, no signer.
     let cranks = recorded_calls(&meta, &HYDRA);
     assert_eq!(cranks.len(), 1);
@@ -596,6 +631,7 @@ fn opening_seals_the_book_before_the_reserve_and_schedules_the_clearing_crank() 
         crank::SchedMeta::readonly(m.to_bytes()),
         crank::SchedMeta::writable(c.listing.to_bytes()),
         crank::SchedMeta::writable(c.book.to_bytes()),
+        crank::SchedMeta::writable(bids.to_bytes()),
     ];
     let args = crank::CreateArgs {
         seed: crank::nonce_seed(c.listing.to_bytes(), &OPEN_NONCE),
@@ -624,30 +660,42 @@ fn opening_seals_the_book_before_the_reserve_and_schedules_the_clearing_crank() 
         ]
     );
 
-    // Once open, never again.
-    let again = open_ix(&world, &m, &c, true);
-    assert_err(send_agent(&mut world, again), Error::AuctionOpen);
+    // Once open, never again, at any nonce.
+    for nonce in [OPEN_NONCE, [6; 8]] {
+        let again = open_ix_at(&world, &m, &c, true, nonce);
+        assert_err(send_agent(&mut world, again), Error::AuctionOpen);
+    }
 }
 
-/// The book's permission (`["permission:", book]` under the permission
-/// program) is made in the rollup at an address anyone can work out once the
-/// listing exists on Solana, and the listing's address follows from the
-/// mandate and its count. A stranger who sends it lamports on Solana first
-/// blocks it: the permission program refused to create over a funded
-/// address on the local rollup (the kit's spike 4), and the kit now refuses
-/// first, with `AddressTaken`. The address cannot change, so the auction can
-/// never open.
+/// A private listing's bids are sealed in an ephemeral account at `["bids",
+/// book, nonce]`, made and sealed by `open_auction` in one instruction at a
+/// nonce the agent picks, so neither their address nor their permission's
+/// can be known before the auction opens. The book itself was sealed
+/// before (ef7c158): its permission's address follows from the book's,
+/// public since `list_block`, and a stranger who funded it on Solana kept
+/// the auction from ever opening. Funding that address changes nothing
+/// now. A nonce whose bids or permission address was funded (the test plays
+/// a stranger who guessed it) is refused with `AddressTaken` and changes
+/// nothing, and a fresh nonce opens the auction.
 #[test]
-fn a_stranger_who_funds_the_permission_blocks_the_auction() {
+fn the_sealed_bids_are_made_at_a_nonce_nobody_can_block() {
     let mut world = private_world(false).unwrap();
     let (_owner, m, c) = delegated(&mut world);
     world.env.squat(permission_of(&c.book));
-    for nonce in [OPEN_NONCE, [6; 8]] {
+    let (bids_taken, seal_taken) = ([1; 8], [2; 8]);
+    world.env.squat(bids_at(&c.book, &bids_taken));
+    stage_bids(&mut world, &c, &seal_taken);
+    world.env.squat(permission_of(&bids_at(&c.book, &seal_taken)));
+    for nonce in [bids_taken, seal_taken] {
         let open = open_ix_at(&world, &m, &c, false, nonce);
         assert_err(send_agent(&mut world, open), KitError::AddressTaken);
     }
     let book_state = world.book_state(&c.listing);
-    assert_eq!((book_state.sealed, book_state.reserve_px), (0, 0), "the auction did not open");
+    assert_eq!((book_state.sealed, book_state.nonce), (0, [0; 8]), "a refusal changes nothing");
+    let open = open_ix(&world, &m, &c, false);
+    let meta = send_agent(&mut world, open).expect("a fresh nonce");
+    assert_eq!(recorded_calls(&meta, &PERMISSION)[0].accounts[1].address, bids_at(&c.book, &OPEN_NONCE), "the bids are sealed");
+    assert_eq!(world.book_state(&c.listing).sealed, 1);
 }
 
 /// The clearing crank's seed ends with a nonce the agent picks in
@@ -663,6 +711,7 @@ fn the_clearing_crank_is_made_at_a_nonce_nobody_can_block() {
     let (_owner, m, c) = delegated(&mut world);
     world.env.squat(crank::crank_address(&payer_pda(), &c.listing.to_bytes()));
     let taken = [1; 8];
+    stage_bids(&mut world, &c, &taken);
     world.env.squat(crank_at(&c.listing, &taken));
     let open = open_ix_at(&world, &m, &c, true, taken);
     assert_err(send_agent(&mut world, open), KitError::AddressTaken);
@@ -760,7 +809,7 @@ fn the_whole_private_sale_from_listing_to_closed_book() {
     assert_eq!(world.env.token_balance(&c.escrow), 2 * LOCK);
     world.env.set_time(world.listing_state(&c.listing).deadline);
     world.clear(&m, &c.listing).expect("clear");
-    assert_eq!(world.book_state(&c.listing).reserve_px, 0, "the reserve is gone once cleared");
+    assert_eq!(world.env.get::<Bids>(&bids_at(&c.book, &OPEN_NONCE)).reserve_px, 0, "the reserve is gone once cleared");
 
     // Settlement: real token transfers in the rollup, then the two token
     // accounts and the listing are sent back to mainnet.
@@ -1411,9 +1460,10 @@ fn no_one_account_swap_sends_the_listings_balances_elsewhere() {
         let honest = vec![(c.seller, eata(&c.seller, &MINT), c.block_t, 0), (c.seller, eata(&c.seller, &USDC), c.proceeds, 0)];
         (world, good, pool, honest)
     });
-    // Unsold: the escrow, the winner's two accounts and the token program
-    // are not read (the book is, through its custodian's address).
-    assert_eq!(settle.into_iter().collect::<Vec<_>>(), [7, 8, 9, 10]);
+    // Unsold: the escrow, the winner's two accounts, the token program and
+    // the sealed bids are not read (the book is, through its custodian's
+    // address).
+    assert_eq!(settle.into_iter().collect::<Vec<_>>(), [7, 8, 9, 10, 13]);
 
     let close = sweep(|| {
         let mut world = private_world(false).unwrap();
@@ -1581,6 +1631,7 @@ fn record_private_sale() -> String {
     let delegate = |owner: Address, mint: Address| ("delegateEphemeralAta", vec![("payer", q(agent)), ("owner", q(owner)), ("mint", q(mint)), ("validator", q(validator))]);
     tape.espl(&meta, &[delegate(c.seller, MINT), delegate(c.seller, USDC), delegate(c.keeper, USDC)]);
     world.env.enter_rollup(&[c.listing, c.book]);
+    stage_bids(&mut world, &c, &OPEN_NONCE);
     world.post(Quote::new());
 
     let ix = open_ix(&world, &m, &c, true);
@@ -1591,17 +1642,18 @@ fn record_private_sale() -> String {
     world.env.mint_to(&MINT, &carol.pubkey(), 0);
     for (bidder, px, qty) in [(&bob, 1_100_000u64, 300 * TOKEN), (&carol, 1_200_000, BLOCK)] {
         world.env.send(bid_ix(&world, &bidder.pubkey(), &c, px, qty), &[bidder]).unwrap();
-        tape.ix(&world, "placeBidPrivate", &[("bidder", q(bidder.pubkey())), ("listing", q(c.listing)), ("usdcMint", q(USDC)), ("px", q(px)), ("qty", q(qty))]);
+        tape.ix(&world, "placeBidPrivate", &[("bidder", q(bidder.pubkey())), ("listing", q(c.listing)), ("usdcMint", q(USDC)), ("px", q(px)), ("qty", q(qty)), ("nonce", q(hex(&OPEN_NONCE)))]);
     }
     world.env.set_time(deadline);
     world.clear(&m, &c.listing).unwrap();
+    tape.ix(&world, "clearPrivate", &[("mandate", q(m)), ("listing", q(c.listing)), ("nonce", q(hex(&OPEN_NONCE)))]);
 
     let meta = world.env.send_payer(settle_ix(&world, &m, &c, &carol.pubkey())).unwrap();
-    tape.ix(&world, "settlePrivate", &with(&[("mandate", q(m)), ("listing", q(c.listing)), ("winner", q(carol.pubkey())), ("validator", q(validator))]));
+    tape.ix(&world, "settlePrivate", &with(&[("mandate", q(m)), ("listing", q(c.listing)), ("winner", q(carol.pubkey())), ("validator", q(validator)), ("nonce", q(hex(&OPEN_NONCE)))]));
     let undelegate = |owner: Address, mint: Address| ("undelegateEphemeralAta", vec![("owner", q(owner)), ("mint", q(mint))]);
     tape.espl(&meta, &[undelegate(c.seller, MINT), undelegate(c.seller, USDC)]);
     world.env.send_payer(refund_ix(&world, &c, &bob.pubkey())).unwrap();
-    tape.ix(&world, "claimRefundPrivate", &[("listing", q(c.listing)), ("bidder", q(bob.pubkey())), ("usdcMint", q(USDC))]);
+    tape.ix(&world, "claimRefundPrivate", &[("listing", q(c.listing)), ("bidder", q(bob.pubkey())), ("usdcMint", q(USDC)), ("nonce", q(hex(&OPEN_NONCE)))]);
 
     world.env.leave_rollup(&[c.listing]);
     let n = 0u32.to_le_bytes();

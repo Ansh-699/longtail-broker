@@ -82,6 +82,7 @@
     "Mandate": {"size": 256, "disc": "BRKMANDT", "fields": {"status": 10, "live": 11, "min_gap": 12, "owner": 16, "agent": 48, "mint": 80, "vault_t": 112, "vault_usdc": 144, "id": 176, "qty_total": 184, "qty_sold": 192, "proceeds": 200, "min_px": 208, "max_slice_qty": 216, "expiry": 224, "last_slice_at": 232, "listings": 240, "slices": 244, "created_at": 248}},
     "Listing": {"size": 232, "disc": "BRKLISTG", "fields": {"status": 10, "withdrawn": 11, "mode": 12, "custody": 13, "delegated": 14, "delivered": 15, "mandate": 16, "winner": 48, "block_t": 80, "proceeds_account": 112, "block_qty": 144, "min_px": 152, "clear_px": 160, "clear_qty": 168, "proceeds": 176, "min_bid_qty": 184, "deadline": 192, "reveal_until": 200, "n": 208, "committed_at": 216, "bid_lock": 224}},
     "Book": {"size": 1672, "disc": "BRKBOOK_", "fields": {"count": 10, "phase": 11, "delegated": 12, "released": 13, "sealed": 14, "listing": 16, "escrow": 48, "winner": 80, "reserve_px": 112, "opened_at": 120, "nonce": 128, "entries": 136}},
+    "Bids": {"size": 1592, "disc": "BRKBIDS_", "fields": {"book": 16, "reserve_px": 48, "entries": 56}},
     "Entry": {"size": 96, "fields": {"bidder": 0, "px": 32, "qty": 40, "locked": 48, "at": 56, "commitment": 64}},
     "RefBoard": {"size": 1424, "disc": "BRKREFBD", "fields": {"slots": 16}},
     "RefSlot": {"size": 88, "fields": {"mint": 0, "slot": 32, "r_token": 64, "r_usdc": 72, "fee_bps": 80}}

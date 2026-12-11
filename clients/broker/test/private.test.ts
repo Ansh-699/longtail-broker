@@ -27,6 +27,7 @@ const programBuilders: Record<string, (a: Args) => Promise<Instruction>> = {
   listBlockPrivate: (a) => broker.listBlockPrivate(program, a as broker.ListBlock),
   delegateListingPrivate: (a) => broker.delegateListingPrivate(program, a as broker.DelegatePrivate),
   openAuctionPrivate: (a) => broker.openAuctionPrivate(program, a as Parameters<typeof broker.openAuctionPrivate>[1]),
+  clearPrivate: (a) => broker.clear(program, a as Parameters<typeof broker.clear>[1]),
   placeBidPrivate: (a) => broker.placeBidPrivate(program, a as Parameters<typeof broker.placeBidPrivate>[1]),
   settlePrivate: (a) => broker.settlePrivate(program, a as Parameters<typeof broker.settlePrivate>[1]),
   claimRefundPrivate: (a) => broker.claimRefundPrivate(program, a as Parameters<typeof broker.claimRefundPrivate>[1]),

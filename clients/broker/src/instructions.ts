@@ -24,7 +24,7 @@ import {
   type Int,
 } from "rollup-kit-web";
 import { Opcode } from "./constants.ts";
-import { bookPda, blockPda, configPda, escrowPda, listingAccounts, mandatePda, nonceBytes, payerPda, proceedsPda, refPda, vaultPda, type Nonce } from "./pda.ts";
+import { bidsPda, bookPda, blockPda, configPda, escrowPda, listingAccounts, mandatePda, nonceBytes, payerPda, proceedsPda, refPda, vaultPda, type Nonce } from "./pda.ts";
 
 const rollup = (validator?: Address | null): validator is Address => !!validator && validator !== ZERO_ADDRESS;
 
@@ -225,8 +225,12 @@ export async function revealBid(program: Address, a: { listing: Address; bidder:
 }
 
 /** 11 `clear` (anyone; the crank). */
-export async function clear(program: Address, a: { mandate: Address; listing: Address }): Promise<Instruction> {
-  return instruction(program, new Data(Opcode.CLEAR), [r(a.mandate), w(a.listing), w(await bookPda(program, a.listing))]);
+/** 11 `clear` (anyone). `nonce`: a private listing's auction nonce (`decodeBook(..).nonce`) once it opened, for its sealed bids. */
+export async function clear(program: Address, a: { mandate: Address; listing: Address; nonce?: Nonce | null }): Promise<Instruction> {
+  const book = await bookPda(program, a.listing);
+  const nonce = a.nonce ? nonceBytes(a.nonce) : null;
+  const bids = nonce?.some((byte) => byte !== 0) ? [w(await bidsPda(program, book, nonce))] : [];
+  return instruction(program, new Data(Opcode.CLEAR), [r(a.mandate), w(a.listing), w(book), ...bids]);
 }
 
 export interface Settle {

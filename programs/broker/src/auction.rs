@@ -106,9 +106,10 @@ fn sha256(parts: &[&[u8]]) -> [u8; 32] {
 ///
 /// Sets the reserve to `max(min_px, dump_px(block))` from a
 /// reference at most `REF_MAX_AGE` seconds old. Bids are taken from now to
-/// the deadline. In the private rollup the book is sealed first, in this
-/// same instruction, so nothing derived from the reference is ever in an
-/// unsealed book: see `sealed::open_auction` for the accounts it adds.
+/// the deadline. In the private rollup the reserve and the bids go into the
+/// listing's sealed `Bids` account, which this same instruction makes and
+/// seals, so nothing derived from the reference is ever readable: see
+/// `sealed::open_auction` for the accounts it adds.
 pub fn open_auction(
     program_id: &Address,
     accounts: &[AccountView],
@@ -132,7 +133,7 @@ pub fn open_auction(
     if l.status != listing_status::OPEN || b.phase != 0 || now >= l.deadline {
         return Err(Error::AuctionClosed.into());
     }
-    if b.reserve_px != 0 {
+    if b.reserve_px != 0 || b.sealed != 0 {
         return Err(Error::AuctionOpen.into());
     }
     let board = load_ref(board, payer, program_id)?;
@@ -145,25 +146,27 @@ pub fn open_auction(
     }
     let dump = dump_px(l.block_qty, slot.r_token, slot.r_usdc, slot.fee_bps)
         .ok_or(KitError::ArithmeticOverflow)?;
+    let reserve = l.min_px.max(dump);
+    b.opened_at = now;
     #[cfg(feature = "per")]
     if l.needs_seal() {
         let nonce = rollup_kit::magicblock::read_nonce(data)?;
-        let (bump, clear_at) = (b.bump, l.reveal_until);
-        crate::sealed::open_auction(program_id, mandate, listing, book, bump, payer, &nonce, clear_at, rest)?;
+        crate::sealed::open_auction(program_id, mandate, listing, book, payer, &nonce, l.reveal_until, reserve, rest)?;
         b.nonce = nonce;
         b.sealed = 1;
+        return Ok(());
     }
     #[cfg(not(feature = "per"))]
     let _ = rest;
-    b.reserve_px = l.min_px.max(dump);
-    b.opened_at = now;
+    b.reserve_px = reserve;
     Ok(())
 }
 
 /// 10 `place_bid` (rollup; the bidder): `[bidder (s), config, listing, book
-/// (w), bidder_usdc (w), escrow (w), token_program]`. Data for a direct
-/// listing `px u64, qty u64`; for a commit-and-reveal listing `commitment
-/// [32], locked u64`.
+/// (w), bidder_usdc (w), escrow (w), token_program]`, then in the private
+/// rollup the listing's sealed `bids (w)`. Data for a direct listing `px
+/// u64, qty u64`; for a commit-and-reveal listing `commitment [32], locked
+/// u64`.
 ///
 /// Before the deadline, one bid per bidder, at or above the mandate's
 /// minimum price and the listing's minimum quantity, and in the private
@@ -173,7 +176,7 @@ pub fn open_auction(
 /// moves into the escrow now. The reserve is not checked here: a refusal
 /// would tell the bidder where it is.
 pub fn place_bid(program_id: &Address, accounts: &[AccountView], data: &mut Reader) -> ProgramResult {
-    let [bidder, config, listing, book, source, escrow, token_program, ..] = accounts else {
+    let [bidder, config, listing, book, source, escrow, token_program, rest @ ..] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
     if !bidder.is_signer() {
@@ -192,8 +195,10 @@ pub fn place_bid(program_id: &Address, accounts: &[AccountView], data: &mut Read
     if l.needs_seal() && b.sealed == 0 {
         return Err(Error::NotSealed.into());
     }
+    let Book { count, phase, sealed, nonce, entries, reserve_px, .. } = b;
+    let (entries, reserve_px) = ledger(program_id, book, *sealed, nonce, entries, reserve_px, rest.first())?;
     let now = now()?;
-    if l.status != listing_status::OPEN || b.phase != 0 || b.reserve_px == 0 || now >= l.deadline {
+    if l.status != listing_status::OPEN || *phase != 0 || *reserve_px == 0 || now >= l.deadline {
         return Err(Error::AuctionClosed.into());
     }
     let key = bidder.address().to_bytes();
@@ -239,16 +244,15 @@ pub fn place_bid(program_id: &Address, accounts: &[AccountView], data: &mut Read
             ..Entry::EMPTY
         }
     };
-    if b.find(&key).is_some() {
+    if find(entries, &key).is_some() {
         return Err(Error::DuplicateBid.into());
     }
-    let free = b
-        .entries
+    let free = entries
         .iter()
         .position(Entry::is_empty)
         .ok_or(Error::BookFull)?;
-    b.entries[free] = entry;
-    b.count += 1;
+    entries[free] = entry;
+    *count += 1;
     token::transfer(source, escrow, bidder, entry.locked, &[])
 }
 
@@ -284,7 +288,7 @@ pub fn reveal_bid(program_id: &Address, accounts: &[AccountView], data: &mut Rea
     if now < l.deadline {
         return Err(Error::AuctionOpen.into());
     }
-    let index = b.find(&bidder).ok_or(Error::BadReveal)?;
+    let index = find(&b.entries, &bidder).ok_or(Error::BadReveal)?;
     let entry = &mut b.entries[index];
     if entry.px != 0 || commitment(&listing_key, &bidder, px, qty, &salt) != entry.commitment {
         return Err(Error::BadReveal.into());
@@ -305,7 +309,8 @@ pub fn reveal_bid(program_id: &Address, accounts: &[AccountView], data: &mut Rea
 pub const QUIET: u8 = 1;
 
 /// 11 `clear` (rollup; anyone, normally the crank): `[mandate, listing (w),
-/// book (w)]`, data empty or `[QUIET]`.
+/// book (w)]`, then once a private listing's auction opened its sealed
+/// `bids (w)`; data empty or `[QUIET]`.
 ///
 /// From the deadline (the end of the reveal window for commit-and-reveal):
 /// the best bid at or above the reserve wins `min(its quantity, the block)`
@@ -318,7 +323,7 @@ pub const QUIET: u8 = 1;
 /// failures in a row, and on the local rollup the runs after the one that
 /// cleared all failed with `AuctionClosed` until it parked the crank.
 pub fn clear(program_id: &Address, accounts: &[AccountView], data: &mut Reader) -> ProgramResult {
-    let [mandate, listing, book, ..] = accounts else {
+    let [mandate, listing, book, rest @ ..] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
     let quiet = data.u8().is_ok_and(|flag| flag == QUIET);
@@ -337,26 +342,28 @@ pub fn clear(program_id: &Address, accounts: &[AccountView], data: &mut Reader) 
     if !ended && now < l.reveal_until {
         return not_due(Error::AuctionOpen);
     }
+    let Book { phase, sealed, nonce, winner: book_winner, entries, reserve_px, .. } = b;
+    let (entries, reserve_px) = ledger(program_id, book, *sealed, nonce, entries, reserve_px, rest.first())?;
     let winner = if ended {
         None
     } else {
-        best_bid(&b.entries, b.reserve_px)
+        best_bid(entries, *reserve_px)
     };
     match winner {
         Some(index) => {
-            let entry = b.entries[index];
+            let entry = entries[index];
             l.winner = entry.bidder;
             l.clear_px = entry.px;
             l.clear_qty = entry.qty.min(l.block_qty);
             l.status = listing_status::CLEARED;
-            b.winner = entry.bidder;
+            *book_winner = entry.bidder;
         }
         None => l.status = listing_status::UNSOLD,
     }
-    b.phase = 1;
+    *phase = 1;
     // The reserve has done its work. It came from the reference board, so
     // it is not kept.
-    b.reserve_px = 0;
+    *reserve_px = 0;
     Ok(())
 }
 
@@ -364,8 +371,9 @@ pub fn clear(program_id: &Address, accounts: &[AccountView], data: &mut Reader) 
 /// book (w), block_t (w), proceeds (w), escrow (w), winner_t (w),
 /// winner_usdc (w), token_program]`, then for a delegated listing
 /// `[magic_context (w), fee_vault (w), magic_program]`. In ephemeral custody
-/// `[listing_custodian, book_custodian, espl_program, block_eata,
-/// proceeds_eata]` come before those three.
+/// `[listing_custodian, book_custodian, bids (w), espl_program, block_eata,
+/// proceeds_eata]` come before those three, `bids` being the listing's
+/// sealed bids (read only for a cleared listing).
 ///
 /// For a cleared listing in SPL custody: the winner's tokens go to its
 /// associated token account, `ceil(clear_qty * clear_px / PX_SCALE)` of its
@@ -404,17 +412,20 @@ pub fn settle(program_id: &Address, accounts: &[AccountView]) -> ProgramResult {
     // lead the accounts that follow and sign where the listing and the book
     // sign in SPL custody.
     #[cfg(feature = "per")]
-    let (custodians, rest) = match (l.custody, rest) {
-        (custody_kind::EPHEMERAL, [seller, keeper, rest @ ..]) => (
+    let (custodians, bids, rest) = match (l.custody, rest) {
+        (custody_kind::EPHEMERAL, [seller, keeper, bids, rest @ ..]) => (
             Some((
                 crate::sealed::Custodian::check(program_id, seller, listing.address())?,
                 crate::sealed::Custodian::check(program_id, keeper, book.address())?,
             )),
+            Some(bids),
             rest,
         ),
         (custody_kind::EPHEMERAL, _) => return Err(ProgramError::NotEnoughAccountKeys),
-        _ => (None, rest),
+        _ => (None, None, rest),
     };
+    #[cfg(not(feature = "per"))]
+    let bids = None;
     match l.status {
         listing_status::CLEARED => {
             token::check_program(token_program)?;
@@ -428,16 +439,19 @@ pub fn settle(program_id: &Address, accounts: &[AccountView]) -> ProgramResult {
             {
                 return Err(KitError::InvalidAccount.into());
             }
-            let index = b.find(&l.winner).ok_or(KitError::InvalidAccount)?;
+            let bb = [b.bump];
+            let Book { count, sealed, nonce, entries, reserve_px, .. } = b;
+            let (entries, _) = ledger(program_id, book, *sealed, nonce, entries, reserve_px, bids)?;
+            let index = find(entries, &l.winner).ok_or(KitError::InvalidAccount)?;
             let pay = cost(l.clear_qty, l.clear_px).ok_or(KitError::ArithmeticOverflow)?;
-            let locked = b.entries[index].locked;
+            let locked = entries[index].locked;
             let change = locked.checked_sub(pay).ok_or(KitError::ArithmeticOverflow)?;
-            b.entries[index] = Entry::EMPTY;
-            b.count -= 1;
+            entries[index] = Entry::EMPTY;
+            *count -= 1;
             l.proceeds = pay;
             l.status = listing_status::SETTLED;
 
-            let (n, lb, bb) = (l.n.to_le_bytes(), [l.bump], [b.bump]);
+            let (n, lb) = (l.n.to_le_bytes(), [l.bump]);
             let listing_seeds = seeds!(LISTING_SEED, &mandate_key, &n, &lb);
             let book_seeds = seeds!(BOOK_SEED, &listing_key, &bb);
             let (seller, seller_seeds): (&AccountView, &[Seed]) = (listing, &listing_seeds);
@@ -525,7 +539,8 @@ pub fn settle(program_id: &Address, accounts: &[AccountView]) -> ProgramResult {
 
 /// 13 `claim_refund` (rollup; anyone, paid to the bidder): `[book (w),
 /// escrow (w), bidder_usdc (w), token_program]`, then in ephemeral custody
-/// `[book_custodian]`; data `bidder [32]`.
+/// `[book_custodian, bids (w)]` (the listing's sealed bids); data `bidder
+/// [32]`.
 ///
 /// Once the auction is cleared, returns a losing bid's whole lock to the
 /// bidder's associated USDC account and frees its entry. The winner's lock
@@ -544,19 +559,21 @@ pub fn claim_refund(
     if b.phase == 0 {
         return Err(Error::NotCleared.into());
     }
-    let index = b.find(&bidder).ok_or(Error::NothingToRefund)?;
-    if bidder == b.winner {
+    let (listing_key, bb, winner) = (b.listing, [b.bump], b.winner);
+    let Book { count, sealed, nonce, entries, reserve_px, escrow: escrow_key, .. } = b;
+    let (entries, _) = ledger(program_id, book, *sealed, nonce, entries, reserve_px, rest.get(1))?;
+    let index = find(entries, &bidder).ok_or(Error::NothingToRefund)?;
+    if bidder == winner {
         return Err(Error::NothingToRefund.into());
     }
-    if escrow.address().to_bytes() != b.escrow
+    if escrow.address().to_bytes() != *escrow_key
         || *destination.address() != token::canonical(&bidder, &token::mint_of(escrow)?)
     {
         return Err(KitError::InvalidAccount.into());
     }
-    let locked = b.entries[index].locked;
-    b.entries[index] = Entry::EMPTY;
-    b.count -= 1;
-    let (listing_key, bb) = (b.listing, [b.bump]);
+    let locked = entries[index].locked;
+    entries[index] = Entry::EMPTY;
+    *count -= 1;
     let book_seeds = seeds!(BOOK_SEED, &listing_key, &bb);
     let (keeper, seeds): (&AccountView, &[Seed]) = (book, &book_seeds);
     // An escrow the book does not own is in ephemeral custody, its

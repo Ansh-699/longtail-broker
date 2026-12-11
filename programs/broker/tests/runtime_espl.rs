@@ -175,6 +175,8 @@ fn a_stranger_cannot_lock_a_private_listing() {
         r(TOKENS),
         r(seller),
         r(keeper),
+        // The sealed bids: none, the auction never opened (not read when unsold).
+        r(SYSTEM),
     ];
     world.env.send_payer(world.env.ix(vec![SETTLE], settle)).expect("settle, unsold, on mainnet");
     let (vt, vu) = (gv(&MINT), gv(&USDC));

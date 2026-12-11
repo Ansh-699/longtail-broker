@@ -71,6 +71,7 @@ export const LAYOUTS = {
     fields: { count: 10, phase: 11, delegated: 12, released: 13, sealed: 14, listing: 16, escrow: 48, winner: 80, reserve_px: 112, opened_at: 120, nonce: 128, entries: 136 },
   },
   Entry: { size: 96, fields: { bidder: 0, px: 32, qty: 40, locked: 48, at: 56, commitment: 64 } },
+  Bids: { size: 1592, disc: "BRKBIDS_", fields: { book: 16, reserve_px: 48, entries: 56 } },
   RefBoard: { size: 1424, disc: "BRKREFBD", fields: { slots: 16 } },
   RefSlot: { size: 88, fields: { mint: 0, slot: 32, r_token: 64, r_usdc: 72, fee_bps: 80 } },
 } as const;
@@ -210,6 +211,22 @@ export function decodeBook(bytes: Uint8Array) {
   };
 }
 export type Book = ReturnType<typeof decodeBook>;
+
+/**
+ * A private listing's sealed bids (ephemeral, `bidsPda`): its reserve and
+ * bids. No wallet can read it through the private rollup's door; the
+ * program, and a local rollup's own port, can.
+ */
+export function decodeBids(bytes: Uint8Array) {
+  const { size, disc, fields: f } = LAYOUTS.Bids;
+  const v = view(bytes, size, disc);
+  const entries: Entry[] = [];
+  for (let i = 0; i < MAX_BIDS; i++) {
+    const entry = decodeEntry(v, f.entries + i * LAYOUTS.Entry.size, i);
+    if (entry.bidder !== ZERO) entries.push(entry);
+  }
+  return { book: v.key(f.book), reservePx: v.u64(f.reserve_px), entries };
+}
 
 /** The reference board: the slots that hold a token. Rollup only; never on mainnet. */
 export function decodeRefBoard(bytes: Uint8Array) {

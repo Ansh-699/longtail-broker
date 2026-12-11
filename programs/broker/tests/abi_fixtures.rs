@@ -785,6 +785,7 @@ fn build() -> String {
                 [count, phase, delegated, released, sealed, listing, escrow, winner, reserve_px, opened_at, nonce, entries]
             )
         ),
+        format!("\"Bids\": {}", layout!(Bids, [book, reserve_px, entries])),
         format!(
             "\"Entry\": {}",
             obj(&[
