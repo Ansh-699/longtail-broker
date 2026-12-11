@@ -125,7 +125,8 @@ pub mod custody {
 /// the cost of the smallest bid at the minimum price, and required in the
 /// private rollup, where balances are not hidden and a lock of the exact
 /// cost would show every bid's `px * qty`. Zero elsewhere means the exact
-/// cost; a commit-and-reveal listing takes none (its bidders choose).
+/// cost; a commit-and-reveal listing takes none (its bidders choose), so
+/// the private rollup takes none of those.
 pub fn list_block(
     program_id: &Address,
     accounts: &[AccountView],
@@ -191,7 +192,9 @@ pub fn list_block(
     let min_bid_qty = auction::min_bid_qty(block_qty);
     let smallest = auction::cost(min_bid_qty, m.min_px).ok_or(KitError::ArithmeticOverflow)?;
     let lock_ok = match (mode, bid_lock) {
-        (bid_mode::COMMIT_REVEAL, 0) => true,
+        // Its bidders choose their locks, which the private rollup's
+        // balances would show: commit and reveal is for a ledger everyone reads.
+        (bid_mode::COMMIT_REVEAL, 0) => kind != custody_kind::EPHEMERAL,
         (bid_mode::COMMIT_REVEAL, _) => false,
         // The private rollup shows balances: the exact cost would give the bids away.
         (_, 0) => kind != custody_kind::EPHEMERAL,

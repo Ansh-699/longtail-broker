@@ -1408,6 +1408,25 @@ fn a_reopened_eata_holds_up_no_winner() {
     assert!(!world.env.exists(&c.block_t) && !world.env.exists(&c.proceeds));
 }
 
+/// A commit-and-reveal bid locks what its bidder chooses (the agent's own
+/// buyers lock their exact cost), and the private rollup shows token
+/// balances, so the escrow would show it. The private rollup takes direct
+/// bids, each locking the listing's `bid_lock`; commit and reveal is for a
+/// ledger everyone reads.
+#[test]
+fn a_private_listing_takes_only_direct_bids() {
+    let mut world = private_world(false).unwrap();
+    world.bid_mode(bid_mode::COMMIT_REVEAL, 60);
+    let (_owner, m) = world.owner_with_mandate(11, Terms::default());
+    let deadline = world.now() + 5 * MINUTE;
+    for lock in [0, LOCK] {
+        world.bid_lock = lock;
+        let ix = list_ix(&world, &m, BLOCK, deadline);
+        assert_err(send_agent(&mut world, ix), Error::InvalidParameter);
+    }
+    assert!(!world.env.exists(&listing(&m, 0)), "nothing was listed");
+}
+
 // --- the client fixture ------------------------------------------------
 //
 // `clients/broker/test/private.test.ts` rebuilds, byte for byte, every

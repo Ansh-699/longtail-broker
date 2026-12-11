@@ -111,6 +111,7 @@ PER_MUTANTS = [
     ("withdraw: an empty eata is withdrawn too", "sealed.rs", "    if amount > 0 {\n        let seeds", "    if true {\n        let seeds"),
     ("withdraw: the caller's mints pick the eata", "sealed.rs", "    if token::mint_of(account)? != mint.address().to_bytes() {\n        return Err(KitError::InvalidAccount.into());\n    }\n", ""),
     ("list: a private listing without a fixed lock", "listing.rs", "        (_, 0) => kind != custody_kind::EPHEMERAL,", "        (_, 0) => true,"),
+    ("list: a private listing with commit and reveal", "listing.rs", "        (bid_mode::COMMIT_REVEAL, 0) => kind != custody_kind::EPHEMERAL,", "        (bid_mode::COMMIT_REVEAL, 0) => true,"),
     ("custody: the block is deposited into any eata", "sealed.rs", "        check_eata(eata, user.address(), mint.address())?;\n", ""),
     ("delegate: any eata is delegated", "sealed.rs", "        check_eata(eata, owner, mint)?;\n        spl::DelegateEphemeralAta {", "        spl::DelegateEphemeralAta {"),
     ("release: any token account is undelegated", "sealed.rs", "        if *account.address() != token::canonical(&owner_key, &mint.to_bytes()) {\n            return Err(KitError::InvalidAccount.into());\n        }\n", ""),

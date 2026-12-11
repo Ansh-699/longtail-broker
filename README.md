@@ -248,7 +248,7 @@ Round 1's `kit_gaps.rs` and round 3's eSPL builders (`sealed::deployed`, `client
 
 ## What changed from the design
 
-* Bids have a second mode, commit and reveal (`reveal_bid`), for a ledger everyone reads.
+* Bids have a second mode, commit and reveal (`reveal_bid`), for a ledger everyone reads. A private listing refuses it: its bidders choose their locks, which the rollup's balances would show.
 * A bid must be for at least a sixteenth of the block, one bid per bidder.
 * The book's reserve is zeroed at clearing and an auction lasts at most 24 hours, so nothing derived from CoinGecko data outlives a day on chain.
 * `open_auction` seals the book before it writes the reserve and records it (`Book.sealed`); `place_bid` refuses a private listing's unsealed book (`NotSealed`).
