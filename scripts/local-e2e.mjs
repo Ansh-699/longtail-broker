@@ -464,6 +464,7 @@ if (o.send) {
   check("the vaults hold 600 tokens and 480 dollars on L1 (assumptions 2 and 3)", (await balance(l1, vaultT)) === 600n * TOKEN && (await balance(l1, vaultU)) === 480n * USD);
   check("carol is paid on L1: 400 tokens and her 160 dollars of change", (await balance(l1, await ataPda(carol.address, T))) === BLOCK && (await balance(l1, await ataPda(carol.address, U))) === LOCK - 480n * USD);
   check("the listing records the delivery and its two token accounts are closed", (await decoded(l1, p.listing, broker.decodeListing))?.delivered === 1 && (await accountBytes(l1, p.blockT)) === null && (await accountBytes(l1, p.proceeds)) === null);
+  check("the custodian's two eatas are closed on L1, their rent back to the agent", (await accountBytes(l1, p.blockEata)) === null && (await accountBytes(l1, p.proceedsEata)) === null);
 }
 await onL1("withdraw_listing again: a replay", [await withdraw()], outsider);
 if (o.send) {
@@ -482,8 +483,8 @@ if (o.send) {
 }
 await onL1("close_book on L1", [await P(broker.closeBookPrivate, { mandate, listing: p.listing, usdcMint: U, sink, agent: agent.address })], outsider);
 if (o.send) {
-  const eatas = await Promise.all([p.blockEata, p.proceedsEata, p.escrowEata].map((eata) => lamportsOf(l1, eata)));
-  measure("the agent's net cost on L1 for the listing, once withdrawn and its book closed", `${agentAtStart - (await agentNow())} lamports, of which ${eatas.reduce((a, b) => a + b, 0n)} sit in the three eatas left behind (${eatas.join(", ")})`);
+  check("the escrow's eata is closed on L1 too", (await accountBytes(l1, p.escrowEata)) === null);
+  measure("the agent's net cost on L1 for the listing, once withdrawn and its book closed", `${agentAtStart - (await agentNow())} lamports (the listing's record, the delegation program's fees, two transaction fees)`);
   const end = await ledger();
   measure("from before delegate_listing to the book closed, lamports moved", [...end].filter(([name, value]) => value !== ledgerBefore.get(name)).map(([name, value]) => `${name} ${value - ledgerBefore.get(name)}`).join("; "));
 }
@@ -518,6 +519,14 @@ if (o.send) {
 // Carol's eatas came back in section 8b: only her unlocked dollars are left to withdraw.
 for (const [who, b, amount] of [["bob's dollars", bob, 1_000n * USD], ["carol's unlocked dollars", carol, 1_000n * USD - LOCK]]) {
   await onL1(`${who}: withdrawn to the wallet`, [await withdrawSplTokens({ owner: b.address, mint: U, amount })], b);
+}
+// Their emptied eatas closed, the rent back to each owner: CloseEphemeralAta
+// with the owner first and signing (the client's builder; the kit has none).
+const eatasOf = [[bob, U], [carol, U], [carol, T]];
+await onL1("bob and carol close their three empty eatas", await Promise.all(eatasOf.map(([b, mint]) => broker.closeEphemeralAta({ owner: b.address, mint, recipient: b.address }))), carol, [bob]);
+if (o.send) {
+  const left = await Promise.all(eatasOf.map(async ([b, mint]) => accountBytes(l1, await eataPda(b.address, mint))));
+  check("the bidders' emptied eatas are closed", left.every((account) => account === null));
 }
 
 // --- 15. the owner closes and is paid --------------------------------------------------------------------------------------
