@@ -270,7 +270,7 @@ fn a_listing_and_its_book_are_delegated_to_the_mock_delegation_program() {
 fn delegating_needs_both_tails_and_an_auction_that_has_not_started() {
     let Some((mut world, _owner, m, l)) = listed(Dlp::Mock) else { return };
     let agent = world.agent.insecure_clone();
-    let head = vec![
+    let head = [
         ws(agent.pubkey()),
         r(config()),
         r(m),
