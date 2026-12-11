@@ -388,7 +388,12 @@ impl Seller {
                 let (l_key, l, on_mainnet, _) = on_listing()?;
                 let settle = if private(l) { c.settle_private(key, l_key, &l.winner, &m.mint) } else { c.settle(key, l_key, &l.winner, &m.mint, l.delegated != 0) };
                 let signature = self.submit(venue(*on_mainnet), &self.wallet, settle).await?;
-                done("settle", "Settle: tokens to the winner and its payment to the listing; a listing in the rollup is sent back to mainnet", json!({"action": "settle", "listing": b58(l_key)}), vec![], signature)
+                let rule = if private(l) {
+                    "Settle: the winner's lock pays for the block and the listing goes back to mainnet, where the winner is paid"
+                } else {
+                    "Settle: tokens to the winner and its payment to the listing; a listing in the rollup is sent back to mainnet"
+                };
+                done("settle", rule, json!({"action": "settle", "listing": b58(l_key)}), vec![], signature)
             }
             Action::Withdraw => {
                 let (l_key, l, ..) = on_listing()?;
@@ -400,7 +405,12 @@ impl Seller {
                 };
                 let signature = self.submit(&self.l1, &self.wallet, withdraw).await?;
                 let facts = vec![("sold in the auction", tokens(l.clear_qty)), ("received", format!("{} USDC atoms", l.proceeds))];
-                done("withdraw", "Return the unsold tokens and the proceeds to the mandate's vaults", json!({"action": "withdraw", "listing": b58(l_key), "qty": l.clear_qty, "usdc": l.proceeds}), facts, signature)
+                let rule = if private(l) && l.winner != [0; 32] {
+                    "Return the unsold tokens and the proceeds to the mandate's vaults, and pay the winner its tokens and the rest of its lock"
+                } else {
+                    "Return the unsold tokens and the proceeds to the mandate's vaults"
+                };
+                done("withdraw", rule, json!({"action": "withdraw", "listing": b58(l_key), "qty": l.clear_qty, "usdc": l.proceeds}), facts, signature)
             }
             Action::CloseBook => {
                 let (l_key, l, _, book_owner) = on_listing()?;
