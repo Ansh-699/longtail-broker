@@ -27,6 +27,7 @@ import {
   ataPda,
   commitTail,
   crankPda,
+  crankSeed,
   delegationPdas,
   delegationTail,
   eataPda,
@@ -42,7 +43,7 @@ import {
 } from "rollup-kit-web";
 import { Opcode } from "./constants.ts";
 import type { ListBlock } from "./instructions.ts";
-import { bookPda, configPda, listingPda, payerPda, refPda, vaultPda, type Nonce } from "./pda.ts";
+import { bookPda, configPda, listingPda, nonceBytes, payerPda, refPda, vaultPda, type Nonce } from "./pda.ts";
 
 export const PERMISSION_PROGRAM_ID = address("ACLseoPoyC3cBqoUtkbjZ4aDrkurZW86v19pXz2XQnp1");
 
@@ -51,8 +52,8 @@ export const custodianPda = (program: Address, of: Address) => pda(program, ["cu
 
 /** The ephemeral permission that seals `account`. */
 export const permissionPda = (account: Address) => pda(PERMISSION_PROGRAM_ID, ["permission:", addressBytes(account)]);
-/** The crank `open_auction` schedules for a listing: the kit's `crankPda` of the program's payer and the listing's address. */
-export const clearCrankPda = async (program: Address, listing: Address) => crankPda(await payerPda(program), addressBytes(listing));
+/** The crank `open_auction` schedules for a listing: the kit's `crankPda` of the program's payer and the listing's address ending with the auction's nonce (`decodeBook(..).nonce`). */
+export const clearCrankPda = async (program: Address, listing: Address, nonce: Nonce) => crankPda(await payerPda(program), crankSeed(addressBytes(listing), nonceBytes(nonce)));
 
 /** Every account of one listing in ephemeral custody. */
 export async function privateAccounts(program: Address, mandate: Address, n: number, mint: Address, usdcMint: Address) {
@@ -138,13 +139,15 @@ export async function delegateListingPrivate(program: Address, a: DelegatePrivat
 /**
  * 9 `open_auction` in the private rollup (the agent): seals the book, then
  * sets the reserve. With `crank` it also schedules `clear` at the deadline on
- * Hydra; without, `clear` is sent by hand (it takes no signer).
+ * Hydra; without, `clear` is sent by hand (it takes no signer). `nonce` is
+ * fresh (rollup-kit-web's `newNonce`; `withFreshNonce` retries while the
+ * program answers `AddressTaken`) and the book keeps it.
  */
-export async function openAuctionPrivate(program: Address, a: { agent: Address; mandate: Address; listing: Address; index: number; crank: boolean; refNonce: Nonce }): Promise<Instruction> {
+export async function openAuctionPrivate(program: Address, a: { agent: Address; mandate: Address; listing: Address; index: number; crank: boolean; refNonce: Nonce; nonce: Nonce }): Promise<Instruction> {
   const [config, book, board, payer] = await Promise.all([configPda(program), bookPda(program, a.listing), refPda(program, a.refNonce), payerPda(program)]);
   const accounts = [rs(a.agent), r(config), r(a.mandate), r(a.listing), w(book), r(board), w(payer), w(await permissionPda(book)), w(MAGIC_VAULT_ID), r(MAGIC_PROGRAM_ID), r(PERMISSION_PROGRAM_ID)];
-  if (a.crank) accounts.push(w(await clearCrankPda(program, a.listing)), r(HYDRA_EPHEMERAL_PROGRAM_ID));
-  return instruction(program, new Data(Opcode.OPEN_AUCTION).u8(a.index), accounts);
+  if (a.crank) accounts.push(w(await clearCrankPda(program, a.listing, a.nonce)), r(HYDRA_EPHEMERAL_PROGRAM_ID));
+  return instruction(program, new Data(Opcode.OPEN_AUCTION).u8(a.index).raw(nonceBytes(a.nonce)), accounts);
 }
 
 /** 10 `place_bid` on a sealed book (the bidder, in the rollup): locks the listing's `bidLock`, which the bid may cost no more than, from the bidder's associated USDC account. */

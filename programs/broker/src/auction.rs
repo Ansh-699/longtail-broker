@@ -101,7 +101,8 @@ fn sha256(parts: &[&[u8]]) -> [u8; 32] {
 /// 9 `open_auction` (rollup; the agent): `[agent (s), config, mandate,
 /// listing, book (w), ref, payer]` (the payer names the board's nonce,
 /// writable in the private rollup, where it pays), data `index u8` (the
-/// token's slot on the reference board).
+/// token's slot on the reference board), then in the private rollup `nonce
+/// [8]` (random, not all zeros), which the book keeps.
 ///
 /// Sets the reserve to `max(min_px, dump_px(block))` from a
 /// reference at most `REF_MAX_AGE` seconds old. Bids are taken from now to
@@ -146,8 +147,10 @@ pub fn open_auction(
         .ok_or(KitError::ArithmeticOverflow)?;
     #[cfg(feature = "per")]
     if l.needs_seal() {
+        let nonce = rollup_kit::magicblock::read_nonce(data)?;
         let (bump, clear_at) = (b.bump, l.reveal_until);
-        crate::sealed::open_auction(program_id, mandate, listing, book, bump, payer, clear_at, rest)?;
+        crate::sealed::open_auction(program_id, mandate, listing, book, bump, payer, &nonce, clear_at, rest)?;
+        b.nonce = nonce;
         b.sealed = 1;
     }
     #[cfg(not(feature = "per"))]

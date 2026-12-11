@@ -249,6 +249,7 @@ fn book_values(b: &Book) -> String {
         ("winner", key(&b.winner)),
         ("reservePx", q(b.reserve_px)),
         ("openedAt", q(b.opened_at)),
+        ("nonce", q(hex(&b.nonce))),
         ("entries", list(&entries)),
     ])
 }
@@ -781,7 +782,7 @@ fn build() -> String {
             "\"Book\": {}",
             layout!(
                 Book,
-                [count, phase, delegated, released, sealed, listing, escrow, winner, reserve_px, opened_at, entries]
+                [count, phase, delegated, released, sealed, listing, escrow, winner, reserve_px, opened_at, nonce, entries]
             )
         ),
         format!(

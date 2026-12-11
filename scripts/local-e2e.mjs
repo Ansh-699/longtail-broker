@@ -369,11 +369,13 @@ await refused("a bid before open_auction (the book is not sealed) is refused", a
 
 // --- 7. open: seal, then the reserve ------------------------------------------------------
 const payerBeforeOpen = o.send ? await lamportsOf(er, payer) : 0n;
-const opened = await inRollup(`post_ref and open_auction${crank ? " with the clearing crank" : ""}`, [await post(), await P(broker.openAuctionPrivate, { agent: agent.address, mandate, listing: p.listing, index: 0, crank, refNonce })], agent, [admin]);
+// A fresh auction nonce, which the book keeps: the crank's seed ends with it.
+const opened = await withFreshNonce(async (nonce) => inRollup(`post_ref and open_auction${crank ? " with the clearing crank" : ""}`, [await post(), await P(broker.openAuctionPrivate, { agent: agent.address, mandate, listing: p.listing, index: 0, crank, refNonce, nonce })], agent, [admin]));
 if (o.send) {
   const permission = await accountBytes(er, await broker.permissionPda(p.book));
   check("the book's permission exists in the rollup", permission?.owner === broker.PERMISSION_PROGRAM_ID);
-  const crankAccount = crank ? await accountBytes(er, await broker.clearCrankPda(program, p.listing)) : null;
+  const auctionNonce = (await decoded(er, p.book, broker.decodeBook))?.nonce ?? "";
+  const crankAccount = crank ? await accountBytes(er, await broker.clearCrankPda(program, p.listing, auctionNonce)) : null;
   if (crank) check("the clearing crank exists in the rollup, owned by Hydra", crankAccount?.owner === HYDRA_EPHEMERAL_PROGRAM_ID);
   measure(
     "open_auction's ephemeral rent, paid by the program's payer",

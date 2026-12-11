@@ -323,6 +323,10 @@ pub struct Book {
     /// the auction and is gone before the book is ever committed.
     pub reserve_px: u64,
     pub opened_at: i64,
+    /// The private rollup's auction nonce, picked by the agent in
+    /// `open_auction`: the clearing crank's seed ends with it, so nobody
+    /// can know the crank's address before it exists. Zero before then.
+    pub nonce: [u8; 8],
     pub entries: [Entry; MAX_BIDS],
 }
 
@@ -389,7 +393,7 @@ const _: () = {
     assert!(size_of::<Mandate>() == 256);
     assert!(size_of::<Listing>() == 232);
     assert!(size_of::<Entry>() == 96);
-    assert!(size_of::<Book>() == 1664);
+    assert!(size_of::<Book>() == 1672);
     assert!(size_of::<RefSlot>() == 88);
     assert!(size_of::<RefBoard>() == 1424);
 };

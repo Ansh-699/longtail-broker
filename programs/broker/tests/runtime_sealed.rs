@@ -53,8 +53,15 @@ fn permission_of(account: &Address) -> Address {
 fn custodian(of: &Address) -> Address {
     Address::find_program_address(&[CUSTODY_SEED, of.as_ref()], &ID).0
 }
+/// The auction nonce the tests open with.
+const OPEN_NONCE: [u8; 8] = [5; 8];
+/// The clearing crank of `listing` at `nonce`: `crank::nonce_seed` of the
+/// listing's address under the payer.
+fn crank_at(listing: &Address, nonce: &[u8; 8]) -> Address {
+    crank::crank_address(&payer_pda(), &crank::nonce_seed(listing.to_bytes(), nonce))
+}
 fn crank_of(listing: &Address) -> Address {
-    crank::crank_address(&payer_pda(), &listing.to_bytes())
+    crank_at(listing, &OPEN_NONCE)
 }
 
 fn seen(call: &MagicCall) -> Vec<(Address, bool, bool)> {
@@ -182,6 +189,10 @@ fn delegate_ix(world: &World, mandate: &Address, c: &Custody) -> Instruction {
 }
 
 fn open_ix(world: &World, mandate: &Address, c: &Custody, with_crank: bool) -> Instruction {
+    open_ix_at(world, mandate, c, with_crank, OPEN_NONCE)
+}
+
+fn open_ix_at(world: &World, mandate: &Address, c: &Custody, with_crank: bool, nonce: [u8; 8]) -> Instruction {
     let mut accounts = vec![
         rs(world.agent.pubkey()),
         r(config()),
@@ -196,9 +207,11 @@ fn open_ix(world: &World, mandate: &Address, c: &Custody, with_crank: bool) -> I
         r(PERMISSION),
     ];
     if with_crank {
-        accounts.extend([w(crank_of(&c.listing)), r(HYDRA)]);
+        accounts.extend([w(crank_at(&c.listing, &nonce)), r(HYDRA)]);
     }
-    world.env.ix(vec![OPEN_AUCTION, 0], accounts)
+    let mut data = vec![OPEN_AUCTION, 0];
+    data.extend_from_slice(&nonce);
+    world.env.ix(data, accounts)
 }
 
 fn bid_ix(world: &World, bidder: &Address, c: &Custody, px: u64, qty: u64) -> Instruction {
@@ -548,6 +561,7 @@ fn opening_seals_the_book_before_the_reserve_and_schedules_the_clearing_crank() 
     let meta = send_agent(&mut world, good).expect("open_auction");
     let book_state = world.book_state(&c.listing);
     assert_eq!(book_state.sealed, 1);
+    assert_eq!(book_state.nonce, OPEN_NONCE, "the book keeps the crank's nonce");
     // max(0.80, dump price of 400 into 10,000 / 10,000 at 0.30%) = 0.958653.
     assert_eq!(book_state.reserve_px, 958_653);
 
@@ -584,7 +598,7 @@ fn opening_seals_the_book_before_the_reserve_and_schedules_the_clearing_crank() 
         crank::SchedMeta::writable(c.book.to_bytes()),
     ];
     let args = crank::CreateArgs {
-        seed: c.listing.to_bytes(),
+        seed: crank::nonce_seed(c.listing.to_bytes(), &OPEN_NONCE),
         authority: [0; 32],
         start_slot: slot + (wait + 1) * broker::sealed::SLOTS_PER_SECOND,
         interval_slots: broker::sealed::CLEAR_RETRY_SLOTS,
@@ -615,28 +629,51 @@ fn opening_seals_the_book_before_the_reserve_and_schedules_the_clearing_crank() 
     assert_err(send_agent(&mut world, again), Error::AuctionOpen);
 }
 
-/// The clearing crank (`["crank", payer, listing]` under Hydra) and the
-/// book's permission (`["permission:", book]` under the permission program)
-/// are made in the rollup at addresses anyone can work out once the listing
-/// exists on Solana, and the listing's address follows from the mandate and
-/// its count. A stranger who sends either address lamports on Solana first
-/// blocks it: Hydra and the permission program refused to create over a
-/// funded address on the local rollup (the kit's spike 4), and the kit now
-/// refuses first, with `AddressTaken`. Neither address can change, so the
-/// auction can never open.
+/// The book's permission (`["permission:", book]` under the permission
+/// program) is made in the rollup at an address anyone can work out once the
+/// listing exists on Solana, and the listing's address follows from the
+/// mandate and its count. A stranger who sends it lamports on Solana first
+/// blocks it: the permission program refused to create over a funded
+/// address on the local rollup (the kit's spike 4), and the kit now refuses
+/// first, with `AddressTaken`. The address cannot change, so the auction can
+/// never open.
 #[test]
-fn a_stranger_who_funds_the_crank_or_the_permission_blocks_the_auction() {
-    for (what, with_crank) in [("the crank", true), ("the permission", false)] {
-        let mut world = private_world(false).unwrap();
-        let (_owner, m, c) = delegated(&mut world);
-        world.env.squat(if with_crank { crank_of(&c.listing) } else { permission_of(&c.book) });
-        for _ in 0..2 {
-            let open = open_ix(&world, &m, &c, with_crank);
-            assert_err(send_agent(&mut world, open), KitError::AddressTaken);
-        }
-        let book_state = world.book_state(&c.listing);
-        assert_eq!((book_state.sealed, book_state.reserve_px), (0, 0), "{what}: the auction did not open");
+fn a_stranger_who_funds_the_permission_blocks_the_auction() {
+    let mut world = private_world(false).unwrap();
+    let (_owner, m, c) = delegated(&mut world);
+    world.env.squat(permission_of(&c.book));
+    for nonce in [OPEN_NONCE, [6; 8]] {
+        let open = open_ix_at(&world, &m, &c, false, nonce);
+        assert_err(send_agent(&mut world, open), KitError::AddressTaken);
     }
+    let book_state = world.book_state(&c.listing);
+    assert_eq!((book_state.sealed, book_state.reserve_px), (0, 0), "the auction did not open");
+}
+
+/// The clearing crank's seed ends with a nonce the agent picks in
+/// `open_auction` and the book keeps, so its address is unknown until the
+/// auction opens. With the listing's address alone as its seed (ef7c158) a
+/// stranger could fund it on Solana first and the auction could never open.
+/// Funding that old address changes nothing now; a nonce whose address was
+/// funded (the test plays a stranger who guessed it) is refused with
+/// `AddressTaken` and changes nothing, and a fresh nonce opens the auction.
+#[test]
+fn the_clearing_crank_is_made_at_a_nonce_nobody_can_block() {
+    let mut world = private_world(false).unwrap();
+    let (_owner, m, c) = delegated(&mut world);
+    world.env.squat(crank::crank_address(&payer_pda(), &c.listing.to_bytes()));
+    let taken = [1; 8];
+    world.env.squat(crank_at(&c.listing, &taken));
+    let open = open_ix_at(&world, &m, &c, true, taken);
+    assert_err(send_agent(&mut world, open), KitError::AddressTaken);
+    let book_state = world.book_state(&c.listing);
+    assert_eq!((book_state.sealed, book_state.reserve_px, book_state.nonce), (0, 0, [0; 8]), "a refusal changes nothing");
+    let zero = open_ix_at(&world, &m, &c, true, [0; 8]);
+    assert_err(send_agent(&mut world, zero), KitError::InvalidValue);
+    let open = open_ix(&world, &m, &c, true);
+    let meta = send_agent(&mut world, open).expect("a fresh nonce");
+    assert_eq!(recorded_calls(&meta, &HYDRA).len(), 1, "the crank is scheduled");
+    assert_eq!(world.book_state(&c.listing).nonce, OPEN_NONCE);
 }
 
 #[test]
@@ -1548,7 +1585,7 @@ fn record_private_sale() -> String {
 
     let ix = open_ix(&world, &m, &c, true);
     send_agent(&mut world, ix).unwrap();
-    tape.ix(&world, "openAuctionPrivate", &[("agent", q(agent)), ("mandate", q(m)), ("listing", q(c.listing)), ("index", "0".into()), ("crank", "true".into()), ("refNonce", q(hex(&REF_NONCE)))]);
+    tape.ix(&world, "openAuctionPrivate", &[("agent", q(agent)), ("mandate", q(m)), ("listing", q(c.listing)), ("index", "0".into()), ("crank", "true".into()), ("refNonce", q(hex(&REF_NONCE))), ("nonce", q(hex(&OPEN_NONCE)))]);
     let bob = world.wallet(21, 0, 1_000 * USD);
     let carol = world.wallet(22, 0, 1_000 * USD);
     world.env.mint_to(&MINT, &carol.pubkey(), 0);

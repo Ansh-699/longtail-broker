@@ -282,6 +282,12 @@ pub fn delegate_custody<'a>(
 /// which the payer pays for too (`AUCTION_RENT` covers both). Without them
 /// nothing is scheduled: `clear` takes no signer, so the agent, or anyone,
 /// sends it after the deadline instead. The crank only saves that call.
+///
+/// The crank's seed is the listing's address with `nonce` in its last 8
+/// bytes (`crank::nonce_seed`), so nobody can know the crank's address
+/// before this runs: with the listing's address alone anyone could fund it
+/// on Solana first and Hydra would never make it. One someone did fund is
+/// refused (`AddressTaken`): the agent sends again with a fresh nonce.
 #[allow(clippy::too_many_arguments)]
 pub fn open_auction(
     program_id: &Address,
@@ -290,6 +296,7 @@ pub fn open_auction(
     book: &AccountView,
     book_bump: u8,
     payer: &AccountView,
+    nonce: &magicblock::Nonce,
     clear_at: i64,
     rest: &[AccountView],
 ) -> ProgramResult {
@@ -342,7 +349,7 @@ pub fn open_auction(
         magic_vault,
         magic_program,
         hydra_program,
-        listing_key,
+        crank::nonce_seed(listing_key, nonce),
         [0; 32],
         // One second late rather than one slot early.
         clock

@@ -384,7 +384,8 @@ impl Seller {
                 let (measurement, _) = market.ok_or_else(|| anyhow!("no market data"))?;
                 let (index, ref_nonce) = self.reference(&m.mint, &measurement).await?;
                 // In the private rollup the book is sealed and a Hydra crank clears it at the deadline.
-                let open = if private(l) { c.open_auction_private(agent, key, l_key, index, true, &ref_nonce) } else { c.open_auction(agent, key, l_key, index, &ref_nonce) };
+                // A fresh auction nonce each try: one whose crank address someone funded is refused (AddressTaken).
+                let open = if private(l) { c.open_auction_private(agent, key, l_key, index, true, &ref_nonce, &chain::new_nonce()?) } else { c.open_auction(agent, key, l_key, index, &ref_nonce) };
                 let signature = self.submit(venue(*on_mainnet), &self.wallet, open).await?;
                 let facts = vec![("block", tokens(l.block_qty)), ("bids close at unix time", l.deadline.to_string())];
                 done("open", "Open the auction; the program sets the reserve to the higher of the owner's minimum and the dump price", json!({"action": "open", "listing": b58(l_key)}), facts, signature)

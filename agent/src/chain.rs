@@ -673,7 +673,10 @@ impl Chain {
 
     /// 9 `open_auction` in the private rollup: seals the book, then the
     /// reserve; with `crank`, `clear` is scheduled on Hydra at the deadline.
-    pub fn open_auction_private(&self, agent: &Pubkey, mandate: &Pubkey, listing: &Pubkey, index: u8, crank: bool, ref_nonce: &Nonce) -> Instruction {
+    /// `nonce` is fresh: the clearing crank's seed ends with it (rollup-kit's
+    /// `crank::nonce_seed`) and the book keeps it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_auction_private(&self, agent: &Pubkey, mandate: &Pubkey, listing: &Pubkey, index: u8, crank: bool, ref_nonce: &Nonce, nonce: &Nonce) -> Instruction {
         let book = self.book(listing);
         let mut accounts = vec![
             rs(*agent),
@@ -689,12 +692,20 @@ impl Chain {
             r(permission_program()),
         ];
         if crank {
-            accounts.extend([
-                w(find_program_address(&[b"crank", &self.payer(), listing], &hydra_program())),
-                r(hydra_program()),
-            ]);
+            accounts.extend([w(self.clear_crank(listing, nonce)), r(hydra_program())]);
         }
-        self.ix(vec![opcode::OPEN_AUCTION, index], accounts)
+        let mut data = vec![opcode::OPEN_AUCTION, index];
+        data.extend_from_slice(nonce);
+        self.ix(data, accounts)
+    }
+
+    /// The crank that clears `listing`: `["crank", payer, seed]` under
+    /// Hydra, the seed being the listing's address with the auction's nonce
+    /// in its last 8 bytes.
+    pub fn clear_crank(&self, listing: &Pubkey, nonce: &Nonce) -> Pubkey {
+        let mut seed = *listing;
+        seed[24..].copy_from_slice(nonce);
+        find_program_address(&[b"crank", &self.payer(), &seed], &hydra_program())
     }
 
     /// 10 `place_bid` on a sealed book, from the bidder's dollars in the rollup.
@@ -1065,7 +1076,7 @@ mod tests {
                     let mandate = a.key("mandate");
                     c.delegate_listing_private(&a.key("agent"), &mandate, &c.listing(&mandate, a.u64("n") as u32), &a.key("mint"))
                 }
-                "openAuctionPrivate" => c.open_auction_private(&a.key("agent"), &a.key("mandate"), &a.key("listing"), a.u64("index") as u8, a.0["crank"].as_bool().unwrap(), &a.nonce("refNonce")),
+                "openAuctionPrivate" => c.open_auction_private(&a.key("agent"), &a.key("mandate"), &a.key("listing"), a.u64("index") as u8, a.0["crank"].as_bool().unwrap(), &a.nonce("refNonce"), &a.nonce("nonce")),
                 "placeBidPrivate" => c.place_bid_private(&a.key("bidder"), &a.key("listing"), a.u64("px"), a.u64("qty")),
                 "settlePrivate" => c.settle_private(&a.key("mandate"), &a.key("listing"), &a.key("winner"), &a.key("mint")),
                 "claimRefundPrivate" => c.claim_refund_private(&a.key("listing"), &a.key("bidder")),
