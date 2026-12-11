@@ -9,6 +9,9 @@
 //   LOCAL_ROLLUP_PRIVATE=1 ../rollup-kit/scripts/local-rollup.sh "$ID=<dir>/broker.so@$AUTHORITY" "$SWAP=<dir>/mock_swap.so" -- \
 //     node scripts/local-e2e.mjs --program $ID --swap $SWAP --authority $AUTHORITY --send [--crank]
 //
+// With --stranger-permission it stops after the two bids to show an outsider
+// freezing the auction (section 8x) and exits.
+//
 // The program is loaded upgradeable with that authority, which signs
 // init_config as the admin: loaded without one ("$ID=<dir>/broker.so"),
 // upgrades are disabled and init_config is refused.
@@ -71,6 +74,7 @@ import {
   delegateEphemeralAta,
   delegationPdas,
   depositSplTokens,
+  instruction,
   eataPda,
   feeVaultPda,
   globalVaultPda,
@@ -87,6 +91,7 @@ import {
   undelegateEphemeralAta,
   w,
   withdrawSplTokens,
+  ws,
 } from "rollup-kit-web";
 import { accountBytes, banner, loadSigner, login, options, rpcFor, send } from "rollup-kit-web/scripts";
 import * as broker from "../clients/broker/src/index.ts";
@@ -400,6 +405,57 @@ if (o.send) {
   check("an outsider reads bob's and carol's dollar accounts at 1,000 less the same 640", accountsSeen.every((seen) => seen === 1_000n * USD - LOCK), accountsSeen.join(", "));
   const history = await door("getSignaturesForAddress", [bob.address], tokens[outsider.address]);
   measure("an outsider lists bob's rollup signatures", history.result ? `${history.result.length} listed` : JSON.stringify(history.error ?? null));
+}
+
+// --- 8x. with --stranger-permission: an outsider freezes the auction, then exit -------------
+// The deployed token program takes any payer for CreateEphemeralAtaPermission
+// with flag 0 and for DelegateEphemeralAtaPermission, on an eata that is
+// delegated too (runtime_espl.rs). Once the escrow's eata has a permission
+// the door hides the escrow and answers 403 to anything that touches it
+// through this program: the refunds and settle. On the rollup's own port,
+// which a TEE endpoint does not expose, the program still takes both.
+if (o.has("stranger-permission")) {
+  const permission = await broker.permissionPda(p.escrowEata);
+  const pd = await delegationPdas(permission, broker.PERMISSION_PROGRAM_ID);
+  const attempt = async (run) => {
+    try {
+      await run();
+      return "accepted";
+    } catch (error) {
+      return `refused: ${String(error.message).split("\n")[0].slice(0, 240)}`;
+    }
+  };
+  const taken = await attempt(() =>
+    onL1("an outsider puts a permission (flag 0) on the escrow's eata and delegates it", [
+      instruction(EPHEMERAL_SPL_PROGRAM_ID, new Uint8Array([6, 0]), [w(p.escrowEata), w(permission), ws(outsider.address), r(SYSTEM_PROGRAM_ID), r(broker.PERMISSION_PROGRAM_ID)]),
+      instruction(EPHEMERAL_SPL_PROGRAM_ID, new Uint8Array([7]), [rs(outsider.address), w(p.escrowEata), r(broker.PERMISSION_PROGRAM_ID), w(permission), r(SYSTEM_PROGRAM_ID), w(pd.buffer), w(pd.record), w(pd.metadata), r(DELEGATION_PROGRAM_ID), r(validator)]),
+    ], outsider),
+  );
+  if (o.send) {
+    check("an outsider's permission on the delegated escrow's eata is taken on L1", taken === "accepted", taken);
+    check("the permission is delegated on L1", await until(async () => (await owner(l1, permission)) === DELEGATION_PROGRAM_ID, 20_000));
+    const seen = async () => {
+      const read = await readAs(p.escrow, tokens[outsider.address]);
+      return read.data?.length >= 72 ? u64(read.data, 64) : shown(read);
+    };
+    check("the door no longer shows the escrow's 2 x 640 to an outsider", await until(async () => (await seen()) !== 2n * LOCK, 30_000), String(await seen()));
+    while (now() <= deadline + 1n) await wait(1000);
+    const cleared = await attempt(async () => inRollup("clear, by an outsider", [await P(broker.clear, { mandate, listing: p.listing })], outsider));
+    check("clear goes through the door (it does not touch the escrow)", cleared === "accepted", cleared);
+    const refund = async () => [await P(broker.claimRefundPrivate, { listing: p.listing, bidder: bob.address, usdcMint: U })];
+    const settle = async () => [await P(broker.settlePrivate, { mandate, listing: p.listing, winner: carol.address, mint: T, usdcMint: U, validator })];
+    const doorRefund = await attempt(async () => inRollup("claim_refund for bob through the door", await refund(), outsider));
+    check("the door refuses bob's refund: his 640 are held", doorRefund.includes("403"), doorRefund);
+    const doorSettle = await attempt(async () => inRollup("settle through the door", await settle(), outsider));
+    check("the door refuses settle: the block and carol's lock are held", doorSettle.includes("403"), doorSettle);
+    const ownRefund = await attempt(async () => send(o, er, "ER claim_refund on the rollup's own port", await refund(), outsider));
+    check("on the rollup's own port the program takes bob's refund", ownRefund === "accepted", ownRefund);
+    const ownSettle = await attempt(async () => send(o, er, "ER settle on the rollup's own port", await settle(), outsider));
+    check("on the rollup's own port the program takes settle", ownSettle === "accepted", ownSettle);
+    const failed = results.filter((x) => !x.pass);
+    console.log(`\n${results.length - failed.length} of ${results.length} checks passed`);
+    process.exit(failed.length ? 1 : 0);
+  }
 }
 
 // --- 8b. the winner-to-be takes everything out of the rollup ---------------------------------

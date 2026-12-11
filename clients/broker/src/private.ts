@@ -147,7 +147,7 @@ export async function openAuctionPrivate(program: Address, a: { agent: Address; 
   return instruction(program, new Data(Opcode.OPEN_AUCTION).u8(a.index), accounts);
 }
 
-/** 10 `place_bid` on a sealed book (the bidder, in the rollup): locks `cost(qty, px)` from the bidder's associated USDC account. */
+/** 10 `place_bid` on a sealed book (the bidder, in the rollup): locks the listing's `bidLock`, which the bid may cost no more than, from the bidder's associated USDC account. */
 export async function placeBidPrivate(program: Address, a: { bidder: Address; listing: Address; usdcMint: Address; px: Int; qty: Int }): Promise<Instruction> {
   const book = await bookPda(program, a.listing);
   const [config, source, escrow] = await Promise.all([configPda(program), ataPda(a.bidder, a.usdcMint), custodianPda(program, book).then((keeper) => ataPda(keeper, a.usdcMint))]);

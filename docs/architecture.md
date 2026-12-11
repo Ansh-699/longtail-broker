@@ -135,3 +135,4 @@ The agent drives both paths. In rollup mode (the private rollup: only the `per` 
 6. Privy server wallet policies on the plan in use; owner-keyed wallets need an authorization signature that is not built.
 7. Whether CoinGecko accepts reference values in rollup accounts and a 24 hour decision log for hackathon entries.
 8. `close_mandate`, and in SPL custody `settle`, need the recipient's associated token accounts to exist; the app creates the owner's and bidders create their own. In the private rollup the winner's are needed only on mainnet, when `withdraw_listing` pays it, and anyone may open them.
+9. An outsider can freeze a private listing, and the mandate with it, through the ephemeral token program, which takes any payer for a permission on, or a delegation of, another owner's eata (README, "Not verified"). Broker cannot undo either.
