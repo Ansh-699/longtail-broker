@@ -12,6 +12,15 @@
 // With --stranger-permission it stops after the two bids to show an outsider
 // freezing the auction (section 8x) and exits.
 //
+// With --squat a stranger first funds, on Solana, every address Broker had
+// the rollup create before round 5 (the board ["ref"], the book's
+// permission, the clearing crank ["crank", payer, listing]), opens and
+// delegates to a validator nobody runs the eatas of the custodians'
+// round-4 addresses ["custody", listing] and ["custody", book], and funds
+// the board's and the sealed bids' addresses at the first nonce the client
+// will try: those two are refused with AddressTaken and withFreshNonce takes
+// the next. Everything else must pass as without it.
+//
 // The program is loaded upgradeable with that authority, which signs
 // init_config as the admin: loaded without one ("$ID=<dir>/broker.so"),
 // upgrades are disabled and init_config is refused.
@@ -62,6 +71,7 @@
 // prints them.
 import { address, generateKeyPairSigner, lamports } from "@solana/kit";
 import {
+  ADDRESS_TAKEN,
   DELEGATION_PROGRAM_ID,
   Data,
   EPHEMERAL_SPL_PROGRAM_ID,
@@ -73,6 +83,7 @@ import {
   closeEphemeralAta,
   createAtaInstruction,
   createMintInstructions,
+  crankPda,
   delegateEphemeralAta,
   delegationPdas,
   depositSplTokens,
@@ -113,7 +124,8 @@ o.l1 = o.get("l1") ?? "http://127.0.0.1:8899";
 o.er = o.get("er") ?? "http://127.0.0.1:7799";
 o.validator ??= "mAGicPQYBMvcYveUZA5F5UNNwyHvfYh5xkLS2Fr1mev";
 const crank = o.has("crank");
-banner(o, `Broker end to end: local private rollup${crank ? ", with the Hydra crank" : ""}`);
+const squat = o.has("squat");
+banner(o, `Broker end to end: local private rollup${crank ? ", with the Hydra crank" : ""}${squat ? ", a stranger funding the old addresses first" : ""}`);
 if (!o.program) throw new Error("--program <broker id> (a per build; or BROKER_PROGRAM_ID)");
 if (![o.l1, o.er, o.door].every((url) => /^http:\/\/(127\.0\.0\.1|localhost)[:/]/.test(url))) throw new Error("local endpoints only: this script airdrops and makes throwaway keys");
 const program = address(o.program);
@@ -153,6 +165,15 @@ function measure(what, value) {
   console.log(`      measured: ${what}: ${value}`);
 }
 const since = (started) => `${Date.now() - started} ms`;
+/** The newest transaction on L1 that touched `account`: what undelegated it, once it is back. */
+const lastTx = async (account) => (await l1.getSignaturesForAddress(account, { limit: 1 }).send())[0] ?? null;
+/** Which Solana transactions carried the undelegations of `named` accounts, as a measurement line, and the latest slot among them. */
+async function landedIn(named) {
+  const found = await Promise.all(named.map(async ([name, account]) => [name, await lastTx(account)]));
+  const signatures = new Set(found.map(([, tx]) => tx?.signature));
+  const where = found.map(([name, tx]) => `${name} in slot ${tx?.slot} (${String(tx?.signature).slice(0, 8)})`).join(", ");
+  return { line: `${where}: ${signatures.size === 1 ? "one Solana transaction" : `${signatures.size} Solana transactions`}`, slot: Math.max(...found.map(([, tx]) => Number(tx?.slot ?? 0))), one: signatures.size === 1 };
+}
 /** Compute units a rollup transaction used, read on the rollup's own port. */
 async function unitsOf(sent) {
   if (!sent) return "unknown";
@@ -208,6 +229,28 @@ async function refused(label, sendIt, code) {
   } catch (error) {
     return check(label, error.code === code, broker.explain(String(error.message)) ?? String(error.message).split("\n")[0]);
   }
+}
+
+// --squat: the outsider plays the stranger. What it sends a target on Solana,
+// about the cost of blocking an address for good before round 5.
+const SQUAT = 1_000_000;
+const NOBODY = (await generateKeyPairSigner()).address;
+const fund = (target) => transferInstruction(outsider.address, target, SQUAT);
+/** withFreshNonce whose first try is `first` (a nonce a stranger funded the address of), recording each refusal's code. */
+async function freshAfter(first, attempt) {
+  const codes = [];
+  let tried = false;
+  const result = await withFreshNonce(async (fresh) => {
+    const nonce = !tried && first ? first : fresh;
+    tried = true;
+    try {
+      return await attempt(nonce);
+    } catch (error) {
+      codes.push(error.code);
+      throw error;
+    }
+  });
+  return { result, codes };
 }
 
 if (o.send) {
@@ -273,10 +316,15 @@ if (o.send) check("five wallets logged in to the door with a signed challenge", 
 
 // The board is made at a fresh nonce, which the payer keeps; a nonce whose
 // address someone funded is refused with AddressTaken and the next is tried.
-const refNonce = await withFreshNonce(async (nonce) => {
+const takenRef = squat ? newNonce() : null;
+if (squat) {
+  await onL1("a stranger funds the board's old address [\"ref\"] and its address at the nonce the client tries first", [fund(await pda(program, ["ref"])), fund(await broker.refPda(program, takenRef))], outsider);
+}
+const { result: refNonce, codes: refRefusals } = await freshAfter(takenRef, async (nonce) => {
   await inRollup("init_ref at a fresh nonce", [await P(broker.initRef, { reporter: admin.address, nonce })], admin);
   return nonce;
 });
+if (o.send && squat) check("init_ref at a nonce whose address a stranger funded is refused with AddressTaken, and the next nonce makes the board", refRefusals.length === 1 && refRefusals[0] === ADDRESS_TAKEN && Buffer.from(refNonce).toString("hex") !== Buffer.from(takenRef).toString("hex"), `refusals ${JSON.stringify(refRefusals)}`);
 const board = await broker.refPda(program, refNonce);
 const post = async () => P(broker.postRef, { reporter: admin.address, index: 0, mint: T, midPx: USD, confidence: 0, rToken: 10_000n * TOKEN, rUsdc: 10_000n * USD, feeBps: 30, publishTime: BigInt(Math.floor(Date.now() / 1000) - 1), refNonce });
 await inRollup("post_ref: 1.00 in a pool of 10,000 against 10,000", [await post()], admin);
@@ -326,6 +374,15 @@ if (o.send) {
 const custodyNonce = newNonce();
 const p = await broker.privateAccounts(program, mandate, 0, T, U, custodyNonce);
 const deadline = now() + AUCTION_SECONDS + 30n;
+if (squat) {
+  // Round 4's custodians, which anyone could work out before the listing existed.
+  const old = (of) => pda(program, ["custody", addressBytes(of)]);
+  const [oldSeller, oldKeeper] = await Promise.all([old(p.listing), old(p.book)]);
+  for (const [owner, mint] of [[oldSeller, T], [oldSeller, U], [oldKeeper, U]]) {
+    await onL1("a stranger opens an eata of a round-4 custodian address and delegates it to a validator nobody runs", [await initializeEphemeralAta({ payer: outsider.address, owner, mint }), await delegateEphemeralAta({ payer: outsider.address, owner, mint, validator: NOBODY })], outsider);
+  }
+  if (o.send) check("the stranger's eatas at the old custodians' addresses are delegated on L1", (await owner(l1, await eataPda(oldSeller, T))) === DELEGATION_PROGRAM_ID);
+}
 const agentAtStart = o.send ? (await l1.getBalance(agent.address, { commitment: "confirmed" }).send()).value : 0n;
 const agentNow = async () => (await l1.getBalance(agent.address, { commitment: "confirmed" }).send()).value;
 await onL1("list_block: 400 tokens in ephemeral custody, every bid locking 640 dollars", [await P(broker.listBlockPrivate, { agent: agent.address, mandate, n: 0, mint: T, usdcMint: U, blockQty: BLOCK, deadline, bidLock: LOCK, nonce: custodyNonce })], agent);
@@ -357,6 +414,7 @@ const ledgerAccounts = async () => {
 };
 const ledger = async () => new Map(await Promise.all((await ledgerAccounts()).map(async ([name, account]) => [name, await lamportsOf(l1, account)])));
 const ledgerBefore = o.send ? await ledger() : null;
+let eatasLanded = null;
 const delegated = await onL1("delegate_listing: the block deposited, the listing, the book and three eata accounts delegated, one instruction", [await P(broker.delegateListingPrivate, { agent: agent.address, mandate, n: 0, mint: T, usdcMint: U, custodyNonce })], agent);
 if (o.send) {
   measure("delegate_listing, from the agent on L1", `${agentListed - (await agentNow())} lamports (five accounts delegated, and the fee)`);
@@ -382,11 +440,20 @@ const payerBeforeOpen = o.send ? await lamportsOf(er, payer) : 0n;
 // A fresh auction nonce, which the book keeps: the sealed bids' address ends
 // with it and so does the crank's seed. One someone funded is refused
 // (AddressTaken) and the next is tried.
-const opened = await withFreshNonce(async (nonce) => {
+const takenAuction = squat ? newNonce() : null;
+if (squat) {
+  await onL1("a stranger funds the book's permission, the old crank address and the sealed bids' address at the nonce the client tries first", [
+    fund(await broker.permissionPda(p.book)),
+    fund(await crankPda(payer, addressBytes(p.listing))),
+    fund(await broker.bidsPda(program, p.book, takenAuction)),
+  ], outsider);
+}
+const { result: opened, codes: openRefusals } = await freshAfter(takenAuction, async (nonce) => {
   const sent = await inRollup(`post_ref and open_auction${crank ? " with the clearing crank" : ""}`, [await post(), await P(broker.openAuctionPrivate, { agent: agent.address, mandate, listing: p.listing, index: 0, crank, refNonce, nonce })], agent, [admin]);
   auctionNonce = Buffer.from(nonce).toString("hex");
   return sent;
 });
+if (o.send && squat) check("open_auction at a nonce whose sealed bids' address a stranger funded is refused with AddressTaken, and the next nonce opens it", openRefusals.length === 1 && openRefusals[0] === ADDRESS_TAKEN && auctionNonce !== Buffer.from(takenAuction).toString("hex"), `refusals ${JSON.stringify(openRefusals)}`);
 const bids = await broker.bidsPda(program, p.book, auctionNonce);
 if (o.send) {
   check("the book keeps the auction's nonce", (await decoded(er, p.book, broker.decodeBook))?.nonce === auctionNonce);
@@ -543,12 +610,21 @@ if (o.send) {
   const blockHome = await until(async () => (await owner(l1, p.blockEata)) === EPHEMERAL_SPL_PROGRAM_ID && u64((await accountBytes(l1, p.blockEata)).data, 64) === BLOCK);
   check("the block's eata holds the block on L1: nothing was paid to carol in the rollup", blockHome);
   measure("settle to both eatas back on L1", since(settledAt));
+  // (b) Could an action on the listing's commit withdraw the eatas as they
+  // land? Only if they land in the same Solana transaction.
+  const settledOnL1 = await landedIn([["listing", p.listing], ["block eata", p.blockEata], ["proceeds eata", p.proceedsEata]]);
+  measure("settle's undelegations on Solana", settledOnL1.line);
+  eatasLanded = { slot: settledOnL1.slot, at: Date.now() };
   measure("settle's commit and undelegate of the listing, from the program's payer", `${payerBeforeSettle - (await lamportsOf(er, payer))} lamports in the rollup (the custodian's two undelegations are sponsored)`);
 }
 
 // --- 11. the withdrawal by hand, then its replay ------------------------------------------------------
 const withdraw = async () => P(broker.withdrawListingPrivate, { mandate, listing: p.listing, mint: T, usdcMint: U, agent: agent.address, winner: carol.address, custodyNonce });
-await onL1("withdraw_listing, by hand (no action carries it on this path)", [await withdraw()], outsider);
+const withdrawn = await onL1("withdraw_listing, by hand (no action carries it on this path)", [await withdraw()], outsider);
+if (o.send && eatasLanded) {
+  const at = await l1.getSignatureStatuses([withdrawn.signature]).send();
+  measure("the window: the custodian's eatas undelegated on Solana, holding the block and the lock, until withdraw_listing emptied them", `${Number(at.value[0]?.slot ?? 0) - eatasLanded.slot} slots; ${since(eatasLanded.at)} from this script seeing them back to the withdrawal confirmed`);
+}
 const settledState = async () => (o.send ? decoded(l1, mandate, broker.decodeMandate) : null);
 if (o.send) {
   const m = await settledState();
@@ -568,10 +644,17 @@ if (o.send) {
 const sink = vaultU;
 const payerBeforeClose = o.send ? await lamportsOf(er, payer) : 0n;
 const closedAt = Date.now();
-const released = await inRollup("close_book in the rollup: the book and its escrow go back", [await P(broker.closeBookPrivate, { mandate, listing: p.listing, usdcMint: U, sink, agent: agent.address, validator, custodyNonce })], outsider);
+const closeInRollup = async () => [await P(broker.closeBookPrivate, { mandate, listing: p.listing, usdcMint: U, sink, agent: agent.address, validator, custodyNonce })];
+const released = await inRollup("close_book in the rollup: the book and its escrow go back", await closeInRollup(), outsider);
 if (o.send) {
+  // Round 4's review: the first call sets `released` before its commit
+  // lands, so a later call cannot schedule the commit again. What a second
+  // call does while the first's commit is under way:
+  const again = await send(o, er, "ER close_book in the rollup again, straight after", await closeInRollup(), outsider, [], () => {}).then(() => "accepted", (error) => `refused: ${String(error.message).split("\n")[0].slice(0, 160)} | ${(error.logs ?? []).filter((line) => /failed|Error|error/.test(line)).join(" | ").slice(0, 300)}`);
+  measure("a second close_book in the rollup, sent as soon as the first was confirmed there", again);
   check("the book is back on L1", await until(async () => (await owner(l1, p.book)) === program && (await owner(l1, p.escrowEata)) === EPHEMERAL_SPL_PROGRAM_ID));
   measure("close_book to the book and the escrow's eata back on L1", `${since(closedAt)}; ${payerBeforeClose - (await lamportsOf(er, payer))} lamports from the program's payer; ${await unitsOf(released)} compute units`);
+  measure("close_book's undelegations on Solana", (await landedIn([["book", p.book], ["escrow eata", p.escrowEata]])).line);
 }
 await onL1("close_book on L1", [await P(broker.closeBookPrivate, { mandate, listing: p.listing, usdcMint: U, sink, agent: agent.address, custodyNonce })], outsider);
 if (o.send) {
@@ -607,6 +690,11 @@ if (o.send) {
   const eata = await eataPda(bob.address, U);
   await until(async () => (await owner(l1, eata)) === EPHEMERAL_SPL_PROGRAM_ID && u64((await accountBytes(l1, eata)).data, 64) === 1_000n * USD);
   measure("bob's dollars: undelegation to the eata on L1 holding them", since(sent));
+  // Round 4's review: settle's retry undelegates the custodian's eatas
+  // again. What the rollup does with an undelegation of an eata already
+  // back on L1 (its owner signing, on the rollup's own port for the logs):
+  const again = await send(o, er, "ER bob's dollars undelegated again, once back on L1", [await undelegateEphemeralAta({ owner: bob.address, mint: U })], bob, [], () => {}).then(() => "accepted", (error) => `refused: ${String(error.message).split("\n")[0].slice(0, 160)} | ${(error.logs ?? []).filter((line) => /failed|Error|error/.test(line)).join(" | ").slice(0, 300)}`);
+  measure("an UndelegateEphemeralAta of an eata already back on L1", again);
 }
 // Carol's eatas came back in section 8b: only her unlocked dollars are left to withdraw.
 for (const [who, b, amount] of [["bob's dollars", bob, 1_000n * USD], ["carol's unlocked dollars", carol, 1_000n * USD - LOCK]]) {
