@@ -201,6 +201,7 @@ pub fn decide(v: &View) -> Action {
         return Action::Done(Done::Closed);
     }
     // Whatever state the mandate is in, a listing that is out comes home.
+    let mut book_waits = false;
     if let Some(l) = &v.listing {
         let auction_live = l.status == listing_status::OPEN && !ended;
         if auction_live && !l.opened && v.now < l.deadline {
@@ -212,10 +213,24 @@ pub fn decide(v: &View) -> Action {
                 Action::Wait(Wait::NoMarketData)
             };
         }
-        if let Some(action) = wind_down(v.now, l, ended) {
-            return action;
+        match wind_down(v.now, l, ended) {
+            // A private (cranked) book closes once every loser has claimed
+            // its refund, which the agent cannot do for bids it cannot read:
+            // it is tried when nothing else is to be done.
+            Some(Action::CloseBook) if l.cranked => book_waits = true,
+            Some(action) => return action,
+            None => {}
         }
     }
+    match after_listing(v) {
+        Action::Wait(_) | Action::Done(_) if book_waits => Action::CloseBook,
+        next => next,
+    }
+}
+
+/// The mandate's next step once its latest listing holds nothing up.
+fn after_listing(v: &View) -> Action {
+    let m = &v.mandate;
     if m.status == mandate_status::CANCELLED {
         return Action::Done(Done::Cancelled);
     }
@@ -398,6 +413,25 @@ mod tests {
         assert_eq!(decide(&v), Action::CloseBook);
         v.listing.as_mut().unwrap().book_open = false;
         assert_eq!(decide(&v), Action::Slice { qty: 30 * TOKEN });
+    }
+
+    #[test]
+    fn a_private_book_waiting_for_a_refund_holds_up_no_sale() {
+        // A private sale sold 300 of the 1,000 and is withdrawn. A loser has
+        // not claimed its refund, so the book cannot close, and the agent
+        // cannot claim it for the loser: the book is sealed.
+        let mut l = listing(listing_status::SETTLED);
+        (l.withdrawn, l.cranked) = (true, true);
+        let mut m = mandate(mandate_status::WORKING);
+        (m.qty_sold, m.listings) = (300 * TOKEN, 1);
+        let mut v = view(m, Some(l));
+        assert_eq!(decide(&v), Action::Slice { qty: 30 * TOKEN });
+        // With nothing else to do, the book is tried.
+        v.market = None;
+        assert_eq!(decide(&v), Action::CloseBook);
+        v.market = Some(market());
+        v.mandate.qty_sold = 1_000 * TOKEN;
+        assert_eq!(decide(&v), Action::CloseBook);
     }
 
     #[test]
