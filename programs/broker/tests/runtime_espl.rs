@@ -73,7 +73,15 @@ fn delegate(payer: &Address, e: &Address, validator: [u8; 32]) -> Instruction {
 /// mandate's vault.
 fn listed(world: &mut World) -> (Keypair, Address, Address) {
     let (owner, m) = world.owner_with_mandate(11, Terms::default());
-    let l = listing(&m, 0);
+    let agent = world.agent.insecure_clone();
+    world.env.send(list_ix(world, &m), &[&agent]).expect("list_block");
+    (owner, m, listing(&m, 0))
+}
+
+/// `list_block` of the whole 1,000 as the mandate's next listing, for five minutes.
+fn list_ix(world: &World, m: &Address) -> Instruction {
+    let m = *m;
+    let l = listing(&m, world.mandate_state(&m).listings);
     let (seller, keeper) = (custodian(&l), custodian(&book(&l)));
     let deadline = world.now() + 5 * MINUTE;
     let mut data = vec![LIST_BLOCK];
@@ -102,9 +110,7 @@ fn listed(world: &mut World) -> (Keypair, Address, Address) {
         w(eata(&seller, &USDC)),
         w(eata(&keeper, &USDC)),
     ];
-    let agent = world.agent.insecure_clone();
-    world.env.send(world.env.ix(data, accounts), &[&agent]).expect("list_block");
-    (owner, m, l)
+    world.env.ix(data, accounts)
 }
 
 /// `delegate_listing` of a private listing: the real program's deposit and
@@ -135,6 +141,30 @@ fn delegate_ix(world: &World, m: &Address, l: &Address) -> Instruction {
     accounts.extend(world.env.delegation_tail(l));
     accounts.extend(world.env.delegation_tail(&book(l)));
     world.env.ix(vec![DELEGATE_LISTING], accounts)
+}
+
+/// The custodians are `["custody", listing]` and `["custody", book]`, and a
+/// listing's address follows from its mandate and count, so anyone can work
+/// out the eatas of listing n before it exists, open one and delegate it to
+/// a validator nobody runs (round 4's review suspected this). The real
+/// programs show what that does to the listing.
+#[test]
+fn a_stranger_blocks_a_listing_before_it_is_listed() {
+    let Some(mut world) = world() else { return };
+    let (_owner, m) = world.owner_with_mandate(11, Terms::default());
+    let mallory = world.wallet(41, 0, 0);
+    for n in [0, 1] {
+        let l = listing(&m, n);
+        let e = eata(&custodian(&l), &MINT);
+        let open = espl(vec![spl::EphemeralSplDiscriminator::InitializeEphemeralAta as u8], vec![w(e), ws(mallory.pubkey()), r(custodian(&l)), r(MINT), r(SYSTEM)]);
+        world.env.send(open, &[&mallory]).expect("a stranger opens a listing's eata before it is listed");
+        world.env.send(delegate(&mallory.pubkey(), &e, NOBODY), &[&mallory]).expect("and delegates it to a validator nobody runs");
+    }
+    let agent = world.agent.insecure_clone();
+    world.env.send(list_ix(&world, &m), &[&agent]).expect("list_block takes the stranger's eata as already opened");
+    let refused = world.env.send(delegate_ix(&world, &m, &listing(&m, 0)), &[&agent]).expect_err("the listing cannot go to the rollup");
+    println!("delegate_listing over the stranger's eata: {}", refused.lines().next().unwrap_or_default());
+    assert!(world.env.is_delegated(&eata(&custodian(&listing(&m, 1)), &MINT)), "and the next listing is blocked already");
 }
 
 /// The block enters the listing custodian's eata in the instruction that
