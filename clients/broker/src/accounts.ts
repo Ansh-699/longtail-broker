@@ -39,7 +39,7 @@ export const LAYOUTS = {
     },
   },
   Listing: {
-    size: 232,
+    size: 240,
     disc: "BRKLISTG",
     fields: {
       status: 10,
@@ -63,12 +63,13 @@ export const LAYOUTS = {
       n: 208,
       committed_at: 216,
       bid_lock: 224,
+      custody_nonce: 232,
     },
   },
   Book: {
-    size: 1672,
+    size: 1680,
     disc: "BRKBOOK_",
-    fields: { count: 10, phase: 11, delegated: 12, released: 13, sealed: 14, listing: 16, escrow: 48, winner: 80, reserve_px: 112, opened_at: 120, nonce: 128, entries: 136 },
+    fields: { count: 10, phase: 11, delegated: 12, released: 13, sealed: 14, listing: 16, escrow: 48, winner: 80, reserve_px: 112, opened_at: 120, nonce: 128, custody_nonce: 136, entries: 144 },
   },
   Entry: { size: 96, fields: { bidder: 0, px: 32, qty: 40, locked: 48, at: 56, commitment: 64 } },
   Bids: { size: 1592, disc: "BRKBIDS_", fields: { book: 16, reserve_px: 48, entries: 56 } },
@@ -158,6 +159,8 @@ export function decodeListing(bytes: Uint8Array) {
     committedAt: v.i64(f.committed_at),
     /** What every direct bid locks; 0: its exact cost. */
     bidLock: v.u64(f.bid_lock),
+    /** The nonce from `list_block`: in the private rollup the custodians' addresses end with it. */
+    custodyNonce: hex(v.slice(f.custody_nonce, 8)),
   };
 }
 export type Listing = ReturnType<typeof decodeListing>;
@@ -207,6 +210,8 @@ export function decodeBook(bytes: Uint8Array) {
     openedAt: v.i64(f.opened_at),
     /** The private rollup's auction nonce (the clearing crank's seed ends with it); zeros before `open_auction`. */
     nonce: hex(v.slice(f.nonce, 8)),
+    /** The listing's custody nonce (the escrow's custodian's address ends with it). */
+    custodyNonce: hex(v.slice(f.custody_nonce, 8)),
     entries,
   };
 }

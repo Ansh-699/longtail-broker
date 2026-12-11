@@ -243,7 +243,7 @@ impl Seller {
                 let mut view = listing_view(l, *on_mainnet, opened, book_owner.is_some());
                 if private(l) && view.withdrawn && view.book_open {
                     // Every lock is `bid_lock`, and the escrow's balance shows in the rollup.
-                    let escrow = chain::ata(&self.chain.custodian(&self.chain.book(l_key)), &self.chain.usdc_mint);
+                    let escrow = chain::ata(&self.chain.custodian(&self.chain.book(l_key), &l.custody_nonce), &self.chain.usdc_mint);
                     view.locks_left = net::token_balance(&self.rollup, &escrow).await? >= l.bid_lock.max(1);
                 }
                 Some(view)
@@ -355,10 +355,12 @@ impl Seller {
                 } else {
                     0
                 };
+                // A fresh nonce: in the private rollup the custodians' addresses end with it.
+                let nonce = chain::new_nonce()?;
                 let list = if private {
-                    c.list_block_private(agent, key, m.listings, &m.mint, block_qty, deadline, bid_lock)
+                    c.list_block_private(agent, key, m.listings, &m.mint, block_qty, deadline, bid_lock, &nonce)
                 } else {
-                    c.list_block(agent, key, m.listings, &m.mint, block_qty, deadline, 0)
+                    c.list_block(agent, key, m.listings, &m.mint, block_qty, deadline, 0, &nonce)
                 };
                 let signature = self.submit(&self.l1, &self.wallet, list).await?;
                 let mut facts = facts;
@@ -375,7 +377,7 @@ impl Seller {
             }
             Action::Delegate => {
                 let (l_key, l, ..) = on_listing()?;
-                let delegate = if private(l) { c.delegate_listing_private(agent, key, l_key, &m.mint) } else { c.delegate_listing(agent, key, l_key) };
+                let delegate = if private(l) { c.delegate_listing_private(agent, key, l_key, &m.mint, &l.custody_nonce) } else { c.delegate_listing(agent, key, l_key) };
                 let signature = self.submit(&self.l1, &self.wallet, delegate).await?;
                 done("delegate", "Move the listing and its book into the rollup before bids are taken", json!({"action": "delegate", "listing": b58(l_key)}), vec![], signature)
             }
@@ -400,7 +402,7 @@ impl Seller {
             Action::Settle => {
                 let (l_key, l, on_mainnet, _) = on_listing()?;
                 let settle = if private(l) {
-                    c.settle_private(key, l_key, &l.winner, &m.mint, &chain::book_nonce(&self.rollup, c, l_key).await?)
+                    c.settle_private(key, l_key, &l.winner, &m.mint, &chain::book_nonce(&self.rollup, c, l_key).await?, &l.custody_nonce)
                 } else {
                     c.settle(key, l_key, &l.winner, &m.mint, l.delegated != 0)
                 };
@@ -416,7 +418,7 @@ impl Seller {
                 let (l_key, l, ..) = on_listing()?;
                 // A private listing's winner is paid here, on mainnet.
                 let withdraw = if private(l) {
-                    c.withdraw_listing_private(key, l_key, &m.mint, agent, (l.winner != [0; 32]).then_some(&l.winner))
+                    c.withdraw_listing_private(key, l_key, &m.mint, agent, (l.winner != [0; 32]).then_some(&l.winner), &l.custody_nonce)
                 } else {
                     c.withdraw_listing(key, l_key, &m.mint, agent)
                 };
@@ -441,7 +443,7 @@ impl Seller {
                 // to the bidder whoever sends them. A sealed book is closed
                 // once its bidders have claimed theirs.
                 let close = if private(l) {
-                    c.close_book_private(key, l_key, &sink, agent, in_rollup)
+                    c.close_book_private(key, l_key, &sink, agent, in_rollup, &l.custody_nonce)
                 } else {
                     for bidder in open_locks(rpc, c, l_key).await.unwrap_or_default() {
                         self.submit(rpc, &self.wallet, c.claim_refund(l_key, &bidder)).await?;

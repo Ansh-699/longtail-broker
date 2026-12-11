@@ -199,7 +199,11 @@ describe("the broker client against the Rust fixtures", () => {
     await expect(broker.revealBid(program, { listing: b, bidder: a, px: 1, qty: 1, salt: new Uint8Array(33) })).rejects.toThrow("32 bytes");
     await expect(broker.commitment(b, a, 1, 1, new Uint8Array(8))).rejects.toThrow("32 bytes");
     await expect(broker.placeBid(program, { bidder: a, listing: b, usdcMint: inputs.usdcMint, px: -1, qty: 1 })).rejects.toThrow(RangeError);
-    await expect(broker.listBlock(program, { agent: a, mandate: a, n: 2 ** 32, mint: inputs.mint, usdcMint: inputs.usdcMint, blockQty: 1, deadline: 1 })).rejects.toThrow(RangeError);
+    await expect(broker.listBlock(program, { agent: a, mandate: a, n: 2 ** 32, mint: inputs.mint, usdcMint: inputs.usdcMint, blockQty: 1, deadline: 1, nonce: "0102030405060708" })).rejects.toThrow(RangeError);
+    // A nonce is 8 bytes, as bytes or hex.
+    for (const nonce of ["01020304050607", "010203040506070809", new Uint8Array(7)]) {
+      await expect(broker.listBlock(program, { agent: a, mandate: a, n: 0, mint: inputs.mint, usdcMint: inputs.usdcMint, blockQty: 1, deadline: 1, nonce })).rejects.toThrow(RangeError);
+    }
   });
 
   it("does the program's arithmetic", async () => {

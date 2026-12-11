@@ -252,6 +252,10 @@ pub struct Listing {
     /// moves by the same amount for every bid. Zero: a bid locks its exact
     /// cost (local mode and commit-and-reveal, where it is the bidder's).
     pub bid_lock: u64,
+    /// The agent's nonce from `list_block`: in ephemeral custody the
+    /// custodians are `["custody", listing, nonce]` and `["custody", book,
+    /// nonce]`, so nobody can know their eatas before the listing exists.
+    pub custody_nonce: [u8; 8],
 }
 
 impl Listing {
@@ -332,6 +336,9 @@ pub struct Book {
     /// nonce]` and the clearing crank's seed ends with it, so nobody can
     /// know their addresses before they exist. Zero before then.
     pub nonce: [u8; 8],
+    /// The listing's `custody_nonce` (the escrow's custodian's address ends
+    /// with it), for the calls that take only the book.
+    pub custody_nonce: [u8; 8],
     pub entries: [Entry; MAX_BIDS],
 }
 
@@ -418,9 +425,9 @@ const _: () = {
     assert!(size_of::<Config>() == 256);
     assert!(size_of::<Payer>() == 32);
     assert!(size_of::<Mandate>() == 256);
-    assert!(size_of::<Listing>() == 232);
+    assert!(size_of::<Listing>() == 240);
     assert!(size_of::<Entry>() == 96);
-    assert!(size_of::<Book>() == 1672);
+    assert!(size_of::<Book>() == 1680);
     assert!(size_of::<Bids>() == 1592);
     assert!(size_of::<RefSlot>() == 88);
     assert!(size_of::<RefBoard>() == 1424);

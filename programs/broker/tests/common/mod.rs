@@ -40,6 +40,9 @@ pub fn config() -> Address {
 pub fn payer_pda() -> Address {
     pda(&[PAYER_SEED])
 }
+/// The nonce the helpers list blocks with (in ephemeral custody the
+/// custodians' addresses end with it).
+pub const LIST_NONCE: [u8; 8] = [4; 8];
 /// The nonce the helpers make the reference board at.
 pub const REF_NONCE: [u8; 8] = [9; 8];
 /// The reference board at `nonce`: `["ref", nonce]`.
@@ -380,6 +383,7 @@ impl World {
         data.extend_from_slice(&block_qty.to_le_bytes());
         data.extend_from_slice(&deadline.to_le_bytes());
         data.extend_from_slice(&self.bid_lock.to_le_bytes());
+        data.extend_from_slice(&LIST_NONCE);
         let accounts = vec![
             ws(*agent),
             r(config()),

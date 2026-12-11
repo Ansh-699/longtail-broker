@@ -49,9 +49,10 @@ fn global_vault(mint: &Address) -> Address {
 fn permission_of(account: &Address) -> Address {
     acl::permission_pda_from_permissioned_account(account)
 }
-/// The custodian of a listing or a book: `["custody", of]`.
+/// The custodian of a listing or a book: `["custody", of, nonce]`, at the
+/// nonce the helpers list with.
 fn custodian(of: &Address) -> Address {
-    Address::find_program_address(&[CUSTODY_SEED, of.as_ref()], &ID).0
+    Address::find_program_address(&[CUSTODY_SEED, of.as_ref(), &LIST_NONCE], &ID).0
 }
 /// The auction nonce the tests open with.
 const OPEN_NONCE: [u8; 8] = [5; 8];
@@ -130,6 +131,7 @@ fn list_ix(world: &World, mandate: &Address, block: u64, deadline: i64) -> Instr
     data.extend_from_slice(&block.to_le_bytes());
     data.extend_from_slice(&deadline.to_le_bytes());
     data.extend_from_slice(&world.bid_lock.to_le_bytes());
+    data.extend_from_slice(&LIST_NONCE);
     let accounts = vec![
         ws(world.agent.pubkey()),
         r(config()),
@@ -1620,13 +1622,13 @@ fn record_private_sale() -> String {
 
     let ix = list_ix(&world, &m, BLOCK, deadline);
     let meta = send_agent(&mut world, ix).unwrap();
-    tape.ix(&world, "listBlockPrivate", &with(&[("agent", q(agent)), ("mandate", q(m)), ("n", "0".into()), ("blockQty", q(BLOCK)), ("deadline", q(deadline)), ("bidLock", q(LOCK))]));
+    tape.ix(&world, "listBlockPrivate", &with(&[("agent", q(agent)), ("mandate", q(m)), ("n", "0".into()), ("blockQty", q(BLOCK)), ("deadline", q(deadline)), ("bidLock", q(LOCK)), ("nonce", q(hex(&LIST_NONCE)))]));
     let init = |owner: Address, mint: Address| ("initializeEphemeralAta", vec![("payer", q(agent)), ("owner", q(owner)), ("mint", q(mint))]);
     tape.espl(&meta, &[init(c.seller, MINT), init(c.seller, USDC), init(c.keeper, USDC)]);
 
     let ix = delegate_ix(&world, &m, &c);
     let meta = send_agent(&mut world, ix).unwrap();
-    tape.ix(&world, "delegateListingPrivate", &with(&[("agent", q(agent)), ("mandate", q(m)), ("n", "0".into())]));
+    tape.ix(&world, "delegateListingPrivate", &with(&[("agent", q(agent)), ("mandate", q(m)), ("n", "0".into()), ("custodyNonce", q(hex(&LIST_NONCE)))]));
     let delegate = |owner: Address, mint: Address| ("delegateEphemeralAta", vec![("payer", q(agent)), ("owner", q(owner)), ("mint", q(mint)), ("validator", q(validator))]);
     let deposit = ("depositSplTokens", vec![("authority", q(m)), ("owner", q(c.seller)), ("mint", q(MINT)), ("source", q(vault(&m, &MINT))), ("amount", q(BLOCK))]);
     tape.espl(&meta, &[deposit, delegate(c.seller, MINT), delegate(c.seller, USDC), delegate(c.keeper, USDC)]);
@@ -1644,18 +1646,18 @@ fn record_private_sale() -> String {
     world.env.mint_to(&MINT, &carol.pubkey(), 0);
     for (bidder, px, qty) in [(&bob, 1_100_000u64, 300 * TOKEN), (&carol, 1_200_000, BLOCK)] {
         world.env.send(bid_ix(&world, &bidder.pubkey(), &c, px, qty), &[bidder]).unwrap();
-        tape.ix(&world, "placeBidPrivate", &[("bidder", q(bidder.pubkey())), ("listing", q(c.listing)), ("usdcMint", q(USDC)), ("px", q(px)), ("qty", q(qty)), ("nonce", q(hex(&OPEN_NONCE)))]);
+        tape.ix(&world, "placeBidPrivate", &[("bidder", q(bidder.pubkey())), ("listing", q(c.listing)), ("usdcMint", q(USDC)), ("px", q(px)), ("qty", q(qty)), ("nonce", q(hex(&OPEN_NONCE))), ("custodyNonce", q(hex(&LIST_NONCE)))]);
     }
     world.env.set_time(deadline);
     world.clear(&m, &c.listing).unwrap();
     tape.ix(&world, "clearPrivate", &[("mandate", q(m)), ("listing", q(c.listing)), ("nonce", q(hex(&OPEN_NONCE)))]);
 
     let meta = world.env.send_payer(settle_ix(&world, &m, &c, &carol.pubkey())).unwrap();
-    tape.ix(&world, "settlePrivate", &with(&[("mandate", q(m)), ("listing", q(c.listing)), ("winner", q(carol.pubkey())), ("validator", q(validator)), ("nonce", q(hex(&OPEN_NONCE)))]));
+    tape.ix(&world, "settlePrivate", &with(&[("mandate", q(m)), ("listing", q(c.listing)), ("winner", q(carol.pubkey())), ("validator", q(validator)), ("nonce", q(hex(&OPEN_NONCE))), ("custodyNonce", q(hex(&LIST_NONCE)))]));
     let undelegate = |owner: Address, mint: Address| ("undelegateEphemeralAta", vec![("owner", q(owner)), ("mint", q(mint))]);
     tape.espl(&meta, &[undelegate(c.seller, MINT), undelegate(c.seller, USDC)]);
     world.env.send_payer(refund_ix(&world, &c, &bob.pubkey())).unwrap();
-    tape.ix(&world, "claimRefundPrivate", &[("listing", q(c.listing)), ("bidder", q(bob.pubkey())), ("usdcMint", q(USDC)), ("nonce", q(hex(&OPEN_NONCE)))]);
+    tape.ix(&world, "claimRefundPrivate", &[("listing", q(c.listing)), ("bidder", q(bob.pubkey())), ("usdcMint", q(USDC)), ("nonce", q(hex(&OPEN_NONCE))), ("custodyNonce", q(hex(&LIST_NONCE)))]);
 
     world.env.leave_rollup(&[c.listing]);
     let n = 0u32.to_le_bytes();
@@ -1663,7 +1665,7 @@ fn record_private_sale() -> String {
     install_eata(&mut world, &c.seller, &MINT, BLOCK);
     install_eata(&mut world, &c.seller, &USDC, LOCK);
     let meta = world.env.send_payer(withdraw_ix(&world, &m, &c)).unwrap();
-    tape.ix(&world, "withdrawListingPrivate", &with(&[("mandate", q(m)), ("listing", q(c.listing)), ("agent", q(agent)), ("winner", q(carol.pubkey()))]));
+    tape.ix(&world, "withdrawListingPrivate", &with(&[("mandate", q(m)), ("listing", q(c.listing)), ("agent", q(agent)), ("winner", q(carol.pubkey())), ("custodyNonce", q(hex(&LIST_NONCE)))]));
     let withdrawal = |mint: Address, amount: u64| ("withdrawSplTokens", vec![("owner", q(c.seller)), ("mint", q(mint)), ("amount", q(amount))]);
     let close = |owner: Address, mint: Address| ("closeEphemeralAta", vec![("owner", q(owner)), ("mint", q(mint)), ("recipient", q(agent))]);
     tape.espl(&meta, &[withdrawal(MINT, BLOCK), close(c.seller, MINT), withdrawal(USDC, LOCK), close(c.seller, USDC)]);
@@ -1677,6 +1679,7 @@ fn record_private_sale() -> String {
             ("sink", q(sink)),
             ("agent", q(agent)),
             ("validator", validator.map(q).unwrap_or("null".into())),
+            ("custodyNonce", q(hex(&LIST_NONCE))),
         ]
     };
     let meta = world.env.send_payer(close_book_ix(&world, &m, &c, true)).unwrap();

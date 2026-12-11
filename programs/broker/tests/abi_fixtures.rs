@@ -217,6 +217,7 @@ fn listing_values(l: &Listing) -> String {
         ("n", l.n.to_string()),
         ("committedAt", q(l.committed_at)),
         ("bidLock", q(l.bid_lock)),
+        ("custodyNonce", q(hex(&l.custody_nonce))),
     ])
 }
 
@@ -250,6 +251,7 @@ fn book_values(b: &Book) -> String {
         ("reservePx", q(b.reserve_px)),
         ("openedAt", q(b.opened_at)),
         ("nonce", q(hex(&b.nonce))),
+        ("custodyNonce", q(hex(&b.custody_nonce))),
         ("entries", list(&entries)),
     ])
 }
@@ -462,6 +464,7 @@ fn build() -> String {
             ("usdcMint", q(USDC)),
             ("blockQty", q(BLOCK)),
             ("deadline", q(deadline)),
+            ("nonce", q(hex(&LIST_NONCE))),
         ],
     );
     world.delegate_as(&agent_key, &m, &l).unwrap();
@@ -774,7 +777,7 @@ fn build() -> String {
                 [
                     status, withdrawn, mode, custody, delegated, delivered, mandate, winner, block_t,
                     proceeds_account, block_qty, min_px, clear_px, clear_qty, proceeds,
-                    min_bid_qty, deadline, reveal_until, n, committed_at, bid_lock
+                    min_bid_qty, deadline, reveal_until, n, committed_at, bid_lock, custody_nonce
                 ]
             )
         ),
@@ -782,7 +785,7 @@ fn build() -> String {
             "\"Book\": {}",
             layout!(
                 Book,
-                [count, phase, delegated, released, sealed, listing, escrow, winner, reserve_px, opened_at, nonce, entries]
+                [count, phase, delegated, released, sealed, listing, escrow, winner, reserve_px, opened_at, nonce, custody_nonce, entries]
             )
         ),
         format!("\"Bids\": {}", layout!(Bids, [book, reserve_px, entries])),

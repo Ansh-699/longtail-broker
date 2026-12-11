@@ -84,6 +84,7 @@ import {
   initializeEphemeralAta,
   initializeGlobalVault,
   mintToInstruction,
+  newNonce,
   pda,
   r,
   rs,
@@ -320,11 +321,14 @@ if (o.send) {
 }
 
 // --- 5. list and delegate the block ----------------------------------------------------
-const p = await broker.privateAccounts(program, mandate, 0, T, U);
+// The listing's custody nonce: the custodians' addresses end with it, so
+// nobody can prepare their eatas before the listing exists.
+const custodyNonce = newNonce();
+const p = await broker.privateAccounts(program, mandate, 0, T, U, custodyNonce);
 const deadline = now() + AUCTION_SECONDS + 30n;
 const agentAtStart = o.send ? (await l1.getBalance(agent.address, { commitment: "confirmed" }).send()).value : 0n;
 const agentNow = async () => (await l1.getBalance(agent.address, { commitment: "confirmed" }).send()).value;
-await onL1("list_block: 400 tokens in ephemeral custody, every bid locking 640 dollars", [await P(broker.listBlockPrivate, { agent: agent.address, mandate, n: 0, mint: T, usdcMint: U, blockQty: BLOCK, deadline, bidLock: LOCK })], agent);
+await onL1("list_block: 400 tokens in ephemeral custody, every bid locking 640 dollars", [await P(broker.listBlockPrivate, { agent: agent.address, mandate, n: 0, mint: T, usdcMint: U, blockQty: BLOCK, deadline, bidLock: LOCK, nonce: custodyNonce })], agent);
 if (o.send) {
   const listing = await decoded(l1, p.listing, broker.decodeListing);
   check("the listing holds the block in ephemeral custody, with the fixed lock", listing?.custody === broker.Custody.Ephemeral && listing?.blockQty === BLOCK && listing?.bidLock === LOCK);
@@ -353,7 +357,7 @@ const ledgerAccounts = async () => {
 };
 const ledger = async () => new Map(await Promise.all((await ledgerAccounts()).map(async ([name, account]) => [name, await lamportsOf(l1, account)])));
 const ledgerBefore = o.send ? await ledger() : null;
-const delegated = await onL1("delegate_listing: the block deposited, the listing, the book and three eata accounts delegated, one instruction", [await P(broker.delegateListingPrivate, { agent: agent.address, mandate, n: 0, mint: T, usdcMint: U })], agent);
+const delegated = await onL1("delegate_listing: the block deposited, the listing, the book and three eata accounts delegated, one instruction", [await P(broker.delegateListingPrivate, { agent: agent.address, mandate, n: 0, mint: T, usdcMint: U, custodyNonce })], agent);
 if (o.send) {
   measure("delegate_listing, from the agent on L1", `${agentListed - (await agentNow())} lamports (five accounts delegated, and the fee)`);
   const tx = await l1.getTransaction(delegated.signature, { encoding: "base64", maxSupportedTransactionVersion: 0, commitment: "confirmed" }).send().catch(() => null);
@@ -370,7 +374,7 @@ if (o.send) {
 // The auction's nonce: the book keeps it from open_auction on, and the sealed
 // bids are at ["bids", book, nonce]; zeros before (no bids account yet).
 let auctionNonce = "0000000000000000";
-const bid = (b, px, qty) => P(broker.placeBidPrivate, { bidder: b.address, listing: p.listing, usdcMint: U, px, qty, nonce: auctionNonce });
+const bid = (b, px, qty) => P(broker.placeBidPrivate, { bidder: b.address, listing: p.listing, usdcMint: U, px, qty, nonce: auctionNonce, custodyNonce });
 await refused("a bid before open_auction (the book is not sealed) is refused", async () => inRollup("place_bid before the seal", [await bid(bob, 1_100_000n, 300n * TOKEN)], bob), NOT_SEALED);
 
 // --- 7. open: the sealed bids made and sealed, then the reserve ------------------------------
@@ -474,8 +478,8 @@ if (o.has("stranger-permission")) {
     while (now() <= deadline + 1n) await wait(1000);
     const cleared = await attempt(async () => inRollup("clear, by an outsider", [await P(broker.clear, { mandate, listing: p.listing, nonce: auctionNonce })], outsider));
     check("clear goes through the door (it does not touch the escrow)", cleared === "accepted", cleared);
-    const refund = async () => [await P(broker.claimRefundPrivate, { listing: p.listing, bidder: bob.address, usdcMint: U, nonce: auctionNonce })];
-    const settle = async () => [await P(broker.settlePrivate, { mandate, listing: p.listing, winner: carol.address, mint: T, usdcMint: U, validator, nonce: auctionNonce })];
+    const refund = async () => [await P(broker.claimRefundPrivate, { listing: p.listing, bidder: bob.address, usdcMint: U, nonce: auctionNonce, custodyNonce })];
+    const settle = async () => [await P(broker.settlePrivate, { mandate, listing: p.listing, winner: carol.address, mint: T, usdcMint: U, validator, nonce: auctionNonce, custodyNonce })];
     const doorRefund = await attempt(async () => inRollup("claim_refund for bob through the door", await refund(), outsider));
     check("the door refuses bob's refund: his 640 are held", doorRefund.includes("403"), doorRefund);
     const doorSettle = await attempt(async () => inRollup("settle through the door", await settle(), outsider));
@@ -526,8 +530,8 @@ if (o.send) {
 // --- 10. settlement in the rollup, the listing back on L1 ---------------------------------------------
 const payerBeforeSettle = o.send ? await lamportsOf(er, payer) : 0n;
 const settledAt = Date.now();
-const settled = await inRollup("settle, by an outsider, the winner out of the rollup", [await P(broker.settlePrivate, { mandate, listing: p.listing, winner: carol.address, mint: T, usdcMint: U, validator, nonce: auctionNonce })], outsider);
-await inRollup("claim_refund for bob, by an outsider (paid to bob)", [await P(broker.claimRefundPrivate, { listing: p.listing, bidder: bob.address, usdcMint: U, nonce: auctionNonce })], outsider);
+const settled = await inRollup("settle, by an outsider, the winner out of the rollup", [await P(broker.settlePrivate, { mandate, listing: p.listing, winner: carol.address, mint: T, usdcMint: U, validator, nonce: auctionNonce, custodyNonce })], outsider);
+await inRollup("claim_refund for bob, by an outsider (paid to bob)", [await P(broker.claimRefundPrivate, { listing: p.listing, bidder: bob.address, usdcMint: U, nonce: auctionNonce, custodyNonce })], outsider);
 if (o.send) {
   check("in the rollup bob has every dollar back", (await balance(er, await ataPda(bob.address, U))) === 1_000n * USD);
   const back = await until(async () => (await owner(l1, p.listing)) === program && (await listingState(l1))?.status === broker.ListingStatus.Settled);
@@ -543,7 +547,7 @@ if (o.send) {
 }
 
 // --- 11. the withdrawal by hand, then its replay ------------------------------------------------------
-const withdraw = async () => P(broker.withdrawListingPrivate, { mandate, listing: p.listing, mint: T, usdcMint: U, agent: agent.address, winner: carol.address });
+const withdraw = async () => P(broker.withdrawListingPrivate, { mandate, listing: p.listing, mint: T, usdcMint: U, agent: agent.address, winner: carol.address, custodyNonce });
 await onL1("withdraw_listing, by hand (no action carries it on this path)", [await withdraw()], outsider);
 const settledState = async () => (o.send ? decoded(l1, mandate, broker.decodeMandate) : null);
 if (o.send) {
@@ -564,12 +568,12 @@ if (o.send) {
 const sink = vaultU;
 const payerBeforeClose = o.send ? await lamportsOf(er, payer) : 0n;
 const closedAt = Date.now();
-const released = await inRollup("close_book in the rollup: the book and its escrow go back", [await P(broker.closeBookPrivate, { mandate, listing: p.listing, usdcMint: U, sink, agent: agent.address, validator })], outsider);
+const released = await inRollup("close_book in the rollup: the book and its escrow go back", [await P(broker.closeBookPrivate, { mandate, listing: p.listing, usdcMint: U, sink, agent: agent.address, validator, custodyNonce })], outsider);
 if (o.send) {
   check("the book is back on L1", await until(async () => (await owner(l1, p.book)) === program && (await owner(l1, p.escrowEata)) === EPHEMERAL_SPL_PROGRAM_ID));
   measure("close_book to the book and the escrow's eata back on L1", `${since(closedAt)}; ${payerBeforeClose - (await lamportsOf(er, payer))} lamports from the program's payer; ${await unitsOf(released)} compute units`);
 }
-await onL1("close_book on L1", [await P(broker.closeBookPrivate, { mandate, listing: p.listing, usdcMint: U, sink, agent: agent.address })], outsider);
+await onL1("close_book on L1", [await P(broker.closeBookPrivate, { mandate, listing: p.listing, usdcMint: U, sink, agent: agent.address, custodyNonce })], outsider);
 if (o.send) {
   check("the escrow's eata is closed on L1 too", (await accountBytes(l1, p.escrowEata)) === null);
   measure("the agent's net cost on L1 for the listing, once withdrawn and its book closed", `${agentAtStart - (await agentNow())} lamports (the listing's record, the delegation program's fees, two transaction fees)`);

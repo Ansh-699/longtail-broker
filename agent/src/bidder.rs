@@ -164,7 +164,7 @@ impl Bidder {
                 let instruction = if sealed {
                     c.place_sealed_bid(&me, key, &commitment(key, &me, bid.px, bid.qty, &salt), bid.locked)
                 } else if private {
-                    c.place_bid_private(&me, key, bid.px, bid.qty, &chain::book_nonce(&self.rollup, c, key).await?)
+                    c.place_bid_private(&me, key, bid.px, bid.qty, &chain::book_nonce(&self.rollup, c, key).await?, &l.custody_nonce)
                 } else {
                     c.place_bid(&me, key, bid.px, bid.qty)
                 };
@@ -188,7 +188,7 @@ impl Bidder {
                             Err(_) => true,
                         };
                     if still_locked {
-                        let refund = if private { c.claim_refund_private(key, &me, &chain::book_nonce(&self.rollup, c, key).await?) } else { c.claim_refund(key, &me) };
+                        let refund = if private { c.claim_refund_private(key, &me, &chain::book_nonce(&self.rollup, c, key).await?, &l.custody_nonce) } else { c.claim_refund(key, &me) };
                         self.submit(&self.rollup, refund).await?;
                     }
                 } else if let (Kind::House { agent, .. }, listing_status::SETTLED) = (&self.kind, status) {

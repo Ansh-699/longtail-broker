@@ -137,7 +137,7 @@ await step(
 );
 const deadline = (await chainTime()) + BigInt(AUCTION_SECONDS);
 const { listing } = await broker.listingAccounts(program, mandate, 0);
-await step("list_block: 400 tokens", [await P(broker.listBlock, { agent: agent.address, mandate, n: 0, mint: T, usdcMint: U, blockQty: 400n * TOKEN, deadline })], agent);
+await step("list_block: 400 tokens", [await P(broker.listBlock, { agent: agent.address, mandate, n: 0, mint: T, usdcMint: U, blockQty: 400n * TOKEN, deadline, nonce: newNonce() })], agent);
 await step("delegate_listing: a check only in local mode", [await P(broker.delegateListing, { agent: agent.address, mandate, listing, rollup: false })], agent);
 await step("post_ref and open_auction", [await post()], admin);
 await step("open_auction", [await P(broker.openAuction, { agent: agent.address, mandate, listing, index: 0, refNonce })], agent);

@@ -415,8 +415,8 @@ pub fn settle(program_id: &Address, accounts: &[AccountView]) -> ProgramResult {
     let (custodians, bids, rest) = match (l.custody, rest) {
         (custody_kind::EPHEMERAL, [seller, keeper, bids, rest @ ..]) => (
             Some((
-                crate::sealed::Custodian::check(program_id, seller, listing.address())?,
-                crate::sealed::Custodian::check(program_id, keeper, book.address())?,
+                crate::sealed::Custodian::check(program_id, seller, listing.address(), &l.custody_nonce)?,
+                crate::sealed::Custodian::check(program_id, keeper, book.address(), &l.custody_nonce)?,
             )),
             Some(bids),
             rest,
@@ -560,6 +560,8 @@ pub fn claim_refund(
         return Err(Error::NotCleared.into());
     }
     let (listing_key, bb, winner) = (b.listing, [b.bump], b.winner);
+    #[cfg(feature = "per")]
+    let custody_nonce = b.custody_nonce;
     let Book { count, sealed, nonce, entries, reserve_px, escrow: escrow_key, .. } = b;
     let (entries, _) = ledger(program_id, book, *sealed, nonce, entries, reserve_px, rest.get(1))?;
     let index = find(entries, &bidder).ok_or(Error::NothingToRefund)?;
@@ -582,7 +584,7 @@ pub fn claim_refund(
     #[cfg(feature = "per")]
     let custodian = match rest {
         _ if token::authority_of(escrow)? == book.address().to_bytes() => None,
-        [custody, ..] => Some(crate::sealed::Custodian::check(program_id, custody, book.address())?),
+        [custody, ..] => Some(crate::sealed::Custodian::check(program_id, custody, book.address(), &custody_nonce)?),
         [] => return Err(ProgramError::NotEnoughAccountKeys),
     };
     #[cfg(feature = "per")]
@@ -645,7 +647,7 @@ pub fn close_book(program_id: &Address, accounts: &[AccountView]) -> ProgramResu
         #[cfg(feature = "per")]
         let rest = match (load_listing(listing, program_id, true)?.custody, rest) {
             (custody_kind::EPHEMERAL, [custody, rest @ ..]) => {
-                let keeper = crate::sealed::Custodian::check(program_id, custody, book.address())?;
+                let keeper = crate::sealed::Custodian::check(program_id, custody, book.address(), &b.custody_nonce)?;
                 let usdc = Address::new_from_array(state.usdc_mint);
                 crate::sealed::release_custody(&keeper, &[(escrow, &usdc)], rest)?
             }
@@ -674,7 +676,7 @@ pub fn close_book(program_id: &Address, accounts: &[AccountView]) -> ProgramResu
     #[cfg(feature = "per")]
     let custodian = match (l.custody, rest) {
         (custody_kind::EPHEMERAL, [custody, rest @ ..]) => {
-            let keeper = crate::sealed::Custodian::check(program_id, custody, book.address())?;
+            let keeper = crate::sealed::Custodian::check(program_id, custody, book.address(), &b.custody_nonce)?;
             crate::sealed::exit_escrow(&keeper, escrow, token_program, agent, b.delegated != 0, rest)?;
             Some(keeper)
         }

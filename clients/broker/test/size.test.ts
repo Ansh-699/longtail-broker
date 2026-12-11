@@ -38,8 +38,9 @@ describe("a private listing's transactions fit Solana's 1,232 bytes", () => {
   // the deposit itself, and must keep fitting.
   it("deposits in the transaction that delegates, which fits; listing and delegating together would not", async () => {
     const mandate = await broker.mandatePda(program, owner, 0);
-    const list = await broker.listBlockPrivate(program, { agent, mandate, n: 0, mint, usdcMint, blockQty: 400n, deadline: 1n, bidLock: 640n });
-    const delegate = await broker.delegateListingPrivate(program, { agent, mandate, n: 0, mint, usdcMint });
+    const nonce = "0102030405060708";
+    const list = await broker.listBlockPrivate(program, { agent, mandate, n: 0, mint, usdcMint, blockQty: 400n, deadline: 1n, bidLock: 640n, nonce });
+    const delegate = await broker.delegateListingPrivate(program, { agent, mandate, n: 0, mint, usdcMint, custodyNonce: nonce });
     const [one, two, both] = [size([list]), size([delegate]), size([list, delegate])];
     console.log(`list_block ${one} bytes (${keys([list])} keys), delegate_listing with the deposit ${two} bytes (${keys([delegate])} keys), both ${both} bytes (${keys([list, delegate])} keys); the limit ${LIMIT}`);
     expect(one).toBeLessThanOrEqual(LIMIT);

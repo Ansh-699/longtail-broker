@@ -129,12 +129,17 @@ export interface ListBlock {
    * at the minimum price). Required in the private rollup; omit (0) for the exact cost or commit and reveal.
    */
   bidLock?: Int;
+  /**
+   * A fresh nonce (rollup-kit-web's `newNonce`), which the listing and its book keep (`custodyNonce`): in
+   * the private rollup the custodians' addresses end with it.
+   */
+  nonce: Nonce;
 }
 
 /** 5 `list_block` (mainnet; the agent). SPL custody. */
 export async function listBlock(program: Address, a: ListBlock): Promise<Instruction> {
   const [config, vaultT, l] = await Promise.all([configPda(program), vaultPda(program, a.mandate, a.mint), listingAccounts(program, a.mandate, a.n)]);
-  const data = new Data(Opcode.LIST_BLOCK).u64(a.blockQty).i64(a.deadline).u64(a.bidLock ?? 0);
+  const data = new Data(Opcode.LIST_BLOCK).u64(a.blockQty).i64(a.deadline).u64(a.bidLock ?? 0).raw(nonceBytes(a.nonce));
   return instruction(program, data, [
     ws(a.agent),
     r(config),

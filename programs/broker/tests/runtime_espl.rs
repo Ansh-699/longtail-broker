@@ -52,8 +52,9 @@ fn eata(user: &Address, mint: &Address) -> Address {
 fn gv(mint: &Address) -> Address {
     spl::GlobalVault::find_pda(mint).0
 }
+/// The custodian of a listing or a book at the nonce the helpers list with.
 fn custodian(of: &Address) -> Address {
-    Address::find_program_address(&[CUSTODY_SEED, of.as_ref()], &ID).0
+    Address::find_program_address(&[CUSTODY_SEED, of.as_ref(), &LIST_NONCE], &ID).0
 }
 fn espl(data: Vec<u8>, accounts: Vec<AccountMeta>) -> Instruction {
     Instruction { program_id: ESPL, accounts, data }
@@ -88,6 +89,7 @@ fn list_ix(world: &World, m: &Address) -> Instruction {
     data.extend_from_slice(&(1_000 * TOKEN).to_le_bytes());
     data.extend_from_slice(&deadline.to_le_bytes());
     data.extend_from_slice(&world.bid_lock.to_le_bytes());
+    data.extend_from_slice(&LIST_NONCE);
     let accounts = vec![
         ws(world.agent.pubkey()),
         r(config()),
@@ -143,28 +145,36 @@ fn delegate_ix(world: &World, m: &Address, l: &Address) -> Instruction {
     world.env.ix(vec![DELEGATE_LISTING], accounts)
 }
 
-/// The custodians are `["custody", listing]` and `["custody", book]`, and a
-/// listing's address follows from its mandate and count, so anyone can work
-/// out the eatas of listing n before it exists, open one and delegate it to
-/// a validator nobody runs (round 4's review suspected this). The real
-/// programs show what that does to the listing.
+/// The custodians were `["custody", listing]` and `["custody", book]`, and
+/// a listing's address follows from its mandate and count, so anyone could
+/// work out the eatas of every future listing of a mandate, open them and
+/// delegate them to a validator nobody runs: `list_block` took such an eata
+/// as opened, `delegate_listing` was refused, and no listing could ever
+/// reach the rollup (aed5004). Now the custodians' addresses end with a
+/// nonce the agent picks in `list_block`: eatas a stranger prepared at the
+/// old addresses change nothing.
 #[test]
-fn a_stranger_blocks_a_listing_before_it_is_listed() {
+fn a_stranger_cannot_block_a_listing_before_it_is_listed() {
     let Some(mut world) = world() else { return };
     let (_owner, m) = world.owner_with_mandate(11, Terms::default());
     let mallory = world.wallet(41, 0, 0);
+    let old = |of: &Address| Address::find_program_address(&[CUSTODY_SEED, of.as_ref()], &ID).0;
     for n in [0, 1] {
         let l = listing(&m, n);
-        let e = eata(&custodian(&l), &MINT);
-        let open = espl(vec![spl::EphemeralSplDiscriminator::InitializeEphemeralAta as u8], vec![w(e), ws(mallory.pubkey()), r(custodian(&l)), r(MINT), r(SYSTEM)]);
-        world.env.send(open, &[&mallory]).expect("a stranger opens a listing's eata before it is listed");
-        world.env.send(delegate(&mallory.pubkey(), &e, NOBODY), &[&mallory]).expect("and delegates it to a validator nobody runs");
+        for (owner, mint) in [(old(&l), MINT), (old(&l), USDC), (old(&book(&l)), USDC)] {
+            let e = eata(&owner, &mint);
+            let open = espl(vec![spl::EphemeralSplDiscriminator::InitializeEphemeralAta as u8], vec![w(e), ws(mallory.pubkey()), r(owner), r(mint), r(SYSTEM)]);
+            world.env.send(open, &[&mallory]).expect("a stranger opens an eata at an old custodian's address");
+            world.env.send(delegate(&mallory.pubkey(), &e, NOBODY), &[&mallory]).expect("and delegates it to a validator nobody runs");
+        }
     }
     let agent = world.agent.insecure_clone();
-    world.env.send(list_ix(&world, &m), &[&agent]).expect("list_block takes the stranger's eata as already opened");
-    let refused = world.env.send(delegate_ix(&world, &m, &listing(&m, 0)), &[&agent]).expect_err("the listing cannot go to the rollup");
-    println!("delegate_listing over the stranger's eata: {}", refused.lines().next().unwrap_or_default());
-    assert!(world.env.is_delegated(&eata(&custodian(&listing(&m, 1)), &MINT)), "and the next listing is blocked already");
+    world.env.send(list_ix(&world, &m), &[&agent]).expect("list_block at a nonce");
+    let l = listing(&m, 0);
+    assert_eq!(world.listing_state(&l).custody_nonce, LIST_NONCE, "the listing keeps the nonce");
+    assert_eq!(world.book_state(&l).custody_nonce, LIST_NONCE, "and the book");
+    world.env.send(delegate_ix(&world, &m, &l), &[&agent]).expect("delegate_listing: the block deposited and delegated");
+    assert!(world.env.is_delegated(&eata(&custodian(&l), &MINT)));
 }
 
 /// The block enters the listing custodian's eata in the instruction that

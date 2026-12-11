@@ -47,8 +47,8 @@ import { bidsPda, bookPda, configPda, listingPda, nonceBytes, payerPda, refPda, 
 
 export const PERMISSION_PROGRAM_ID = address("ACLseoPoyC3cBqoUtkbjZ4aDrkurZW86v19pXz2XQnp1");
 
-/** Who owns a private listing's token accounts: `["custody", listing]` (block, proceeds) or `["custody", book]` (escrow). */
-export const custodianPda = (program: Address, of: Address) => pda(program, ["custody", addressBytes(of)]);
+/** Who owns a private listing's token accounts: `["custody", listing, nonce]` (block, proceeds) or `["custody", book, nonce]` (escrow), the nonce from `list_block` (`decodeListing(..).custodyNonce`). */
+export const custodianPda = (program: Address, of: Address, nonce: Nonce) => pda(program, ["custody", addressBytes(of), nonceBytes(nonce)]);
 
 /** The ephemeral permission that seals `account`. */
 export const permissionPda = (account: Address) => pda(PERMISSION_PROGRAM_ID, ["permission:", addressBytes(account)]);
@@ -56,10 +56,10 @@ export const permissionPda = (account: Address) => pda(PERMISSION_PROGRAM_ID, ["
 export const clearCrankPda = async (program: Address, listing: Address, nonce: Nonce) => crankPda(await payerPda(program), crankSeed(addressBytes(listing), nonceBytes(nonce)));
 
 /** Every account of one listing in ephemeral custody. */
-export async function privateAccounts(program: Address, mandate: Address, n: number, mint: Address, usdcMint: Address) {
+export async function privateAccounts(program: Address, mandate: Address, n: number, mint: Address, usdcMint: Address, custodyNonce: Nonce) {
   const listing = await listingPda(program, mandate, n);
   const book = await bookPda(program, listing);
-  const [seller, keeper] = await Promise.all([custodianPda(program, listing), custodianPda(program, book)]);
+  const [seller, keeper] = await Promise.all([custodianPda(program, listing, custodyNonce), custodianPda(program, book, custodyNonce)]);
   const [blockT, proceeds, escrow, blockEata, proceedsEata, escrowEata] = await Promise.all([
     ataPda(seller, mint),
     ataPda(seller, usdcMint),
@@ -73,8 +73,8 @@ export async function privateAccounts(program: Address, mandate: Address, n: num
 
 /** 5 `list_block` in ephemeral custody (mainnet; the agent): opens the three associated accounts and their eata accounts. The block stays in the vault until `delegateListingPrivate`. */
 export async function listBlockPrivate(program: Address, a: ListBlock): Promise<Instruction> {
-  const [config, vaultT, p] = await Promise.all([configPda(program), vaultPda(program, a.mandate, a.mint), privateAccounts(program, a.mandate, a.n, a.mint, a.usdcMint)]);
-  return instruction(program, new Data(Opcode.LIST_BLOCK).u64(a.blockQty).i64(a.deadline).u64(a.bidLock ?? 0), [
+  const [config, vaultT, p] = await Promise.all([configPda(program), vaultPda(program, a.mandate, a.mint), privateAccounts(program, a.mandate, a.n, a.mint, a.usdcMint, a.nonce)]);
+  return instruction(program, new Data(Opcode.LIST_BLOCK).u64(a.blockQty).i64(a.deadline).u64(a.bidLock ?? 0).raw(nonceBytes(a.nonce)), [
     ws(a.agent),
     r(config),
     w(a.mandate),
@@ -104,6 +104,8 @@ export interface DelegatePrivate {
   n: number;
   mint: Address;
   usdcMint: Address;
+  /** The listing's `custodyNonce`. */
+  custodyNonce: Nonce;
 }
 
 /**
@@ -116,7 +118,7 @@ export interface DelegatePrivate {
 export async function delegateListingPrivate(program: Address, a: DelegatePrivate): Promise<Instruction> {
   const [config, p, vaultT, vault, vaultToken] = await Promise.all([
     configPda(program),
-    privateAccounts(program, a.mandate, a.n, a.mint, a.usdcMint),
+    privateAccounts(program, a.mandate, a.n, a.mint, a.usdcMint, a.custodyNonce),
     vaultPda(program, a.mandate, a.mint),
     globalVaultPda(a.mint),
     globalVaultTokenPda(a.mint),
@@ -162,9 +164,9 @@ export async function openAuctionPrivate(program: Address, a: { agent: Address; 
 }
 
 /** 10 `place_bid` into the sealed bids at the book's `nonce` (the bidder, in the rollup): locks the listing's `bidLock`, which the bid may cost no more than, from the bidder's associated USDC account. */
-export async function placeBidPrivate(program: Address, a: { bidder: Address; listing: Address; usdcMint: Address; px: Int; qty: Int; nonce: Nonce }): Promise<Instruction> {
+export async function placeBidPrivate(program: Address, a: { bidder: Address; listing: Address; usdcMint: Address; px: Int; qty: Int; nonce: Nonce; custodyNonce: Nonce }): Promise<Instruction> {
   const book = await bookPda(program, a.listing);
-  const [config, source, escrow, bids] = await Promise.all([configPda(program), ataPda(a.bidder, a.usdcMint), custodianPda(program, book).then((keeper) => ataPda(keeper, a.usdcMint)), bidsPda(program, book, a.nonce)]);
+  const [config, source, escrow, bids] = await Promise.all([configPda(program), ataPda(a.bidder, a.usdcMint), custodianPda(program, book, a.custodyNonce).then((keeper) => ataPda(keeper, a.usdcMint)), bidsPda(program, book, a.nonce)]);
   return instruction(program, new Data(Opcode.PLACE_BID).u64(a.px).u64(a.qty), [rs(a.bidder), r(config), r(a.listing), w(book), w(source), w(escrow), r(TOKEN_PROGRAM_ID), w(bids)]);
 }
 
@@ -176,10 +178,10 @@ export async function placeBidPrivate(program: Address, a: { bidder: Address; li
  * the rollup after bidding cannot hold this up. No action follows: send
  * `withdrawListingPrivate` on mainnet once they are back; it pays the winner.
  */
-export async function settlePrivate(program: Address, a: { mandate: Address; listing: Address; winner: Address; mint: Address; usdcMint: Address; validator: Address; nonce: Nonce }): Promise<Instruction> {
+export async function settlePrivate(program: Address, a: { mandate: Address; listing: Address; winner: Address; mint: Address; usdcMint: Address; validator: Address; nonce: Nonce; custodyNonce: Nonce }): Promise<Instruction> {
   const book = await bookPda(program, a.listing);
   const bids = await bidsPda(program, book, a.nonce);
-  const [seller, keeper] = await Promise.all([custodianPda(program, a.listing), custodianPda(program, book)]);
+  const [seller, keeper] = await Promise.all([custodianPda(program, a.listing, a.custodyNonce), custodianPda(program, book, a.custodyNonce)]);
   const [config, payer, blockT, proceeds, escrow, winnerT, winnerUsdc, blockEata, proceedsEata, tail] = await Promise.all([
     configPda(program),
     payerPda(program),
@@ -215,9 +217,9 @@ export async function settlePrivate(program: Address, a: { mandate: Address; lis
 }
 
 /** 13 `claim_refund` in the private rollup (anyone; paid to the bidder's associated USDC account, signed by the book's custodian), from the sealed bids at the book's `nonce`. */
-export async function claimRefundPrivate(program: Address, a: { listing: Address; bidder: Address; usdcMint: Address; nonce: Nonce }): Promise<Instruction> {
+export async function claimRefundPrivate(program: Address, a: { listing: Address; bidder: Address; usdcMint: Address; nonce: Nonce; custodyNonce: Nonce }): Promise<Instruction> {
   const book = await bookPda(program, a.listing);
-  const keeper = await custodianPda(program, book);
+  const keeper = await custodianPda(program, book, a.custodyNonce);
   const [escrow, destination, bids] = await Promise.all([ataPda(keeper, a.usdcMint), ataPda(a.bidder, a.usdcMint), bidsPda(program, book, a.nonce)]);
   return instruction(program, new Data(Opcode.CLAIM_REFUND).key(a.bidder), [w(book), w(escrow), w(destination), r(TOKEN_PROGRAM_ID), r(keeper), w(bids)]);
 }
@@ -231,8 +233,8 @@ export async function claimRefundPrivate(program: Address, a: { listing: Address
  * open them first: the associated token program takes any payer). Does
  * nothing once everything is paid. Leave `winner` out for an unsold listing.
  */
-export async function withdrawListingPrivate(program: Address, a: { mandate: Address; listing: Address; mint: Address; usdcMint: Address; agent: Address; winner?: Address | null }): Promise<Instruction> {
-  const seller = await custodianPda(program, a.listing);
+export async function withdrawListingPrivate(program: Address, a: { mandate: Address; listing: Address; mint: Address; usdcMint: Address; agent: Address; winner?: Address | null; custodyNonce: Nonce }): Promise<Instruction> {
+  const seller = await custodianPda(program, a.listing, a.custodyNonce);
   const [vaultT, vaultUsdc, blockT, proceeds, blockEata, proceedsEata, vault, vaultToken, usdcVault, usdcVaultToken] = await Promise.all([
     vaultPda(program, a.mandate, a.mint),
     vaultPda(program, a.mandate, a.usdcMint),
@@ -279,9 +281,9 @@ export async function withdrawListingPrivate(program: Address, a: { mandate: Add
  * local rollup refused the call with the sink, a mainnet account it does
  * not hold, writable ("Immutable account ... has been modified").
  */
-export async function closeBookPrivate(program: Address, a: { mandate: Address; listing: Address; usdcMint: Address; sink: Address; agent: Address; validator?: Address | null }): Promise<Instruction> {
+export async function closeBookPrivate(program: Address, a: { mandate: Address; listing: Address; usdcMint: Address; sink: Address; agent: Address; validator?: Address | null; custodyNonce: Nonce }): Promise<Instruction> {
   const book = await bookPda(program, a.listing);
-  const keeper = await custodianPda(program, book);
+  const keeper = await custodianPda(program, book, a.custodyNonce);
   const [config, payer, escrow] = await Promise.all([configPda(program), payerPda(program), ataPda(keeper, a.usdcMint)]);
   const mainnet = a.validator ? r : w;
   const accounts = [r(config), w(payer), r(a.mandate), r(a.listing), w(book), w(escrow), mainnet(a.sink), mainnet(a.agent), r(TOKEN_PROGRAM_ID), r(keeper)];

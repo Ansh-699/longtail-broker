@@ -93,33 +93,42 @@ pub const AUCTION_RENT: u64 = magicblock::ephemeral_rent(Bids::LEN)
 /// program does not pass: on the local rollup it failed with "An account
 /// required by the instruction is missing". An owner the rollup does not
 /// hold is sponsored, as a wallet is.
-pub fn custodian(program_id: &Address, of: &Address) -> (Address, u8) {
-    Address::find_program_address(&[CUSTODY_SEED, of.as_ref()], program_id)
+///
+/// Its address ends with `nonce`, which the agent picks in `list_block` and
+/// the listing and the book keep (`custody_nonce`): with `["custody", of]`
+/// alone anyone could work out the eatas of a listing not yet made (its
+/// address follows from the mandate and its count), delegate them to a
+/// validator nobody runs, and no listing of the mandate could ever reach the
+/// rollup (`runtime_espl.rs`, `a_stranger_blocks_a_listing_before_it_is_listed`).
+pub fn custodian(program_id: &Address, of: &Address, nonce: &[u8; 8]) -> (Address, u8) {
+    Address::find_program_address(&[CUSTODY_SEED, of.as_ref(), nonce], program_id)
 }
 
 /// A custodian among an instruction's accounts, checked against its seeds.
 pub struct Custodian<'a> {
     pub account: &'a AccountView,
     of: [u8; 32],
+    nonce: [u8; 8],
     bump: [u8; 1],
 }
 
 impl<'a> Custodian<'a> {
-    pub fn check(program_id: &Address, account: &'a AccountView, of: &Address) -> Result<Self, ProgramError> {
-        let (expected, bump) = custodian(program_id, of);
+    pub fn check(program_id: &Address, account: &'a AccountView, of: &Address, nonce: &[u8; 8]) -> Result<Self, ProgramError> {
+        let (expected, bump) = custodian(program_id, of, nonce);
         if *account.address() != expected {
             return Err(KitError::InvalidAccount.into());
         }
         Ok(Self {
             account,
             of: of.to_bytes(),
+            nonce: *nonce,
             bump: [bump],
         })
     }
 
     /// What it signs with.
-    pub fn seeds(&self) -> [Seed<'_>; 3] {
-        seeds!(CUSTODY_SEED, &self.of, &self.bump)
+    pub fn seeds(&self) -> [Seed<'_>; 4] {
+        seeds!(CUSTODY_SEED, &self.of, &self.nonce, &self.bump)
     }
 }
 
@@ -182,8 +191,8 @@ pub fn open_custody(program_id: &Address, a: &Open) -> ProgramResult {
     else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
-    Custodian::check(program_id, listing_custodian, a.listing.address())?;
-    Custodian::check(program_id, book_custodian, a.book.address())?;
+    Custodian::check(program_id, listing_custodian, a.listing.address(), &a.custody_nonce)?;
+    Custodian::check(program_id, book_custodian, a.book.address(), &a.custody_nonce)?;
     check_espl(espl_program)?;
     let (mint_key, usdc_key) = (a.mint.address().to_bytes(), a.usdc_mint.address().to_bytes());
     let (listing_side, book_side) = (

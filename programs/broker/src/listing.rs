@@ -48,6 +48,8 @@ pub mod custody {
         pub system_program: &'a AccountView,
         /// Whatever follows the fixed accounts of `list_block`.
         pub rest: &'a [AccountView],
+        /// The listing's custody nonce (ephemeral custody's custodians).
+        pub custody_nonce: [u8; 8],
     }
 
     /// Which custody a new listing gets.
@@ -117,7 +119,9 @@ pub mod custody {
 /// 5 `list_block` (mainnet; the agent): `[agent (s,w), config, mandate (w),
 /// listing (w), book (w), vault_t (w), block_t (w), proceeds (w), escrow
 /// (w), mint, usdc_mint, token_program, system_program]`, data `block_qty
-/// u64, deadline i64, bid_lock u64`.
+/// u64, deadline i64, bid_lock u64, nonce [8]` (random, not all zeros; the
+/// listing and the book keep it: in ephemeral custody the custodians'
+/// addresses end with it).
 ///
 /// Creates the listing, its book and its token accounts and moves the block
 /// out of the vault. One listing at a time; it must be able to clear before
@@ -142,6 +146,7 @@ pub fn list_block(
     let block_qty = data.u64()?;
     let deadline = data.i64()?;
     let bid_lock = data.u64()?;
+    let custody_nonce = magicblock::read_nonce(data)?;
     let state = load_config(config, program_id)?;
     if state.pause != 0 {
         return Err(Error::Paused.into());
@@ -258,6 +263,7 @@ pub fn list_block(
             token_program,
             system_program,
             rest,
+            custody_nonce,
         },
         block_qty,
         &Signer::from(&mandate_seeds),
@@ -274,12 +280,14 @@ pub fn list_block(
     l.min_px = m.min_px;
     l.min_bid_qty = min_bid_qty;
     l.bid_lock = bid_lock;
+    l.custody_nonce = custody_nonce;
     l.deadline = deadline;
     l.reveal_until = reveal_until;
     l.n = n;
     let b = init_header::<Book>(bytes_mut(book), book_bump)?;
     b.listing = listing_key;
     b.escrow = escrow.address().to_bytes();
+    b.custody_nonce = custody_nonce;
 
     m.status = mandate_status::LISTED;
     m.live = 1;
@@ -325,8 +333,8 @@ pub fn delegate_listing(program_id: &Address, accounts: &[AccountView]) -> Progr
     let tails = if l.custody == custody_kind::EPHEMERAL {
         let (mint, usdc) = (Address::new_from_array(m.mint), Address::new_from_array(state.usdc_mint));
         let (seller, keeper) = (
-            crate::sealed::custodian(program_id, listing.address()).0,
-            crate::sealed::custodian(program_id, book.address()).0,
+            crate::sealed::custodian(program_id, listing.address(), &l.custody_nonce).0,
+            crate::sealed::custodian(program_id, book.address(), &l.custody_nonce).0,
         );
         let owners = [(&seller, &mint), (&seller, &usdc), (&keeper, &usdc)];
         let (owner_key, id, mb) = (m.owner, m.id.to_le_bytes(), [m.bump]);
@@ -443,7 +451,7 @@ pub fn withdraw_listing(program_id: &Address, accounts: &[AccountView]) -> Progr
     #[cfg(feature = "per")]
     let (custodian, winners) = match (l.custody, rest) {
         (custody_kind::EPHEMERAL, [custody, rest @ ..]) => {
-            let c = crate::sealed::Custodian::check(program_id, custody, listing.address())?;
+            let c = crate::sealed::Custodian::check(program_id, custody, listing.address(), &l.custody_nonce)?;
             // A listing that never went to the rollup has none of its tokens
             // in eatas: the block is deposited as they are delegated.
             let after = crate::sealed::exit_custody(&c, block_t, proceeds, token_program, agent, first, l.delegated != 0, rest)?;

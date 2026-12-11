@@ -249,13 +249,14 @@ impl Chain {
     pub fn escrow(&self, listing: &Pubkey) -> Pubkey {
         self.pda(&[ESCROW_SEED, listing])
     }
-    /// `["custody", of]`: who owns a private listing's token accounts.
-    pub fn custodian(&self, of: &Pubkey) -> Pubkey {
-        self.pda(&[CUSTODY_SEED, of])
+    /// `["custody", of, nonce]`: who owns a private listing's token
+    /// accounts, the nonce being the listing's `custody_nonce`.
+    pub fn custodian(&self, of: &Pubkey, nonce: &Nonce) -> Pubkey {
+        self.pda(&[CUSTODY_SEED, of, nonce])
     }
-    pub fn private(&self, listing: &Pubkey, mint: &Pubkey) -> Private {
+    pub fn private(&self, listing: &Pubkey, mint: &Pubkey, custody: &Nonce) -> Private {
         let book = self.book(listing);
-        let (seller, keeper) = (self.custodian(listing), self.custodian(&book));
+        let (seller, keeper) = (self.custodian(listing, custody), self.custodian(&book, custody));
         Private {
             book,
             seller,
@@ -354,12 +355,14 @@ impl Chain {
         block_qty: u64,
         deadline: i64,
         bid_lock: u64,
+        nonce: &Nonce,
     ) -> Instruction {
         let listing = self.listing(mandate, n);
         let mut data = vec![opcode::LIST_BLOCK];
         data.extend_from_slice(&block_qty.to_le_bytes());
         data.extend_from_slice(&deadline.to_le_bytes());
         data.extend_from_slice(&bid_lock.to_le_bytes());
+        data.extend_from_slice(nonce);
         self.ix(
             data,
             vec![
@@ -626,13 +629,15 @@ impl Chain {
         block_qty: u64,
         deadline: i64,
         bid_lock: u64,
+        nonce: &Nonce,
     ) -> Instruction {
         let listing = self.listing(mandate, n);
-        let p = self.private(&listing, mint);
+        let p = self.private(&listing, mint, nonce);
         let mut data = vec![opcode::LIST_BLOCK];
         data.extend_from_slice(&block_qty.to_le_bytes());
         data.extend_from_slice(&deadline.to_le_bytes());
         data.extend_from_slice(&bid_lock.to_le_bytes());
+        data.extend_from_slice(nonce);
         self.ix(
             data,
             vec![
@@ -663,8 +668,8 @@ impl Chain {
     /// 6 `delegate_listing` in ephemeral custody: the block deposited from
     /// the mandate's vault, then the three eatas, the listing and the book
     /// to the rollup, in one instruction.
-    pub fn delegate_listing_private(&self, agent: &Pubkey, mandate: &Pubkey, listing: &Pubkey, mint: &Pubkey) -> Instruction {
-        let p = self.private(listing, mint);
+    pub fn delegate_listing_private(&self, agent: &Pubkey, mandate: &Pubkey, listing: &Pubkey, mint: &Pubkey, custody: &Nonce) -> Instruction {
+        let p = self.private(listing, mint, custody);
         let dlp = DELEGATION_PROGRAM_ID.to_bytes();
         let (vault, vault_token) = global_vault(mint);
         let mut accounts = vec![
@@ -734,7 +739,7 @@ impl Chain {
     }
 
     /// 10 `place_bid` on a sealed book, from the bidder's dollars in the rollup.
-    pub fn place_bid_private(&self, bidder: &Pubkey, listing: &Pubkey, px: u64, qty: u64, nonce: &Nonce) -> Instruction {
+    pub fn place_bid_private(&self, bidder: &Pubkey, listing: &Pubkey, px: u64, qty: u64, nonce: &Nonce, custody: &Nonce) -> Instruction {
         let book = self.book(listing);
         let mut data = vec![opcode::PLACE_BID];
         data.extend_from_slice(&px.to_le_bytes());
@@ -747,7 +752,7 @@ impl Chain {
                 r(*listing),
                 w(book),
                 w(ata(bidder, &self.usdc_mint)),
-                w(ata(&self.custodian(&book), &self.usdc_mint)),
+                w(ata(&self.custodian(&book, custody), &self.usdc_mint)),
                 r(TOKEN_PROGRAM),
                 w(self.bids(&book, nonce)),
             ],
@@ -756,8 +761,8 @@ impl Chain {
 
     /// 12 `settle` in the private rollup. The winner's accounts are only
     /// named (read-only): it is paid on mainnet, by `withdraw_listing`.
-    pub fn settle_private(&self, mandate: &Pubkey, listing: &Pubkey, winner: &Pubkey, mint: &Pubkey, nonce: &Nonce) -> Instruction {
-        let p = self.private(listing, mint);
+    pub fn settle_private(&self, mandate: &Pubkey, listing: &Pubkey, winner: &Pubkey, mint: &Pubkey, nonce: &Nonce, custody: &Nonce) -> Instruction {
+        let p = self.private(listing, mint, custody);
         let mut accounts = vec![
             r(self.config()),
             w(self.payer()),
@@ -782,9 +787,9 @@ impl Chain {
     }
 
     /// 13 `claim_refund` in the private rollup, paid to the bidder.
-    pub fn claim_refund_private(&self, listing: &Pubkey, bidder: &Pubkey, nonce: &Nonce) -> Instruction {
+    pub fn claim_refund_private(&self, listing: &Pubkey, bidder: &Pubkey, nonce: &Nonce, custody: &Nonce) -> Instruction {
         let book = self.book(listing);
-        let keeper = self.custodian(&book);
+        let keeper = self.custodian(&book, custody);
         let mut data = vec![opcode::CLAIM_REFUND];
         data.extend_from_slice(bidder);
         self.ix(
@@ -803,8 +808,8 @@ impl Chain {
     /// 14 `withdraw_listing` in ephemeral custody (mainnet): the eatas'
     /// balances out, the rest to the vaults, and the `winner` (if any) paid
     /// at its associated token accounts.
-    pub fn withdraw_listing_private(&self, mandate: &Pubkey, listing: &Pubkey, mint: &Pubkey, agent: &Pubkey, winner: Option<&Pubkey>) -> Instruction {
-        let p = self.private(listing, mint);
+    pub fn withdraw_listing_private(&self, mandate: &Pubkey, listing: &Pubkey, mint: &Pubkey, agent: &Pubkey, winner: Option<&Pubkey>, custody: &Nonce) -> Instruction {
+        let p = self.private(listing, mint, custody);
         let ((vault, vault_token), (usdc_vault, usdc_vault_token)) = (global_vault(mint), global_vault(&self.usdc_mint));
         let mut accounts = vec![
             w(*mandate),
@@ -837,9 +842,9 @@ impl Chain {
     /// agent go read-only there: the rollup refuses a writable account it
     /// does not hold that stays unchanged); then the call on mainnet, which
     /// also empties and closes the escrow's eata.
-    pub fn close_book_private(&self, mandate: &Pubkey, listing: &Pubkey, sink: &Pubkey, agent: &Pubkey, in_rollup: bool) -> Instruction {
+    pub fn close_book_private(&self, mandate: &Pubkey, listing: &Pubkey, sink: &Pubkey, agent: &Pubkey, in_rollup: bool, custody: &Nonce) -> Instruction {
         let book = self.book(listing);
-        let keeper = self.custodian(&book);
+        let keeper = self.custodian(&book, custody);
         let mainnet = if in_rollup { r } else { w };
         let mut accounts = vec![
             r(self.config()),
@@ -995,6 +1000,7 @@ mod tests {
                 a.u64("blockQty"),
                 a.u64("deadline") as i64,
                 0,
+                &a.nonce("nonce"),
             ),
             "delegateListing" => rollup.delegate_listing(&a.key("agent"), &a.key("mandate"), &a.key("listing")),
             "delegateListingLocal" => local.delegate_listing(&a.key("agent"), &a.key("mandate"), &a.key("listing")),
@@ -1099,18 +1105,18 @@ mod tests {
         for ix in recorded {
             let (name, a) = (ix["name"].as_str().unwrap(), Args(&ix["args"]));
             let built = match name {
-                "listBlockPrivate" => c.list_block_private(&a.key("agent"), &a.key("mandate"), a.u64("n") as u32, &a.key("mint"), a.u64("blockQty"), a.u64("deadline") as i64, a.u64("bidLock")),
+                "listBlockPrivate" => c.list_block_private(&a.key("agent"), &a.key("mandate"), a.u64("n") as u32, &a.key("mint"), a.u64("blockQty"), a.u64("deadline") as i64, a.u64("bidLock"), &a.nonce("nonce")),
                 "delegateListingPrivate" => {
                     let mandate = a.key("mandate");
-                    c.delegate_listing_private(&a.key("agent"), &mandate, &c.listing(&mandate, a.u64("n") as u32), &a.key("mint"))
+                    c.delegate_listing_private(&a.key("agent"), &mandate, &c.listing(&mandate, a.u64("n") as u32), &a.key("mint"), &a.nonce("custodyNonce"))
                 }
                 "openAuctionPrivate" => c.open_auction_private(&a.key("agent"), &a.key("mandate"), &a.key("listing"), a.u64("index") as u8, a.0["crank"].as_bool().unwrap(), &a.nonce("refNonce"), &a.nonce("nonce")),
-                "placeBidPrivate" => c.place_bid_private(&a.key("bidder"), &a.key("listing"), a.u64("px"), a.u64("qty"), &a.nonce("nonce")),
+                "placeBidPrivate" => c.place_bid_private(&a.key("bidder"), &a.key("listing"), a.u64("px"), a.u64("qty"), &a.nonce("nonce"), &a.nonce("custodyNonce")),
                 "clearPrivate" => c.clear(&a.key("mandate"), &a.key("listing"), Some(&a.nonce("nonce"))),
-                "settlePrivate" => c.settle_private(&a.key("mandate"), &a.key("listing"), &a.key("winner"), &a.key("mint"), &a.nonce("nonce")),
-                "claimRefundPrivate" => c.claim_refund_private(&a.key("listing"), &a.key("bidder"), &a.nonce("nonce")),
-                "withdrawListingPrivate" => c.withdraw_listing_private(&a.key("mandate"), &a.key("listing"), &a.key("mint"), &a.key("agent"), Some(&a.key("winner"))),
-                "closeBookPrivate" => c.close_book_private(&a.key("mandate"), &a.key("listing"), &a.key("sink"), &a.key("agent"), !a.0["validator"].is_null()),
+                "settlePrivate" => c.settle_private(&a.key("mandate"), &a.key("listing"), &a.key("winner"), &a.key("mint"), &a.nonce("nonce"), &a.nonce("custodyNonce")),
+                "claimRefundPrivate" => c.claim_refund_private(&a.key("listing"), &a.key("bidder"), &a.nonce("nonce"), &a.nonce("custodyNonce")),
+                "withdrawListingPrivate" => c.withdraw_listing_private(&a.key("mandate"), &a.key("listing"), &a.key("mint"), &a.key("agent"), Some(&a.key("winner")), &a.nonce("custodyNonce")),
+                "closeBookPrivate" => c.close_book_private(&a.key("mandate"), &a.key("listing"), &a.key("sink"), &a.key("agent"), !a.0["validator"].is_null(), &a.nonce("custodyNonce")),
                 other => panic!("no builder for {other}"),
             };
             assert_eq!(hex(&built.data), ix["data"].as_str().unwrap(), "{name}: data");
