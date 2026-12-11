@@ -629,7 +629,6 @@ impl Chain {
     ) -> Instruction {
         let listing = self.listing(mandate, n);
         let p = self.private(&listing, mint);
-        let (vault, vault_token) = global_vault(mint);
         let mut data = vec![opcode::LIST_BLOCK];
         data.extend_from_slice(&block_qty.to_le_bytes());
         data.extend_from_slice(&deadline.to_le_bytes());
@@ -657,17 +656,17 @@ impl Chain {
                 w(p.block_eata),
                 w(p.proceeds_eata),
                 w(p.escrow_eata),
-                r(vault),
-                w(vault_token),
             ],
         )
     }
 
-    /// 6 `delegate_listing` in ephemeral custody: the three eatas, the
-    /// listing and the book go to the rollup.
+    /// 6 `delegate_listing` in ephemeral custody: the block deposited from
+    /// the mandate's vault, then the three eatas, the listing and the book
+    /// to the rollup, in one instruction.
     pub fn delegate_listing_private(&self, agent: &Pubkey, mandate: &Pubkey, listing: &Pubkey, mint: &Pubkey) -> Instruction {
         let p = self.private(listing, mint);
         let dlp = DELEGATION_PROGRAM_ID.to_bytes();
+        let (vault, vault_token) = global_vault(mint);
         let mut accounts = vec![
             ws(*agent),
             r(self.config()),
@@ -676,6 +675,11 @@ impl Chain {
             w(p.book),
             r(SYSTEM_PROGRAM),
             r(espl_program()),
+            w(self.vault(mandate, mint)),
+            r(*mint),
+            r(vault),
+            w(vault_token),
+            r(TOKEN_PROGRAM),
         ];
         for e in [p.block_eata, p.proceeds_eata, p.escrow_eata] {
             accounts.extend([

@@ -68,8 +68,9 @@ fn delegate(payer: &Address, e: &Address, validator: [u8; 32]) -> Instruction {
     espl(data, vec![ws(*payer), w(*e), r(ESPL), w(buffer), w(dlp(b"delegation")), w(dlp(b"delegation-metadata")), r(DELEGATION_PROGRAM_ID), r(SYSTEM)])
 }
 
-/// `list_block` of the whole 1,000 in ephemeral custody, the deposit made
-/// by the real program.
+/// `list_block` of the whole 1,000 in ephemeral custody: the custodians'
+/// accounts and eatas opened by the real program, the block still in the
+/// mandate's vault.
 fn listed(world: &mut World) -> (Keypair, Address, Address) {
     let (owner, m) = world.owner_with_mandate(11, Terms::default());
     let l = listing(&m, 0);
@@ -79,7 +80,6 @@ fn listed(world: &mut World) -> (Keypair, Address, Address) {
     data.extend_from_slice(&(1_000 * TOKEN).to_le_bytes());
     data.extend_from_slice(&deadline.to_le_bytes());
     data.extend_from_slice(&world.bid_lock.to_le_bytes());
-    let token_vault = gv(&MINT);
     let accounts = vec![
         ws(world.agent.pubkey()),
         r(config()),
@@ -101,12 +101,60 @@ fn listed(world: &mut World) -> (Keypair, Address, Address) {
         w(eata(&seller, &MINT)),
         w(eata(&seller, &USDC)),
         w(eata(&keeper, &USDC)),
-        r(token_vault),
-        w(world.env.ata(&token_vault, &MINT)),
     ];
     let agent = world.agent.insecure_clone();
     world.env.send(world.env.ix(data, accounts), &[&agent]).expect("list_block");
     (owner, m, l)
+}
+
+/// `delegate_listing` of a private listing: the real program's deposit and
+/// eata delegations, the real delegation program's for the listing and the
+/// book.
+fn delegate_ix(world: &World, m: &Address, l: &Address) -> Instruction {
+    let (seller, keeper) = (custodian(l), custodian(&book(l)));
+    let token_vault = gv(&MINT);
+    let mut accounts = vec![
+        ws(world.agent.pubkey()),
+        r(config()),
+        r(*m),
+        w(*l),
+        w(book(l)),
+        r(SYSTEM),
+        r(ESPL),
+        w(vault(m, &MINT)),
+        r(MINT),
+        r(token_vault),
+        w(world.env.ata(&token_vault, &MINT)),
+        r(TOKENS),
+    ];
+    for e in [eata(&seller, &MINT), eata(&seller, &USDC), eata(&keeper, &USDC)] {
+        let dlp = |tag: &[u8]| Address::find_program_address(&[tag, e.as_ref()], &DELEGATION_PROGRAM_ID).0;
+        let buffer = Address::find_program_address(&[b"buffer", e.as_ref()], &ESPL).0;
+        accounts.extend([w(e), w(buffer), w(dlp(b"delegation")), w(dlp(b"delegation-metadata"))]);
+    }
+    accounts.extend(world.env.delegation_tail(l));
+    accounts.extend(world.env.delegation_tail(&book(l)));
+    world.env.ix(vec![DELEGATE_LISTING], accounts)
+}
+
+/// The block enters the listing custodian's eata in the instruction that
+/// delegates it, so no transaction leaves it undelegated with a balance, and
+/// a delegated eata cannot be delegated again: the stranger who could send
+/// a listed block to a validator nobody runs before (the ignored test this
+/// replaces, e1270fa) has no moment to.
+#[test]
+fn the_block_is_deposited_and_delegated_in_one_instruction() {
+    let Some(mut world) = world() else { return };
+    let (_owner, m, l) = listed(&mut world);
+    let e = eata(&custodian(&l), &MINT);
+    let agent = world.agent.insecure_clone();
+    let meta = world.env.send(delegate_ix(&world, &m, &l), &[&agent]).expect("delegate_listing: deposit and delegations");
+    println!("delegate_listing: {} compute units", meta.compute_units_consumed);
+    assert!(world.env.is_delegated(&e) && world.env.is_delegated(&l) && world.env.is_delegated(&book(&l)));
+    assert_eq!(u64::from_le_bytes(world.env.data(&e)[64..72].try_into().unwrap()), 1_000 * TOKEN, "the block went in with it");
+    assert_eq!(world.env.token_balance(&vault(&m, &MINT)), 0);
+    let mallory = world.wallet(41, 0, 0);
+    assert!(world.env.send(delegate(&mallory.pubkey(), &e, NOBODY), &[&mallory]).is_err(), "a delegated eata is not delegated again");
 }
 
 /// What a stranger may do to another owner's eata, in the deployed
@@ -138,17 +186,16 @@ fn a_stranger_may_open_and_delegate_anyones_eata() {
     assert!(world.env.is_delegated(&e));
 }
 
-/// Known, not fixed: right after `list_block` the whole block sits in the
-/// listing custodian's eata on mainnet, and anyone may delegate that eata to
-/// a validator nobody runs (above). `delegate_listing` then fails, and
-/// `withdraw_listing` can never read the eata back, so the listing stays out
-/// and `close_mandate` is refused (`ListingLive`): the owner's tokens are
-/// locked for good. The same holds between `settle`'s undelegation of the
-/// custodian's eatas and `withdraw_listing`. Nothing in this program can
-/// undelegate an eata delegated to another validator; the ephemeral token
-/// program would have to take its owner's signature to delegate.
+/// Between `list_block` and `delegate_listing` the custodians' eatas are on
+/// Solana, empty, and anyone may delegate one to a validator nobody runs
+/// (above). Until this round the block was in the eata by then, and the
+/// stranger locked it, the listing and with them the owner's whole mandate
+/// for good (this test was ignored and failed). Now the block is still in
+/// the mandate's vault: `delegate_listing` is refused, the listing clears
+/// unsold on Solana, `withdraw_listing` leaves the stranger's eata alone
+/// (it holds nothing of the listing's) and the owner closes the mandate
+/// with every token.
 #[test]
-#[ignore = "known: a stranger can lock a private listing through the ephemeral token program"]
 fn a_stranger_cannot_lock_a_private_listing() {
     let Some(mut world) = world() else { return };
     let (owner, m, l) = listed(&mut world);
@@ -157,6 +204,10 @@ fn a_stranger_cannot_lock_a_private_listing() {
         .env
         .send(delegate(&mallory.pubkey(), &eata(&custodian(&l), &MINT), NOBODY), &[&mallory])
         .expect("the stranger's delegation");
+    let agent = world.agent.insecure_clone();
+    let refused = world.env.send(delegate_ix(&world, &m, &l), &[&agent]).expect_err("delegate_listing over the stranger's delegation");
+    println!("delegate_listing refused: {}", refused.lines().next().unwrap_or_default());
+    assert_eq!(world.env.token_balance(&vault(&m, &MINT)), 1_000 * TOKEN, "the block never left the vault");
     // The auction cannot go ahead; the block must still come home.
     world.env.set_time(world.listing_state(&l).deadline);
     world.clear(&m, &l).expect("clear, unsold, on mainnet");

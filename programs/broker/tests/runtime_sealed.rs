@@ -126,7 +126,6 @@ fn custody(world: &World, mandate: &Address, n: u32) -> Custody {
 
 fn list_ix(world: &World, mandate: &Address, block: u64, deadline: i64) -> Instruction {
     let c = custody(world, mandate, world.mandate_state(mandate).listings);
-    let gv = global_vault(&MINT);
     let mut data = vec![LIST_BLOCK];
     data.extend_from_slice(&block.to_le_bytes());
     data.extend_from_slice(&deadline.to_le_bytes());
@@ -153,8 +152,6 @@ fn list_ix(world: &World, mandate: &Address, block: u64, deadline: i64) -> Instr
         w(eata(&c.seller, &MINT)),
         w(eata(&c.seller, &USDC)),
         w(eata(&c.keeper, &USDC)),
-        r(gv),
-        w(world.env.ata(&gv, &MINT)),
     ];
     world.env.ix(data, accounts)
 }
@@ -179,6 +176,13 @@ fn delegate_ix(world: &World, mandate: &Address, c: &Custody) -> Instruction {
         w(c.book),
         r(SYSTEM),
         r(ESPL),
+        // The deposit: the mandate's vault, the token, the ephemeral token
+        // program's vault for it and that vault's token account.
+        w(vault(mandate, &MINT)),
+        r(MINT),
+        r(global_vault(&MINT)),
+        w(world.env.ata(&global_vault(&MINT), &MINT)),
+        r(TOKEN_PROGRAM),
     ];
     for e in [eata(&c.seller, &MINT), eata(&c.seller, &USDC), eata(&c.keeper, &USDC)] {
         accounts.extend(eata_delegation(&e));
@@ -381,25 +385,25 @@ fn clock_slot(world: &World) -> u64 {
 }
 
 /// A mandate of 1,000 tokens with a block of 400 listed in ephemeral
-/// custody for five minutes. The test plays the ephemeral token program's
-/// deposit: 400 leave the vault and the rollup shows them in the block's
-/// token account.
+/// custody for five minutes: the block is still in the vault.
 fn listed(world: &mut World) -> (Keypair, Address, Custody) {
     let (owner, m) = world.owner_with_mandate(11, Terms::default());
     let c = custody(world, &m, 0);
     let deadline = world.now() + 5 * MINUTE;
     let ix = list_ix(world, &m, BLOCK, deadline);
     send_agent(world, ix).expect("list_block in ephemeral custody");
-    set_balance(world, &vault(&m, &MINT), 1_000 * TOKEN - BLOCK);
-    set_balance(world, &c.block_t, BLOCK);
     (owner, m, c)
 }
 
 /// The same, delegated and shown as the rollup shows it, with a fresh quote.
+/// The test plays the ephemeral token program's deposit: 400 leave the
+/// vault and the rollup shows them in the block's token account.
 fn delegated(world: &mut World) -> (Keypair, Address, Custody) {
     let (owner, m, c) = listed(world);
     let ix = delegate_ix(world, &m, &c);
     send_agent(world, ix).expect("delegate_listing in ephemeral custody");
+    set_balance(world, &vault(&m, &MINT), 1_000 * TOKEN - BLOCK);
+    set_balance(world, &c.block_t, BLOCK);
     world.env.enter_rollup(&[c.listing, c.book]);
     stage_bids(world, &c, &OPEN_NONCE);
     world.post(Quote::new());
@@ -407,7 +411,7 @@ fn delegated(world: &mut World) -> (Keypair, Address, Custody) {
 }
 
 #[test]
-fn listing_opens_three_associated_accounts_and_deposits_the_block() {
+fn listing_opens_three_associated_accounts_and_their_eatas_and_leaves_the_block() {
     let mut world = private_world(false).unwrap();
     let (_owner, m) = world.owner_with_mandate(11, Terms::default());
     let c = custody(&world, &m, 0);
@@ -436,7 +440,7 @@ fn listing_opens_three_associated_accounts_and_deposits_the_block() {
         assert_err(send_agent(&mut world, bad), error);
     }
     let mut short = good.clone();
-    short.accounts.truncate(21);
+    short.accounts.truncate(19);
     assert_err(send_agent(&mut world, short), ProgramError::NotEnoughAccountKeys);
     assert!(!world.env.exists(&c.listing), "nothing was created by a refused listing");
 
@@ -454,7 +458,7 @@ fn listing_opens_three_associated_accounts_and_deposits_the_block() {
     }
 
     let calls = recorded_calls(&meta, &ESPL);
-    assert_eq!(calls.len(), 4, "three InitializeEphemeralAta and one DepositSplTokens");
+    assert_eq!(calls.len(), 3, "three InitializeEphemeralAta, no deposit: the block waits for the delegation");
     let agent = world.agent.pubkey();
     for (call, (user, mint)) in calls.iter().zip([(c.seller, MINT), (c.seller, USDC), (c.keeper, USDC)]) {
         assert_eq!(call.data, [spl::EphemeralSplDiscriminator::InitializeEphemeralAta as u8]);
@@ -469,12 +473,41 @@ fn listing_opens_three_associated_accounts_and_deposits_the_block() {
             ]
         );
     }
+    assert_eq!(world.env.token_balance(&vault(&m, &MINT)), 1_000 * TOKEN, "the block is still in the vault");
+}
+
+fn delegation_hands_over_the_listing_book_and_token_accounts(real_dlp: bool) {
+    let Some(mut world) = private_world(real_dlp) else { return };
+    let (_owner, m, c) = listed(&mut world);
+    let good = delegate_ix(&world, &m, &c);
+
+    // The ephemeral token program, the mandate's vault, its token, the token
+    // program, and the block's eata for the deposit.
+    for (index, wrong) in [(6, r(SWAP)), (7, w(world.env.ata(&world.agent.pubkey(), &MINT))), (8, r(USDC)), (11, r(SWAP)), (12, w(eata(&c.seller, &USDC)))] {
+        let mut bad = good.clone();
+        bad.accounts[index] = wrong;
+        assert_err(send_agent(&mut world, bad), KitError::InvalidAccount);
+    }
+    let mut short = good.clone();
+    short.accounts.truncate(12 + 12 + 5);
+    assert_err(send_agent(&mut world, short), ProgramError::NotEnoughAccountKeys);
+    assert_eq!(world.env.owner(&c.listing), Some(ID), "a refused delegation changes nothing");
+
+    let meta = send_agent(&mut world, good).expect("delegate_listing");
+    assert!(world.env.is_delegated(&c.listing) && world.env.is_delegated(&c.book));
+    let state = world.listing_state(&c.listing);
+    assert_eq!((state.delegated, world.book_state(&c.listing).delegated), (1, 1));
+
+    let calls = recorded_calls(&meta, &ESPL);
+    assert_eq!(calls.len(), 4, "the deposit, then one DelegateEphemeralAta per token account");
+    // The block goes into the listing custodian's eata in the instruction
+    // that delegates it: no transaction leaves it undelegated with a balance.
     let mut deposit = vec![spl::EphemeralSplDiscriminator::DepositSplTokens as u8];
     deposit.extend_from_slice(&BLOCK.to_le_bytes());
-    assert_eq!(calls[3].data, deposit);
+    assert_eq!(calls[0].data, deposit);
     let gv = global_vault(&MINT);
     assert_eq!(
-        seen(&calls[3]),
+        seen(&calls[0]),
         [
             (eata(&c.seller, &MINT), false, true),
             (gv, false, false),
@@ -486,33 +519,9 @@ fn listing_opens_three_associated_accounts_and_deposits_the_block() {
             (TOKEN_PROGRAM, false, false),
         ]
     );
-    // A recorder moves nothing: the vault still holds every token.
-    assert_eq!(world.env.token_balance(&vault(&m, &MINT)), 1_000 * TOKEN);
-}
-
-fn delegation_hands_over_the_listing_book_and_token_accounts(real_dlp: bool) {
-    let Some(mut world) = private_world(real_dlp) else { return };
-    let (_owner, m, c) = listed(&mut world);
-    let good = delegate_ix(&world, &m, &c);
-
-    let mut wrong = good.clone();
-    wrong.accounts[6] = r(SWAP);
-    assert_err(send_agent(&mut world, wrong), KitError::InvalidAccount);
-    let mut short = good.clone();
-    short.accounts.truncate(7 + 12 + 5);
-    assert_err(send_agent(&mut world, short), ProgramError::NotEnoughAccountKeys);
-    assert_eq!(world.env.owner(&c.listing), Some(ID), "a refused delegation changes nothing");
-
-    let meta = send_agent(&mut world, good).expect("delegate_listing");
-    assert!(world.env.is_delegated(&c.listing) && world.env.is_delegated(&c.book));
-    let state = world.listing_state(&c.listing);
-    assert_eq!((state.delegated, world.book_state(&c.listing).delegated), (1, 1));
-
-    let calls = recorded_calls(&meta, &ESPL);
-    assert_eq!(calls.len(), 3, "one DelegateEphemeralAta per token account");
     let mut data = vec![spl::EphemeralSplDiscriminator::DelegateEphemeralAta as u8];
     data.extend_from_slice(&VALIDATOR);
-    for (call, e) in calls.iter().zip([eata(&c.seller, &MINT), eata(&c.seller, &USDC), eata(&c.keeper, &USDC)]) {
+    for (call, e) in calls[1..].iter().zip([eata(&c.seller, &MINT), eata(&c.seller, &USDC), eata(&c.keeper, &USDC)]) {
         assert_eq!(call.data, data, "to the program's validator");
         let [_, buffer, record, metadata] = eata_delegation(&e).map(|meta| meta.pubkey);
         assert_eq!(
@@ -1194,11 +1203,11 @@ fn only_the_listings_own_token_accounts_are_sent_back_to_mainnet() {
     assert_eq!((released[0].accounts[1].address, released[0].accounts[2].address), (c.escrow, eata(&c.keeper, &USDC)));
 }
 
-/// The mandate signs the deposit of the block into the eata `list_block` is
-/// given, and `delegate_listing` hands the eata accounts it is given to the
-/// rollup. Both come from the agent, which may move the owner's tokens
-/// nowhere but the listing: only the listing's and the book's own eata
-/// accounts are taken.
+/// `list_block` opens the eata accounts it is given, and `delegate_listing`
+/// deposits the block into the first eata it is given, the mandate signing,
+/// and hands them to the rollup. Both come from the agent, which may move
+/// the owner's tokens nowhere but the listing: only the listing's and the
+/// book's own eata accounts are taken.
 #[test]
 fn listing_and_delegation_take_only_the_listings_own_eatas() {
     let mut world = private_world(false).unwrap();
@@ -1224,7 +1233,7 @@ fn listing_and_delegation_take_only_the_listings_own_eatas() {
     send_agent(&mut world, good).expect("list_block with the listing's own eatas");
 
     let good = delegate_ix(&world, &m, &c);
-    for (index, wrong) in [(7, eata(&agent, &MINT)), (11, eata(&c.keeper, &USDC)), (15, eata(&c.seller, &USDC))] {
+    for (index, wrong) in [(12, eata(&agent, &MINT)), (16, eata(&c.keeper, &USDC)), (20, eata(&c.seller, &USDC))] {
         let mut bad = good.clone();
         bad.accounts[index] = w(wrong);
         assert_err(send_agent(&mut world, bad), KitError::InvalidAccount);
@@ -1613,23 +1622,16 @@ fn record_private_sale() -> String {
     let meta = send_agent(&mut world, ix).unwrap();
     tape.ix(&world, "listBlockPrivate", &with(&[("agent", q(agent)), ("mandate", q(m)), ("n", "0".into()), ("blockQty", q(BLOCK)), ("deadline", q(deadline)), ("bidLock", q(LOCK))]));
     let init = |owner: Address, mint: Address| ("initializeEphemeralAta", vec![("payer", q(agent)), ("owner", q(owner)), ("mint", q(mint))]);
-    tape.espl(
-        &meta,
-        &[
-            init(c.seller, MINT),
-            init(c.seller, USDC),
-            init(c.keeper, USDC),
-            ("depositSplTokens", vec![("authority", q(m)), ("owner", q(c.seller)), ("mint", q(MINT)), ("source", q(vault(&m, &MINT))), ("amount", q(BLOCK))]),
-        ],
-    );
-    set_balance(&mut world, &vault(&m, &MINT), 1_000 * TOKEN - BLOCK);
-    set_balance(&mut world, &c.block_t, BLOCK);
+    tape.espl(&meta, &[init(c.seller, MINT), init(c.seller, USDC), init(c.keeper, USDC)]);
 
     let ix = delegate_ix(&world, &m, &c);
     let meta = send_agent(&mut world, ix).unwrap();
     tape.ix(&world, "delegateListingPrivate", &with(&[("agent", q(agent)), ("mandate", q(m)), ("n", "0".into())]));
     let delegate = |owner: Address, mint: Address| ("delegateEphemeralAta", vec![("payer", q(agent)), ("owner", q(owner)), ("mint", q(mint)), ("validator", q(validator))]);
-    tape.espl(&meta, &[delegate(c.seller, MINT), delegate(c.seller, USDC), delegate(c.keeper, USDC)]);
+    let deposit = ("depositSplTokens", vec![("authority", q(m)), ("owner", q(c.seller)), ("mint", q(MINT)), ("source", q(vault(&m, &MINT))), ("amount", q(BLOCK))]);
+    tape.espl(&meta, &[deposit, delegate(c.seller, MINT), delegate(c.seller, USDC), delegate(c.keeper, USDC)]);
+    set_balance(&mut world, &vault(&m, &MINT), 1_000 * TOKEN - BLOCK);
+    set_balance(&mut world, &c.block_t, BLOCK);
     world.env.enter_rollup(&[c.listing, c.book]);
     stage_bids(&mut world, &c, &OPEN_NONCE);
     world.post(Quote::new());

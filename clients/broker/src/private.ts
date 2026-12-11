@@ -71,15 +71,9 @@ export async function privateAccounts(program: Address, mandate: Address, n: num
   return { listing, book, seller, keeper, blockT, proceeds, escrow, blockEata, proceedsEata, escrowEata };
 }
 
-/** 5 `list_block` in ephemeral custody (mainnet; the agent): opens the three associated accounts and their eata accounts, and deposits the block. */
+/** 5 `list_block` in ephemeral custody (mainnet; the agent): opens the three associated accounts and their eata accounts. The block stays in the vault until `delegateListingPrivate`. */
 export async function listBlockPrivate(program: Address, a: ListBlock): Promise<Instruction> {
-  const [config, vaultT, p, vault, vaultToken] = await Promise.all([
-    configPda(program),
-    vaultPda(program, a.mandate, a.mint),
-    privateAccounts(program, a.mandate, a.n, a.mint, a.usdcMint),
-    globalVaultPda(a.mint),
-    globalVaultTokenPda(a.mint),
-  ]);
+  const [config, vaultT, p] = await Promise.all([configPda(program), vaultPda(program, a.mandate, a.mint), privateAccounts(program, a.mandate, a.n, a.mint, a.usdcMint)]);
   return instruction(program, new Data(Opcode.LIST_BLOCK).u64(a.blockQty).i64(a.deadline).u64(a.bidLock ?? 0), [
     ws(a.agent),
     r(config),
@@ -101,8 +95,6 @@ export async function listBlockPrivate(program: Address, a: ListBlock): Promise<
     w(p.blockEata),
     w(p.proceedsEata),
     w(p.escrowEata),
-    r(vault),
-    w(vaultToken),
   ]);
 }
 
@@ -114,9 +106,21 @@ export interface DelegatePrivate {
   usdcMint: Address;
 }
 
-/** 6 `delegate_listing` in ephemeral custody (mainnet; the agent): the three eata accounts, the listing and the book go to the rollup. */
+/**
+ * 6 `delegate_listing` in ephemeral custody (mainnet; the agent): deposits the
+ * block from the mandate's vault into the listing custodian's eata, then the
+ * three eata accounts, the listing and the book go to the rollup, all in this
+ * one instruction (no eata is left on Solana with a balance a stranger could
+ * delegate elsewhere).
+ */
 export async function delegateListingPrivate(program: Address, a: DelegatePrivate): Promise<Instruction> {
-  const [config, p] = await Promise.all([configPda(program), privateAccounts(program, a.mandate, a.n, a.mint, a.usdcMint)]);
+  const [config, p, vaultT, vault, vaultToken] = await Promise.all([
+    configPda(program),
+    privateAccounts(program, a.mandate, a.n, a.mint, a.usdcMint),
+    vaultPda(program, a.mandate, a.mint),
+    globalVaultPda(a.mint),
+    globalVaultTokenPda(a.mint),
+  ]);
   const eatas = [];
   for (const eata of [p.blockEata, p.proceedsEata, p.escrowEata]) {
     const { buffer, record, metadata } = await delegationPdas(eata, EPHEMERAL_SPL_PROGRAM_ID);
@@ -130,6 +134,11 @@ export async function delegateListingPrivate(program: Address, a: DelegatePrivat
     w(p.book),
     r(SYSTEM_PROGRAM_ID),
     r(EPHEMERAL_SPL_PROGRAM_ID),
+    w(vaultT),
+    r(a.mint),
+    r(vault),
+    w(vaultToken),
+    r(TOKEN_PROGRAM_ID),
     ...eatas,
     ...(await delegationTail(p.listing, program)),
     ...(await delegationTail(p.book, program)),

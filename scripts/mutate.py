@@ -20,7 +20,7 @@ SRC = ROOT / "programs/broker/src"
 OUT = ROOT / "target/deploy-mutant"
 FAST = ["runtime_auction", "runtime_mandate", "runtime_slice", "runtime_rollup"]
 SLOW = ["runtime_property"]
-PER_FAST = ["runtime_sealed", "runtime_auction", "runtime_mandate", "runtime_slice"]
+PER_FAST = ["runtime_sealed", "runtime_espl", "runtime_auction", "runtime_mandate", "runtime_slice"]
 
 # (name, file, original text (must occur exactly once), replacement)
 MUTANTS = [
@@ -118,7 +118,10 @@ PER_MUTANTS = [
     ("withdraw: the caller's mints pick the eata", "sealed.rs", "    if token::mint_of(account)? != mint.address().to_bytes() {\n        return Err(KitError::InvalidAccount.into());\n    }\n", ""),
     ("list: a private listing without a fixed lock", "listing.rs", "        (_, 0) => kind != custody_kind::EPHEMERAL,", "        (_, 0) => true,"),
     ("list: a private listing with commit and reveal", "listing.rs", "        (bid_mode::COMMIT_REVEAL, 0) => kind != custody_kind::EPHEMERAL,", "        (bid_mode::COMMIT_REVEAL, 0) => true,"),
-    ("custody: the block is deposited into any eata", "sealed.rs", "        check_eata(eata, user.address(), mint.address())?;\n", ""),
+    ("custody: any eata is opened for a custodian", "sealed.rs", "        check_eata(eata, user.address(), mint.address())?;\n", ""),
+    ("delegate: the deposit comes from any vault", "sealed.rs", "    if vault_t.address().to_bytes() != deposit.vault_t || mint.address().to_bytes() != deposit.mint {", "    if false {"),
+    ("withdraw: a stranger's eata holds up a listing that never left", "sealed.rs", "        if !delegated {\n            return Ok(());\n        }", "        if false {\n            return Ok(());\n        }"),
+    ("withdraw: any eata is passed over", "sealed.rs", "        if !delegated {\n            return Ok(());\n        }", "        if true {\n            return Ok(());\n        }"),
     ("delegate: any eata is delegated", "sealed.rs", "        check_eata(eata, owner, mint)?;\n        spl::DelegateEphemeralAta {", "        spl::DelegateEphemeralAta {"),
     ("release: any token account is undelegated", "sealed.rs", "        if *account.address() != token::canonical(&owner_key, &mint.to_bytes()) {\n            return Err(KitError::InvalidAccount.into());\n        }\n", ""),
     ("settle: the winner is paid in the rollup", "auction.rs", "            if l.custody == custody_kind::EPHEMERAL {\n                // The winner is paid on mainnet", "            if false {\n                // The winner is paid on mainnet"),
@@ -132,7 +135,7 @@ PER_MUTANTS = [
     ("withdraw: an eata that is there is taken for closed", "sealed.rs", "    if eata.lamports() == 0 {", "    if true {"),
     ("withdraw: a later call reads the eatas again", "sealed.rs", "    if first {\n        empty_eata(", "    if true {\n        empty_eata("),
     ("withdraw: the eatas' rent to anyone", "listing.rs", "        || agent.address().to_bytes() != m.agent\n    {\n        return Err(KitError::InvalidAccount.into());\n    }\n    let first", "    {\n        return Err(KitError::InvalidAccount.into());\n    }\n    let first"),
-    ("close_book: the escrow's eata stays, with what a stranger sent", "auction.rs", "            crate::sealed::exit_escrow(&keeper, escrow, token_program, agent, rest)?;\n", ""),
+    ("close_book: the escrow's eata stays, with what a stranger sent", "auction.rs", "            crate::sealed::exit_escrow(&keeper, escrow, token_program, agent, b.delegated != 0, rest)?;\n", ""),
     ("release: any eata is undelegated", "sealed.rs", "        check_eata(eata, owner.account.address(), mint)?;\n        spl::UndelegateEphemeralAta", "        spl::UndelegateEphemeralAta"),
 ]
 

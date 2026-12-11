@@ -675,7 +675,7 @@ pub fn close_book(program_id: &Address, accounts: &[AccountView]) -> ProgramResu
     let custodian = match (l.custody, rest) {
         (custody_kind::EPHEMERAL, [custody, rest @ ..]) => {
             let keeper = crate::sealed::Custodian::check(program_id, custody, book.address())?;
-            crate::sealed::exit_escrow(&keeper, escrow, token_program, agent, rest)?;
+            crate::sealed::exit_escrow(&keeper, escrow, token_program, agent, b.delegated != 0, rest)?;
             Some(keeper)
         }
         (custody_kind::EPHEMERAL, []) => return Err(ProgramError::NotEnoughAccountKeys),

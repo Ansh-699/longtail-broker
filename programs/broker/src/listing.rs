@@ -59,8 +59,10 @@ pub mod custody {
         }
     }
 
-    /// Creates the three token accounts and moves `block_qty` out of the
-    /// vault into `block_t`, signed by the mandate PDA.
+    /// Creates the three token accounts and, in SPL custody, moves
+    /// `block_qty` out of the vault into `block_t`, signed by the mandate
+    /// PDA. Ephemeral custody leaves the block in the vault until
+    /// `delegate_listing` (`sealed::open_custody`).
     pub fn open(
         program_id: &Address,
         kind: u8,
@@ -70,7 +72,7 @@ pub mod custody {
     ) -> ProgramResult {
         #[cfg(feature = "per")]
         if kind == custody_kind::EPHEMERAL {
-            return crate::sealed::open_custody(program_id, accounts, block_qty, mandate_signer);
+            return crate::sealed::open_custody(program_id, accounts);
         }
         let _ = kind;
         open_spl(program_id, accounts, block_qty, mandate_signer)
@@ -327,7 +329,16 @@ pub fn delegate_listing(program_id: &Address, accounts: &[AccountView]) -> Progr
             crate::sealed::custodian(program_id, book.address()).0,
         );
         let owners = [(&seller, &mint), (&seller, &usdc), (&keeper, &usdc)];
-        crate::sealed::delegate_custody(agent, system, &state.validator, owners, tails)?
+        let (owner_key, id, mb) = (m.owner, m.id.to_le_bytes(), [m.bump]);
+        let mandate_seeds = seeds!(MANDATE_SEED, &owner_key, &id, &mb);
+        let deposit = crate::sealed::Deposit {
+            mandate,
+            mandate_signer: Signer::from(&mandate_seeds),
+            vault_t: m.vault_t,
+            mint: m.mint,
+            block_qty: l.block_qty,
+        };
+        crate::sealed::delegate_custody(agent, system, &state.validator, &deposit, owners, tails)?
     } else {
         tails
     };
@@ -433,7 +444,9 @@ pub fn withdraw_listing(program_id: &Address, accounts: &[AccountView]) -> Progr
     let (custodian, winners) = match (l.custody, rest) {
         (custody_kind::EPHEMERAL, [custody, rest @ ..]) => {
             let c = crate::sealed::Custodian::check(program_id, custody, listing.address())?;
-            let after = crate::sealed::exit_custody(&c, block_t, proceeds, token_program, agent, first, rest)?;
+            // A listing that never went to the rollup has none of its tokens
+            // in eatas: the block is deposited as they are delegated.
+            let after = crate::sealed::exit_custody(&c, block_t, proceeds, token_program, agent, first, l.delegated != 0, rest)?;
             (Some(c), after)
         }
         (custody_kind::EPHEMERAL, []) => return Err(ProgramError::NotEnoughAccountKeys),

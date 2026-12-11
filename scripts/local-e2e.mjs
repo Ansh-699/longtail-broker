@@ -328,8 +328,7 @@ await onL1("list_block: 400 tokens in ephemeral custody, every bid locking 640 d
 if (o.send) {
   const listing = await decoded(l1, p.listing, broker.decodeListing);
   check("the listing holds the block in ephemeral custody, with the fixed lock", listing?.custody === broker.Custody.Ephemeral && listing?.blockQty === BLOCK && listing?.bidLock === LOCK);
-  check("400 left the mandate's vault", (await balance(l1, vaultT)) === 600n * TOKEN);
-  check("and sit in the ephemeral token program's vault token account (assumption 3)", (await balance(l1, await globalVaultTokenPda(T))) === BLOCK);
+  check("the block is still in the mandate's vault: no eata holds a balance before it is delegated", (await balance(l1, vaultT)) === 1_000n * TOKEN && u64((await accountBytes(l1, p.blockEata)).data, 64) === 0n);
   check("the listing's token accounts belong to its custodians, never created", (await accountBytes(l1, p.seller)) === null && (await accountBytes(l1, p.keeper)) === null);
 }
 const agentListed = o.send ? await agentNow() : 0n;
@@ -354,12 +353,16 @@ const ledgerAccounts = async () => {
 };
 const ledger = async () => new Map(await Promise.all((await ledgerAccounts()).map(async ([name, account]) => [name, await lamportsOf(l1, account)])));
 const ledgerBefore = o.send ? await ledger() : null;
-await onL1("delegate_listing: the listing, the book and three eata accounts", [await P(broker.delegateListingPrivate, { agent: agent.address, mandate, n: 0, mint: T, usdcMint: U })], agent);
+const delegated = await onL1("delegate_listing: the block deposited, the listing, the book and three eata accounts delegated, one instruction", [await P(broker.delegateListingPrivate, { agent: agent.address, mandate, n: 0, mint: T, usdcMint: U })], agent);
 if (o.send) {
   measure("delegate_listing, from the agent on L1", `${agentListed - (await agentNow())} lamports (five accounts delegated, and the fee)`);
+  const tx = await l1.getTransaction(delegated.signature, { encoding: "base64", maxSupportedTransactionVersion: 0, commitment: "confirmed" }).send().catch(() => null);
+  measure("delegate_listing's transaction", `${tx ? Buffer.from(tx.transaction[0], "base64").length : "?"} bytes of 1,232; ${tx?.meta?.computeUnitsConsumed ?? "?"} compute units`);
   const after = await ledger();
   measure("delegate_listing moved lamports to", [...after].filter(([name, value]) => value !== ledgerBefore.get(name)).map(([name, value]) => `${name} ${value - ledgerBefore.get(name)}`).join("; "));
   check("listing and book are delegated on L1", (await owner(l1, p.listing)) === DELEGATION_PROGRAM_ID && (await owner(l1, p.book)) === DELEGATION_PROGRAM_ID);
+  check("400 left the mandate's vault in the instruction that delegated the eatas", (await balance(l1, vaultT)) === 600n * TOKEN && (await owner(l1, p.blockEata)) === DELEGATION_PROGRAM_ID);
+  check("and sit in the ephemeral token program's vault token account (assumption 3)", (await balance(l1, await globalVaultTokenPda(T))) === BLOCK);
   check("the rollup shows the block at the listing's token account (assumption 1)", await until(async () => (await balance(er, p.blockT)) === BLOCK));
 }
 

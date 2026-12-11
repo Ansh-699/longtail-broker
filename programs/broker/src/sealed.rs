@@ -168,16 +168,17 @@ fn create_associated(
 
 /// `list_block` with ephemeral custody (mainnet). After the fixed accounts:
 /// `[listing_custodian, book_custodian, espl_program, ata_program,
-/// block_eata (w), proceeds_eata (w), escrow_eata (w), global_vault,
-/// global_vault_token (w)]`, the last two being the ephemeral token
-/// program's vault for the token being sold.
+/// block_eata (w), proceeds_eata (w), escrow_eata (w)]`.
 ///
 /// Opens the custodians' three associated token accounts and their eatas,
-/// and deposits the block from the mandate's vault into the listing
-/// custodian's.
-pub fn open_custody(program_id: &Address, a: &Open, block_qty: u64, mandate_signer: &Signer) -> ProgramResult {
-    let [listing_custodian, book_custodian, espl_program, ata_program, block_eata, proceeds_eata, escrow_eata, global_vault, global_vault_token, ..] =
-        a.rest
+/// all empty. The block stays in the mandate's vault: `delegate_listing`
+/// deposits it in the instruction that delegates the eatas. Anyone may
+/// delegate an eata on Solana that is not delegated yet, balance and all,
+/// to a validator nobody runs (MagicBlock's ephemeral token program takes
+/// any payer); a block deposited here would sit in one until
+/// `delegate_listing`, a transaction later.
+pub fn open_custody(program_id: &Address, a: &Open) -> ProgramResult {
+    let [listing_custodian, book_custodian, espl_program, ata_program, block_eata, proceeds_eata, escrow_eata, ..] = a.rest
     else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
@@ -201,8 +202,6 @@ pub fn open_custody(program_id: &Address, a: &Open, block_qty: u64, mandate_sign
         (a.proceeds, proceeds_eata, listing_custodian, a.usdc_mint),
         (a.escrow, escrow_eata, book_custodian, a.usdc_mint),
     ] {
-        // The mandate signs the deposit into `block_eata`: only the
-        // listing custodian's may receive it.
         check_eata(eata, user.address(), mint.address())?;
         create_associated(
             a.payer,
@@ -221,39 +220,73 @@ pub fn open_custody(program_id: &Address, a: &Open, block_qty: u64, mandate_sign
         }
         .invoke()?;
     }
-    spl::DepositSplTokens {
-        authority: a.mandate,
-        eata: block_eata,
-        vault: global_vault,
-        mint: a.mint,
-        user_source_token_acc: a.vault_t,
-        vault_token_acc: global_vault_token,
-        token_program: a.token_program,
-        amount: block_qty,
-    }
-    .invoke_signed(core::slice::from_ref(mandate_signer))
+    Ok(())
+}
+
+/// The mandate's side of the deposit `delegate_listing` makes.
+pub struct Deposit<'a> {
+    pub mandate: &'a AccountView,
+    pub mandate_signer: Signer<'a, 'a>,
+    pub vault_t: [u8; 32],
+    pub mint: [u8; 32],
+    pub block_qty: u64,
 }
 
 /// `delegate_listing` with ephemeral custody (mainnet). Before the two
-/// delegation tails: `[espl_program]`, then for the block, the proceeds and
-/// the escrow `[eata (w), buffer (w), delegation_record (w),
+/// delegation tails: `[espl_program, vault_t (w), mint, global_vault,
+/// global_vault_token (w), token_program]`, the middle two being the
+/// ephemeral token program's vault for the token, then for the block, the
+/// proceeds and the escrow `[eata (w), buffer (w), delegation_record (w),
 /// delegation_metadata (w)]`; `owners` is each one's `(owner, mint)`.
 /// Returns the accounts that follow.
+///
+/// Deposits the block from the mandate's vault into the listing custodian's
+/// eata, then delegates the three eatas, in this one instruction: an eata
+/// that is delegated cannot be delegated again, so no stranger can send the
+/// block to a validator nobody runs (the deployed token program lets anyone
+/// delegate an eata that is not; with `list_block` and this in two
+/// transactions the block waited in an undelegated eata between them). The
+/// two do not fit one transaction: 1,473 bytes against Solana's 1,232
+/// (`clients/broker/test/size.test.ts`).
 pub fn delegate_custody<'a>(
     agent: &AccountView,
     system_program: &AccountView,
     validator: &[u8; 32],
+    deposit: &Deposit,
     owners: [(&Address, &Address); 3],
     accounts: &'a [AccountView],
 ) -> Result<&'a [AccountView], ProgramError> {
     let (head, tails) = accounts
-        .split_at_checked(1 + 4 * owners.len())
+        .split_at_checked(6 + 4 * owners.len())
         .ok_or(ProgramError::NotEnoughAccountKeys)?;
-    let espl_program = &head[0];
+    let [espl_program, vault_t, mint, global_vault, global_vault_token, token_program, eatas @ ..] = head else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
     check_espl(espl_program)?;
+    token::check_program(token_program)?;
+    if vault_t.address().to_bytes() != deposit.vault_t || mint.address().to_bytes() != deposit.mint {
+        return Err(KitError::InvalidAccount.into());
+    }
+    let [block_eata, ..] = eatas else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+    // The mandate signs: only the listing custodian's eata for the token may
+    // receive it, which the delegation below checks before this instruction
+    // can succeed (it is the first eata delegated).
+    spl::DepositSplTokens {
+        authority: deposit.mandate,
+        eata: block_eata,
+        vault: global_vault,
+        mint,
+        user_source_token_acc: vault_t,
+        vault_token_acc: global_vault_token,
+        token_program,
+        amount: deposit.block_qty,
+    }
+    .invoke_signed(core::slice::from_ref(&deposit.mandate_signer))?;
     // The listing's own delegation tail carries the delegation program.
     let delegation_program = DelegationTail::parse(tails)?.delegation_program;
-    for (group, (owner, mint)) in head[1..].as_chunks::<4>().0.iter().zip(owners) {
+    for (group, (owner, mint)) in eatas.as_chunks::<4>().0.iter().zip(owners) {
         let [eata, buffer, record, metadata] = group;
         check_eata(eata, owner, mint)?;
         spl::DelegateEphemeralAta {
@@ -439,7 +472,10 @@ pub fn release_custody<'a>(
 /// account for `mint`, checked by the caller), then the empty eata is
 /// closed and its rent paid to `recipient`, the agent that opened it. An
 /// eata at its own address that no longer exists was closed by an earlier
-/// call: nothing to do.
+/// call: nothing to do. Unless `delegated` (the listing or the book went to
+/// the rollup), the eata never held anything of the listing's, and one
+/// that is no longer the token program's (a stranger delegated it to a
+/// validator nobody runs) is left where it is.
 #[allow(clippy::too_many_arguments)]
 fn empty_eata(
     custodian: &Custodian,
@@ -450,6 +486,7 @@ fn empty_eata(
     vault_token: &AccountView,
     token_program: &AccountView,
     recipient: &AccountView,
+    delegated: bool,
 ) -> ProgramResult {
     // The account's own mint: with another, the eata read below would be
     // the wrong one, and an empty one is skipped, so the real balance would
@@ -465,6 +502,9 @@ fn empty_eata(
     }
     // The deployed program's eata is exactly 80 bytes.
     if !eata.owned_by(&spl::ESPL_TOKEN_PROGRAM_ID) || eata.data_len() != spl::EphemeralAta::LEN {
+        if !delegated {
+            return Ok(());
+        }
         return Err(KitError::InvalidAccount.into());
     }
     let amount = spl::EphemeralAta::try_from_bytes(bytes(eata))?.amount;
@@ -500,7 +540,9 @@ fn empty_eata(
 /// rent to `recipient` (the agent). Only on the `first` withdrawal: a later
 /// call (a winner paid once its accounts are open) leaves them alone, as
 /// anyone may open such an eata again once it is closed and delegate it,
-/// and a delegated one cannot be read. Returns the accounts that follow.
+/// and a delegated one cannot be read. `delegated`: the listing went to the
+/// rollup (see `empty_eata`). Returns the accounts that follow.
+#[allow(clippy::too_many_arguments)]
 pub fn exit_custody<'a>(
     custodian: &Custodian,
     block_t: &AccountView,
@@ -508,6 +550,7 @@ pub fn exit_custody<'a>(
     token_program: &AccountView,
     recipient: &AccountView,
     first: bool,
+    delegated: bool,
     rest: &'a [AccountView],
 ) -> Result<&'a [AccountView], ProgramError> {
     let [espl_program, mint, usdc_mint, block_eata, block_vault, block_vault_token, proceeds_eata, proceeds_vault, proceeds_vault_token, after @ ..] =
@@ -517,8 +560,8 @@ pub fn exit_custody<'a>(
     };
     check_espl(espl_program)?;
     if first {
-        empty_eata(custodian, block_t, mint, block_eata, block_vault, block_vault_token, token_program, recipient)?;
-        empty_eata(custodian, proceeds, usdc_mint, proceeds_eata, proceeds_vault, proceeds_vault_token, token_program, recipient)?;
+        empty_eata(custodian, block_t, mint, block_eata, block_vault, block_vault_token, token_program, recipient, delegated)?;
+        empty_eata(custodian, proceeds, usdc_mint, proceeds_eata, proceeds_vault, proceeds_vault_token, token_program, recipient, delegated)?;
     }
     Ok(after)
 }
@@ -530,17 +573,19 @@ pub fn exit_custody<'a>(
 /// Whatever the escrow's eata holds (only what a stranger sent the escrow
 /// in the rollup: every lock has left it by now) comes into the escrow,
 /// from where the caller sweeps it to the sink, and the eata is closed, its
-/// rent to `recipient` (the agent).
+/// rent to `recipient` (the agent). `delegated`: the book went to the
+/// rollup (see `empty_eata`).
 pub fn exit_escrow(
     keeper: &Custodian,
     escrow: &AccountView,
     token_program: &AccountView,
     recipient: &AccountView,
+    delegated: bool,
     rest: &[AccountView],
 ) -> ProgramResult {
     let [espl_program, usdc_mint, escrow_eata, vault, vault_token, ..] = rest else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
     check_espl(espl_program)?;
-    empty_eata(keeper, escrow, usdc_mint, escrow_eata, vault, vault_token, token_program, recipient)
+    empty_eata(keeper, escrow, usdc_mint, escrow_eata, vault, vault_token, token_program, recipient, delegated)
 }
