@@ -241,13 +241,14 @@ export function marketLine(points: [number, number][], decimals: number): [numbe
  * What the auction card says about who can see the bids: exactly what this
  * listing's custody and bid mode give, and no more. A wallet's own rollup
  * signatures are visible to others, so who bid is never claimed hidden. In
- * the private rollup the seal hides a bid's price and quantity, but not its
- * lock (a token balance), and the reserve follows from the listing and the
- * public reference board.
+ * the private rollup the seal hides a bid's price and quantity; every bid
+ * locks the listing's same amount, so token balances show only that a bid
+ * was placed; the reserve follows from the listing and the public reference
+ * board; the winner and its price are on the listing once it clears.
  */
 export function biddingNote(listing: Pick<Listing, "mode" | "custody">): string {
   if (listing.custody === Custody.Ephemeral) {
-    return "Bids sealed: no wallet, the agent and the seller included, can read a bid's price or quantity until the auction clears. What a bid locks, its price times quantity, shows in token balances; the reserve can be worked out from the public reference price; and that a wallet sent a bid is not hidden.";
+    return "Bids sealed: no wallet, the agent and the seller included, can read a bid's price or quantity, and losing bids are never shown. Every bid locks the same amount, so token balances show how many bids there are and who sent them, not what they offer. The reserve can be worked out from the public reference price, and the winner and its price are public once the auction clears.";
   }
   if (listing.mode === BidMode.CommitReveal) {
     return "Bids are hashes until the deadline, then opened. This ledger is public: anyone can read the reserve, the opened bids and who bid.";

@@ -148,6 +148,9 @@ describe("depth and the report", () => {
 
   it("promises bid privacy only where the listing has it", () => {
     expect(biddingNote({ custody: Custody.Ephemeral, mode: BidMode.Direct })).toMatch(/^Bids sealed/);
+    // Every private bid locks the same amount: balances count bids, they do not price them.
+    expect(biddingNote({ custody: Custody.Ephemeral, mode: BidMode.Direct })).toMatch(/Every bid locks the same amount/);
+    expect(biddingNote({ custody: Custody.Ephemeral, mode: BidMode.Direct })).not.toMatch(/price times quantity/);
     for (const listing of [{ custody: Custody.Spl, mode: BidMode.CommitReveal }, { custody: Custody.Spl, mode: BidMode.Direct }]) {
       expect(biddingNote(listing)).not.toMatch(/sealed:|cannot|can read a bid/);
     }
@@ -157,13 +160,15 @@ describe("depth and the report", () => {
 
   it("says what the seal leaves readable in the private rollup", () => {
     // The reserve is max(min_px, dump_px(block)) over the listing and the
-    // reference board, neither of them sealed; and a bid's lock, its exact
-    // cost, sits in token balances anyone can watch.
+    // reference board, neither of them sealed; every bid's lock, the same
+    // for all (the local rollup read 2 x 640 in the escrow for bids of 330
+    // and 480), sits in token balances anyone can watch.
     const note = biddingNote({ custody: Custody.Ephemeral, mode: BidMode.Direct });
     expect(note).not.toMatch(/reserve until|read a bid or/);
     expect(note).toMatch(/read a bid's price or quantity/);
     expect(note).toMatch(/reserve can be worked out/);
-    expect(note).toMatch(/price times quantity/);
+    expect(note).toMatch(/how many bids there are and who sent them/);
+    expect(note).toMatch(/winner and its price are public/);
   });
 
   it("titles a decision and links its transaction", () => {
