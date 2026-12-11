@@ -65,6 +65,12 @@ pub fn authority_of(view: &AccountView) -> Result<[u8; 32], ProgramError> {
     Ok(owner)
 }
 
+/// An initialized classic token account that is not frozen: a transfer
+/// into it goes through.
+pub fn is_open(view: &AccountView) -> bool {
+    data(view).is_ok_and(|data| data[108] == 1)
+}
+
 /// True when `authority` is the account's owner and it has neither a
 /// delegate nor a close authority: nobody else can move or close it.
 pub fn untouched(view: &AccountView, authority: &Address) -> Result<bool, ProgramError> {

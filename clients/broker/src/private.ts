@@ -154,7 +154,14 @@ export async function placeBidPrivate(program: Address, a: { bidder: Address; li
   return instruction(program, new Data(Opcode.PLACE_BID).u64(a.px).u64(a.qty), [rs(a.bidder), r(config), r(a.listing), w(book), w(source), w(escrow), r(TOKEN_PROGRAM_ID)]);
 }
 
-/** 12 `settle` in the private rollup (anyone): the swap, then the block's and the proceeds' eata accounts and the listing go back to mainnet. No action follows: send `withdrawListingPrivate` there once they are back. */
+/**
+ * 12 `settle` in the private rollup (anyone): the winner's whole lock moves to
+ * the proceeds, then the block's and the proceeds' eata accounts and the
+ * listing go back to mainnet. Nothing is paid to the winner in the rollup, so
+ * its two token accounts are named read-only: a winner that took them out of
+ * the rollup after bidding cannot hold this up. No action follows: send
+ * `withdrawListingPrivate` on mainnet once they are back; it pays the winner.
+ */
 export async function settlePrivate(program: Address, a: { mandate: Address; listing: Address; winner: Address; mint: Address; usdcMint: Address; validator: Address }): Promise<Instruction> {
   const book = await bookPda(program, a.listing);
   const [seller, keeper] = await Promise.all([custodianPda(program, a.listing), custodianPda(program, book)]);
@@ -179,8 +186,8 @@ export async function settlePrivate(program: Address, a: { mandate: Address; lis
     w(blockT),
     w(proceeds),
     w(escrow),
-    w(winnerT),
-    w(winnerUsdc),
+    r(winnerT),
+    r(winnerUsdc),
     r(TOKEN_PROGRAM_ID),
     r(seller),
     r(keeper),
@@ -199,8 +206,16 @@ export async function claimRefundPrivate(program: Address, a: { listing: Address
   return instruction(program, new Data(Opcode.CLAIM_REFUND).key(a.bidder), [w(book), w(escrow), w(destination), r(TOKEN_PROGRAM_ID), r(keeper)]);
 }
 
-/** 14 `withdraw_listing` in ephemeral custody (mainnet; anyone): withdraws the eata balances, then returns them to the vaults. Does nothing the second time. */
-export async function withdrawListingPrivate(program: Address, a: { mandate: Address; listing: Address; mint: Address; usdcMint: Address; agent: Address }): Promise<Instruction> {
+/**
+ * 14 `withdraw_listing` in ephemeral custody (mainnet; anyone): withdraws the
+ * eata balances, returns the unsold tokens and the price to the vaults, and
+ * pays the `winner` of a sold listing its tokens and the rest of its lock at
+ * its associated token accounts. If either of those is not open, the winner's
+ * part waits in the listing's accounts and a later call pays it (anyone may
+ * open them first: the associated token program takes any payer). Does
+ * nothing once everything is paid. Leave `winner` out for an unsold listing.
+ */
+export async function withdrawListingPrivate(program: Address, a: { mandate: Address; listing: Address; mint: Address; usdcMint: Address; agent: Address; winner?: Address | null }): Promise<Instruction> {
   const seller = await custodianPda(program, a.listing);
   const [vaultT, vaultUsdc, blockT, proceeds, blockEata, proceedsEata, vault, vaultToken, usdcVault, usdcVaultToken] = await Promise.all([
     vaultPda(program, a.mandate, a.mint),
@@ -233,6 +248,7 @@ export async function withdrawListingPrivate(program: Address, a: { mandate: Add
     w(proceedsEata),
     r(usdcVault),
     w(usdcVaultToken),
+    ...(a.winner ? [w(await ataPda(a.winner, a.mint)), w(await ataPda(a.winner, a.usdcMint))] : []),
   ]);
 }
 

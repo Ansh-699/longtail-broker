@@ -358,14 +358,22 @@ pub fn delegate_listing(program_id: &Address, accounts: &[AccountView]) -> Progr
 /// block_t (w), proceeds (w), agent (w), token_program]`; trailing accounts
 /// the delegation program appends to an action are ignored. In ephemeral
 /// custody the listing's custodian follows, then the accounts
-/// `sealed::exit_custody` takes.
+/// `sealed::exit_custody` takes, then the winner's associated token
+/// accounts `[winner_t (w), winner_usdc (w)]`.
 ///
 /// For a listing that is settled, or unsold and still on mainnet: returns
 /// what is left of the block and the winner's payment to the vaults, adds
 /// the sale to the mandate's totals and closes the two token accounts,
-/// whose rent goes back to the agent that paid it. It reads only committed
-/// state and does nothing the second time, so anyone can send it again when
-/// the action was dropped.
+/// whose rent goes back to the agent that paid it.
+///
+/// In ephemeral custody it also pays the winner, which `settle` leaves to
+/// mainnet: the block's sold tokens and the rest of the winner's lock (its
+/// change) go to its token accounts, if both are open (initialized and not
+/// frozen). If not, they wait in the listing's two accounts, which stay
+/// open, and the next call pays them; the seller's part is never held up.
+///
+/// It reads only committed state and does nothing once everything is paid,
+/// so anyone can send it again when the action was dropped.
 pub fn withdraw_listing(program_id: &Address, accounts: &[AccountView]) -> ProgramResult {
     let [mandate, listing, vault_t, vault_usdc, block_t, proceeds, agent, token_program, rest @ ..] =
         accounts
@@ -379,7 +387,9 @@ pub fn withdraw_listing(program_id: &Address, accounts: &[AccountView]) -> Progr
     if l.mandate != mandate_key {
         return Err(KitError::InvalidAccount.into());
     }
-    if l.withdrawn != 0 {
+    // SPL custody pays the winner in `settle`, which sets `delivered`.
+    let owed = l.winner != [0; 32] && l.delivered == 0;
+    if l.withdrawn != 0 && !owed {
         return Ok(());
     }
     if !matches!(l.status, listing_status::SETTLED | listing_status::UNSOLD) {
@@ -394,18 +404,21 @@ pub fn withdraw_listing(program_id: &Address, accounts: &[AccountView]) -> Progr
     {
         return Err(KitError::InvalidAccount.into());
     }
-    l.withdrawn = 1;
-    m.qty_sold = m
-        .qty_sold
-        .checked_add(l.clear_qty)
-        .ok_or(KitError::ArithmeticOverflow)?;
-    m.proceeds = m
-        .proceeds
-        .checked_add(l.proceeds)
-        .ok_or(KitError::ArithmeticOverflow)?;
-    m.live = 0;
-    if m.status == mandate_status::LISTED {
-        m.status = mandate_status::WORKING;
+    let first = l.withdrawn == 0;
+    if first {
+        l.withdrawn = 1;
+        m.qty_sold = m
+            .qty_sold
+            .checked_add(l.clear_qty)
+            .ok_or(KitError::ArithmeticOverflow)?;
+        m.proceeds = m
+            .proceeds
+            .checked_add(l.proceeds)
+            .ok_or(KitError::ArithmeticOverflow)?;
+        m.live = 0;
+        if m.status == mandate_status::LISTED {
+            m.status = mandate_status::WORKING;
+        }
     }
 
     let (n, lb) = (l.n.to_le_bytes(), [l.bump]);
@@ -414,14 +427,14 @@ pub fn withdraw_listing(program_id: &Address, accounts: &[AccountView]) -> Progr
     // In ephemeral custody the token accounts are the listing custodian's,
     // which comes first after the fixed accounts; its eatas pay out first.
     #[cfg(feature = "per")]
-    let custodian = match (l.custody, rest) {
+    let (custodian, winners) = match (l.custody, rest) {
         (custody_kind::EPHEMERAL, [custody, rest @ ..]) => {
             let c = crate::sealed::Custodian::check(program_id, custody, listing.address())?;
-            crate::sealed::exit_custody(&c, block_t, proceeds, token_program, rest)?;
-            Some(c)
+            let after = crate::sealed::exit_custody(&c, block_t, proceeds, token_program, rest)?;
+            (Some(c), after)
         }
         (custody_kind::EPHEMERAL, []) => return Err(ProgramError::NotEnoughAccountKeys),
-        _ => None,
+        _ => (None, rest),
     };
     #[cfg(feature = "per")]
     let custodian_seeds = custodian.as_ref().map(|c| c.seeds());
@@ -431,14 +444,41 @@ pub fn withdraw_listing(program_id: &Address, accounts: &[AccountView]) -> Progr
         _ => (owner, seeds),
     };
     #[cfg(not(feature = "per"))]
-    let _ = rest;
+    let winners = rest;
     let signer = [Signer::from(seeds)];
-    // Whatever the accounts hold, so they can always be closed: a stranger's
-    // deposit ends up with the owner, not stuck.
-    let back = token::amount(block_t)?;
-    let paid = token::amount(proceeds)?;
-    token::transfer(block_t, vault_t, owner, back, &signer)?;
-    token::transfer(proceeds, vault_usdc, owner, paid, &signer)?;
+    if first {
+        // The winner's tokens and change stay; whatever else the accounts
+        // hold goes to the vaults, so they can always be closed: a
+        // stranger's deposit ends up with the owner, not stuck.
+        let (owed_t, owed_u) = if owed {
+            let lock = token::amount(proceeds)?;
+            (l.clear_qty, lock.saturating_sub(l.proceeds))
+        } else {
+            (0, 0)
+        };
+        let overflow = || ProgramError::from(KitError::ArithmeticOverflow);
+        let back = token::amount(block_t)?.checked_sub(owed_t).ok_or_else(overflow)?;
+        let paid = token::amount(proceeds)?.checked_sub(owed_u).ok_or_else(overflow)?;
+        token::transfer(block_t, vault_t, owner, back, &signer)?;
+        token::transfer(proceeds, vault_usdc, owner, paid, &signer)?;
+    }
+    if owed {
+        let [winner_t, winner_usdc, ..] = winners else {
+            return Err(ProgramError::NotEnoughAccountKeys);
+        };
+        if *winner_t.address() != token::canonical(&l.winner, &m.mint)
+            || *winner_usdc.address() != token::canonical(&l.winner, &token::mint_of(proceeds)?)
+        {
+            return Err(KitError::InvalidAccount.into());
+        }
+        if !token::is_open(winner_t) || !token::is_open(winner_usdc) {
+            // Paid by a later call, once the winner has both accounts open.
+            return Ok(());
+        }
+        token::transfer(block_t, winner_t, owner, token::amount(block_t)?, &signer)?;
+        token::transfer(proceeds, winner_usdc, owner, token::amount(proceeds)?, &signer)?;
+        l.delivered = 1;
+    }
     token::close(block_t, agent, owner, &signer)?;
     token::close(proceeds, agent, owner, &signer)
 }

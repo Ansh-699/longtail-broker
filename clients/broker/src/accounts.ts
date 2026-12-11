@@ -47,6 +47,7 @@ export const LAYOUTS = {
       mode: 12,
       custody: 13,
       delegated: 14,
+      delivered: 15,
       mandate: 16,
       winner: 48,
       block_t: 80,
@@ -136,6 +137,8 @@ export function decodeListing(bytes: Uint8Array) {
     mode: v.u8(f.mode),
     custody: v.u8(f.custody),
     delegated: v.u8(f.delegated),
+    /** 1 once the winner holds its tokens and change: paid by `settle` in SPL custody, by `withdraw_listing` on mainnet in ephemeral custody. */
+    delivered: v.u8(f.delivered),
     mandate: v.key(f.mandate),
     /** All zeros until cleared with a winner. */
     winner: v.key(f.winner),

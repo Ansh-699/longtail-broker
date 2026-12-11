@@ -211,7 +211,10 @@ pub struct Listing {
     /// 1 once `delegate_listing` handed the account to the rollup: `settle`
     /// then commits it back.
     pub delegated: u8,
-    pub _pad: u8,
+    /// 1 once the winner holds its tokens and its change. In SPL custody
+    /// `settle` pays it; in ephemeral custody `withdraw_listing` does, on
+    /// mainnet, as soon as the winner's two token accounts there are open.
+    pub delivered: u8,
     pub mandate: [u8; 32],
     /// Zero until cleared with a winner.
     pub winner: [u8; 32],

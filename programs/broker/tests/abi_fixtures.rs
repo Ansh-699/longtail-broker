@@ -199,6 +199,7 @@ fn listing_values(l: &Listing) -> String {
         ("mode", l.mode.to_string()),
         ("custody", l.custody.to_string()),
         ("delegated", l.delegated.to_string()),
+        ("delivered", l.delivered.to_string()),
         ("mandate", key(&l.mandate)),
         ("winner", key(&l.winner)),
         ("blockT", key(&l.block_t)),
@@ -766,7 +767,7 @@ fn build() -> String {
             layout!(
                 Listing,
                 [
-                    status, withdrawn, mode, custody, delegated, mandate, winner, block_t,
+                    status, withdrawn, mode, custody, delegated, delivered, mandate, winner, block_t,
                     proceeds_account, block_qty, min_px, clear_px, clear_qty, proceeds,
                     min_bid_qty, deadline, reveal_until, n, committed_at, bid_lock
                 ]

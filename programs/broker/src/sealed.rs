@@ -33,15 +33,22 @@
 //! compares addresses as in SPL custody, and the custodians sign where the
 //! listing and the book sign in SPL custody.
 //!
+//! The winner is paid on mainnet, not in the rollup: `settle` moves its whole
+//! lock to the proceeds and leaves the block where it is, and
+//! `withdraw_listing` pays the winner its tokens and its change at its
+//! associated token accounts there. In the rollup a winner's account is
+//! writable only while its eata is delegated, and a winner that took its
+//! token eata out after bidding made a `settle` that paid it there fail for
+//! everyone (local rollup, 11 Dec 2026).
+//!
 //! What the sender of a transaction has to add around this program's
 //! instructions, because only the sender can:
 //!
-//! * `settle` pays the winner at its associated token accounts, which must
-//!   show in the rollup: a bidder opens both on mainnet before its eatas go
-//!   in.
 //! * `withdraw_listing` is not scheduled as an action for this custody: it
 //!   needs more accounts than an action carries. Send it on mainnet once
-//!   the listing and its two eatas are back.
+//!   the listing and its two eatas are back. It pays the winner once both
+//!   of the winner's associated token accounts are open; anyone may open
+//!   them first.
 //!
 //! Not done here: closing the book's permission, the crank and the three
 //! eatas, so their rent stays behind; and tokens a stranger sends to the
@@ -400,15 +407,16 @@ pub fn release_custody<'a>(
 /// global_vault_token (w)]`.
 ///
 /// Pays whatever the custodian's two eatas hold into its associated token
-/// accounts, from where the caller moves it to the vaults.
-pub fn exit_custody(
+/// accounts, from where the caller moves it on. Returns the accounts that
+/// follow.
+pub fn exit_custody<'a>(
     custodian: &Custodian,
     block_t: &AccountView,
     proceeds: &AccountView,
     token_program: &AccountView,
-    rest: &[AccountView],
-) -> ProgramResult {
-    let [espl_program, mint, usdc_mint, block_eata, block_vault, block_vault_token, proceeds_eata, proceeds_vault, proceeds_vault_token, ..] =
+    rest: &'a [AccountView],
+) -> Result<&'a [AccountView], ProgramError> {
+    let [espl_program, mint, usdc_mint, block_eata, block_vault, block_vault_token, proceeds_eata, proceeds_vault, proceeds_vault_token, after @ ..] =
         rest
     else {
         return Err(ProgramError::NotEnoughAccountKeys);
@@ -456,5 +464,5 @@ pub fn exit_custody(
         }
         .invoke_signed(&signer)?;
     }
-    Ok(())
+    Ok(after)
 }

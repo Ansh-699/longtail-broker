@@ -363,12 +363,20 @@ pub fn clear(program_id: &Address, accounts: &[AccountView], data: &mut Reader) 
 /// `[listing_custodian, book_custodian, espl_program, block_eata,
 /// proceeds_eata]` come before those three.
 ///
-/// For a cleared listing: the winner's tokens go to its associated token
-/// account, `ceil(clear_qty * clear_px / PX_SCALE)` of its lock goes to the
-/// listing's proceeds and the rest of the lock back to its associated USDC
-/// account. For an unsold one nothing moves. Either way the listing is
-/// settled, and a delegated listing is committed and handed back to mainnet
-/// with `withdraw_listing` as the action that follows.
+/// For a cleared listing in SPL custody: the winner's tokens go to its
+/// associated token account, `ceil(clear_qty * clear_px / PX_SCALE)` of its
+/// lock goes to the listing's proceeds and the rest of the lock back to its
+/// associated USDC account. In ephemeral custody nothing is paid to the
+/// winner here: its whole lock moves to the proceeds and its tokens stay in
+/// the block, and `withdraw_listing` pays both to its token accounts on
+/// mainnet. In the rollup the winner's accounts can be taken out of reach
+/// (an undelegated eata's account is read-only there), and on the local
+/// rollup a winner that undelegated its token eata after bidding made this
+/// call fail ("Immutable") for everyone. The two winner accounts are still
+/// named and checked; send them read-only in the rollup. For an unsold
+/// listing nothing moves. Either way the listing is settled, and a
+/// delegated listing is committed and handed back to mainnet with
+/// `withdraw_listing` as the action that follows.
 ///
 /// A delegated listing that is settled and still in the rollup, because
 /// that commit never landed, takes the call again `COMMIT_RETRY_SECONDS`
@@ -418,10 +426,8 @@ pub fn settle(program_id: &Address, accounts: &[AccountView]) -> ProgramResult {
             }
             let index = b.find(&l.winner).ok_or(KitError::InvalidAccount)?;
             let pay = cost(l.clear_qty, l.clear_px).ok_or(KitError::ArithmeticOverflow)?;
-            let change = b.entries[index]
-                .locked
-                .checked_sub(pay)
-                .ok_or(KitError::ArithmeticOverflow)?;
+            let locked = b.entries[index].locked;
+            let change = locked.checked_sub(pay).ok_or(KitError::ArithmeticOverflow)?;
             b.entries[index] = Entry::EMPTY;
             b.count -= 1;
             l.proceeds = pay;
@@ -439,16 +445,22 @@ pub fn settle(program_id: &Address, accounts: &[AccountView]) -> ProgramResult {
                 (Some((s, k)), Some((ss, ks))) => ((s.account, &ss[..]), (k.account, &ks[..])),
                 _ => ((seller, seller_seeds), (keeper, keeper_seeds)),
             };
-            token::transfer(
-                block_t,
-                winner_t,
-                seller,
-                l.clear_qty,
-                &[Signer::from(seller_seeds)],
-            )?;
             let keeper_signer = [Signer::from(keeper_seeds)];
-            token::transfer(escrow, proceeds, keeper, pay, &keeper_signer)?;
-            token::transfer(escrow, winner_usdc, keeper, change, &keeper_signer)?;
+            if l.custody == custody_kind::EPHEMERAL {
+                // The winner is paid on mainnet, by `withdraw_listing`.
+                token::transfer(escrow, proceeds, keeper, locked, &keeper_signer)?;
+            } else {
+                token::transfer(
+                    block_t,
+                    winner_t,
+                    seller,
+                    l.clear_qty,
+                    &[Signer::from(seller_seeds)],
+                )?;
+                token::transfer(escrow, proceeds, keeper, pay, &keeper_signer)?;
+                token::transfer(escrow, winner_usdc, keeper, change, &keeper_signer)?;
+                l.delivered = 1;
+            }
         }
         listing_status::UNSOLD => l.status = listing_status::SETTLED,
         // Settled and still in the rollup: the commit that hands the listing

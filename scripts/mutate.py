@@ -76,7 +76,7 @@ MUTANTS = [
     ("list: after expiry", "listing.rs", "    if now >= m.expiry {\n        return Err(Error::MandateExpired.into());\n    }\n    if block_qty == 0 {", "    if block_qty == 0 {"),
     ("list: an auction that outlives the mandate", "listing.rs", "        || reveal_until >= m.expiry\n", ""),
     ("list: a second block while one is out", "listing.rs", "        mandate_status::LISTED => return Err(Error::ListingLive.into()),\n", "        mandate_status::LISTED => {}\n"),
-    ("withdraw: twice", "listing.rs", "    if l.withdrawn != 0 {\n        return Ok(());\n    }\n", ""),
+    ("withdraw: twice", "listing.rs", "    if l.withdrawn != 0 && !owed {\n        return Ok(());\n    }\n", ""),
     ("withdraw: an open listing", "listing.rs", "if !matches!(l.status, listing_status::SETTLED | listing_status::UNSOLD) {", "if false {"),
     ("withdraw: into other vaults", "listing.rs", "    if vault_t.address().to_bytes() != m.vault_t\n        || vault_usdc.address().to_bytes() != m.vault_usdc\n", "    if false\n"),
     ("post_ref: by anyone", "reference.rs", "    let state = load_config(config, program_id)?;\n    if !reporter.is_signer() || reporter.address().to_bytes() != state.reporter {\n        return Err(Error::Unauthorized.into());\n    }\n    let value = i64::try_from(mid_px)", "    load_config(config, program_id)?;\n    let value = i64::try_from(mid_px)"),
@@ -110,6 +110,13 @@ PER_MUTANTS = [
     ("custody: the block is deposited into any eata", "sealed.rs", "        check_eata(eata, user.address(), mint.address())?;\n", ""),
     ("delegate: any eata is delegated", "sealed.rs", "        check_eata(eata, owner, mint)?;\n        spl::DelegateEphemeralAta {", "        spl::DelegateEphemeralAta {"),
     ("release: any token account is undelegated", "sealed.rs", "        if *account.address() != token::canonical(&owner_key, &mint.to_bytes()) {\n            return Err(KitError::InvalidAccount.into());\n        }\n", ""),
+    ("settle: the winner is paid in the rollup", "auction.rs", "            if l.custody == custody_kind::EPHEMERAL {\n                // The winner is paid on mainnet", "            if false {\n                // The winner is paid on mainnet"),
+    ("withdraw: the winner's tokens to any account", "listing.rs", "        if *winner_t.address() != token::canonical(&l.winner, &m.mint)\n            ||", "        if false\n            ||"),
+    ("withdraw: the winner's change to any account", "listing.rs", "            || *winner_usdc.address() != token::canonical(&l.winner, &token::mint_of(proceeds)?)\n", "\n"),
+    ("withdraw: the vault keeps the winner's change", "listing.rs", "(l.clear_qty, lock.saturating_sub(l.proceeds))", "(l.clear_qty, 0)"),
+    ("withdraw: the sale counted again", "listing.rs", "    let first = l.withdrawn == 0;", "    let first = true;"),
+    ("withdraw: the winner is paid again", "listing.rs", "        l.delivered = 1;\n    }\n    token::close(block_t", "    }\n    token::close(block_t"),
+    ("withdraw: an account that is not open is paid", "listing.rs", "        if !token::is_open(winner_t) || !token::is_open(winner_usdc) {", "        if false {"),
     ("release: any eata is undelegated", "sealed.rs", "        check_eata(eata, owner.account.address(), mint)?;\n        spl::UndelegateEphemeralAta", "        spl::UndelegateEphemeralAta"),
 ]
 
