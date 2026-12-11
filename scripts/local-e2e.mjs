@@ -23,9 +23,11 @@
 //
 // With --strand a stranger sends the custodian's proceeds eata, home with the
 // winner's lock, and later the escrow's, back into the rollup (any payer may
-// delegate any eata): the state an undelegation that did not land leaves.
-// withdraw_listing and close_book on L1 wait for them, and the release forms
-// of settle and close_book send them home again.
+// delegate any eata): an eata delegated on L1 whose associated account the
+// rollup holds as settle (or close_book) left it, as an undelegation that did
+// not land would leave it. withdraw_listing and close_book on L1 wait for
+// them; the run checks whether the release forms of settle and close_book
+// bring them home, and ends where one does not.
 //
 // The program is loaded upgradeable with that authority, which signs
 // init_config as the admin: loaded without one ("$ID=<dir>/broker.so"),
@@ -172,6 +174,12 @@ function measure(what, value) {
   console.log(`      measured: ${what}: ${value}`);
 }
 const since = (started) => `${Date.now() - started} ms`;
+function finish() {
+  const failed = results.filter((x) => !x.pass);
+  console.log(`\nmeasured (local rollup, not devnet):\n${measured.map((line) => `  ${line}`).join("\n")}`);
+  console.log(`\n${results.length - failed.length} of ${results.length} checks passed`);
+  process.exit(failed.length ? 1 : 0);
+}
 /** The newest transaction on L1 that touched `account`: what undelegated it, once it is back. */
 const lastTx = async (account) => (await l1.getSignaturesForAddress(account, { limit: 1 }).send())[0] ?? null;
 /** Which Solana transactions carried the undelegations of `named` accounts, as a measurement line, and the latest slot among them. */
@@ -628,15 +636,34 @@ if (o.send) {
 
 // --- 11. the withdrawal by hand, then its replay ------------------------------------------------------
 const withdraw = async () => P(broker.withdrawListingPrivate, { mandate, listing: p.listing, mint: T, usdcMint: U, agent: agent.address, winner: carol.address, custodyNonce });
+/** A release form, sent until the rollup takes it or for 20 s (it may need a moment to see a delegation): what it answered. */
+async function release(label, build) {
+  const first = Date.now();
+  for (;;) {
+    const outcome = await inRollup(label, [await build()], outsider).then(
+      () => "accepted",
+      (error) => `refused: ${[String(error.message).split("\n")[0], ...(error.logs ?? []).filter((line) => /ERR|failed/.test(line))].join(" | ").slice(0, 400)}`,
+    );
+    if (outcome === "accepted" || !o.send || Date.now() - first > 20_000) return `${outcome} (${since(first)} after the first try)`;
+    await wait(2_000);
+  }
+}
+/** The rollup shows a delegated eata's balance at its owner's associated token account: what it holds there. */
+const heldAt = async (account) => `owner ${await owner(er, account)}, ${await balance(er, account)} atoms`;
 if (strand) {
   await onL1("a stranger delegates the custodian's proceeds eata, home with carol's lock, back to the rollup", [await delegateEphemeralAta({ payer: outsider.address, owner: p.seller, mint: U, validator })], outsider);
   if (o.send) {
     check("the proceeds' eata is delegated again on L1", (await owner(l1, p.proceedsEata)) === DELEGATION_PROGRAM_ID);
     await refused("withdraw_listing waits for it: refused while the eata is delegated", async () => onL1("withdraw_listing with the eata delegated", [await withdraw()], outsider), 0x6b01);
-    check("the rollup shows carol's lock at the proceeds' token account again", await until(async () => (await balance(er, p.proceeds)) === LOCK));
+    measure("the custodian's proceeds token account in the rollup, after the stranger's delegation", await heldAt(p.proceeds));
   }
-  await inRollup("settle's release form: the proceeds' eata sent home again", [await P(broker.settlePrivate, { mandate, listing: p.listing, winner: carol.address, mint: T, usdcMint: U, validator, nonce: auctionNonce, custodyNonce, release: 2 })], outsider);
-  if (o.send) check("the proceeds' eata is home again with carol's lock", await until(async () => (await owner(l1, p.proceedsEata)) === EPHEMERAL_SPL_PROGRAM_ID && u64((await accountBytes(l1, p.proceedsEata)).data, 64) === LOCK));
+  const answer = await release("settle's release form: the proceeds' eata sent home again", () => P(broker.settlePrivate, { mandate, listing: p.listing, winner: carol.address, mint: T, usdcMint: U, validator, nonce: auctionNonce, custodyNonce, release: 2 }));
+  measure("settle's release form, for the eata the stranger delegated again", answer);
+  if (o.send && !check("the proceeds' eata is home again with carol's lock", answer.startsWith("accepted") && (await until(async () => (await owner(l1, p.proceedsEata)) === EPHEMERAL_SPL_PROGRAM_ID && u64((await accountBytes(l1, p.proceedsEata)).data, 64) === LOCK)))) {
+    measure("the custodian's proceeds token account in the rollup, at the end", await heldAt(p.proceeds));
+    console.log("\nThe proceeds' eata stays delegated, so withdraw_listing waits for it and the mandate stays live: the run ends here.");
+    finish();
+  }
   eatasLanded = null;
 }
 const withdrawn = await onL1("withdraw_listing, by hand (no action carries it on this path)", [await withdraw()], outsider);
@@ -679,10 +706,16 @@ if (o.send) {
 }
 if (strand) {
   await onL1("a stranger delegates the escrow's eata, home and empty, back to the rollup", [await delegateEphemeralAta({ payer: outsider.address, owner: p.keeper, mint: U, validator })], outsider);
-  if (o.send) await refused("close_book on L1 waits for it: refused while the escrow's eata is delegated", async () => onL1("close_book on L1 with the eata delegated", [await P(broker.closeBookPrivate, { mandate, listing: p.listing, usdcMint: U, sink, agent: agent.address, custodyNonce })], outsider), 0x6b01);
-  if (o.send) await until(async () => (await owner(er, p.escrowEata)) !== null, 10_000);
-  await inRollup("close_book's release form: the escrow's eata sent home again", [await P(broker.closeBookPrivate, { mandate, listing: p.listing, usdcMint: U, sink, agent: agent.address, validator, custodyNonce, release: true })], outsider);
-  if (o.send) check("the escrow's eata is home again", await until(async () => (await owner(l1, p.escrowEata)) === EPHEMERAL_SPL_PROGRAM_ID));
+  if (o.send) {
+    await refused("close_book on L1 waits for it: refused while the escrow's eata is delegated", async () => onL1("close_book on L1 with the eata delegated", [await P(broker.closeBookPrivate, { mandate, listing: p.listing, usdcMint: U, sink, agent: agent.address, custodyNonce })], outsider), 0x6b01);
+    measure("the book custodian's escrow token account in the rollup, after the stranger's delegation", await heldAt(p.escrow));
+  }
+  const answer = await release("close_book's release form: the escrow's eata sent home again", () => P(broker.closeBookPrivate, { mandate, listing: p.listing, usdcMint: U, sink, agent: agent.address, validator, custodyNonce, release: true }));
+  measure("close_book's release form, for the eata the stranger delegated again", answer);
+  if (o.send && !check("the escrow's eata is home again", answer.startsWith("accepted") && (await until(async () => (await owner(l1, p.escrowEata)) === EPHEMERAL_SPL_PROGRAM_ID)))) {
+    console.log("\nThe escrow's eata stays delegated, so close_book on L1 waits for it: the run ends here.");
+    finish();
+  }
 }
 await onL1("close_book on L1", [await P(broker.closeBookPrivate, { mandate, listing: p.listing, usdcMint: U, sink, agent: agent.address, custodyNonce })], outsider);
 if (o.send) {
@@ -752,8 +785,5 @@ if (o.send) {
   check("the mandate is closed", (await decoded(l1, mandate, broker.decodeMandate))?.status === broker.MandateStatus.Closed);
   const left = await Promise.all([vaultT, vaultU, p.blockT, p.proceeds, p.book, p.escrow].map((account) => accountBytes(l1, account)));
   check("no vault, token account or book of the program is left open", left.every((account) => account === null));
-  const failed = results.filter((x) => !x.pass);
-  console.log(`\nmeasured (local rollup, not devnet):\n${measured.map((line) => `  ${line}`).join("\n")}`);
-  console.log(`\n${results.length - failed.length} of ${results.length} checks passed`);
-  process.exit(failed.length ? 1 : 0);
+  finish();
 }
