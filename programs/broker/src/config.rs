@@ -10,6 +10,16 @@ use rollup_kit::{
 
 use crate::{error::Error, state::*};
 
+/// Whether this build may run in rollup mode. Only the `per` build can: in
+/// SPL custody the listing's token accounts are ordinary mainnet accounts,
+/// which a rollup does not write, so no bid, refund or settlement could run
+/// there. The placeholder build, which nobody can deploy, keeps SPL custody
+/// in rollup mode for the LiteSVM tests of the commit path
+/// (`runtime_rollup.rs`).
+pub fn rollup_allowed(per: bool, deployable: bool) -> bool {
+    per || !deployable
+}
+
 fn check_bids(mode: u8, reveal_secs: u32) -> ProgramResult {
     let ok = match mode {
         bid_mode::DIRECT => true,
@@ -29,7 +39,8 @@ fn check_bids(mode: u8, reveal_secs: u32) -> ProgramResult {
 /// only that key may initialise, so nobody can init a fresh deploy first and
 /// own its config. Data `validator [32]` (zero = local mode), `reporter
 /// [32]`, `usdc_mint [32]`, `swap_program [32]`, `bid_mode u8`,
-/// `reveal_secs u32`.
+/// `reveal_secs u32`. A deployable build without the `per` feature refuses a
+/// validator (`NeedsPrivateBuild`, see [`rollup_allowed`]).
 pub fn init_config(
     program_id: &Address,
     accounts: &[AccountView],
@@ -48,6 +59,9 @@ pub fn init_config(
     check_bids(mode, reveal_secs)?;
     if usdc_mint == [0; 32] {
         return Err(Error::InvalidParameter.into());
+    }
+    if validator != [0; 32] && !rollup_allowed(cfg!(feature = "per"), crate::DEPLOYABLE) {
+        return Err(Error::NeedsPrivateBuild.into());
     }
     let (config_address, config_bump) = Address::find_program_address(&[CONFIG_SEED], program_id);
     let (payer_address, payer_bump) = Address::find_program_address(&[PAYER_SEED], program_id);
@@ -137,4 +151,17 @@ pub fn set_config(
     state.bid_mode = mode;
     state.reveal_secs = reveal_secs;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rollup_allowed;
+
+    #[test]
+    fn only_the_private_build_or_the_placeholder_takes_a_rollup() {
+        assert!(rollup_allowed(true, true), "a deployable per build");
+        assert!(rollup_allowed(true, false));
+        assert!(rollup_allowed(false, false), "the placeholder, for LiteSVM");
+        assert!(!rollup_allowed(false, true), "a deployable build without per");
+    }
 }

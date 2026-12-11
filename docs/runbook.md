@@ -16,7 +16,7 @@ Keys are passed in the environment, never read from files by the services. `.env
 
 ## Bring up
 
-1. **Build** (README, "Setup"). A deployable program needs its id at build time: `BROKER_PROGRAM_ID=<id> pnpm build:program` (or the `per` build for the private rollup).
+1. **Build** (README, "Setup"). A deployable program needs its id at build time: `BROKER_PROGRAM_ID=<id> pnpm build:program` for local mode (one ledger, commit-and-reveal bids), or the `per` build for a rollup: `BROKER_PROGRAM_ID=<id> cargo build-sbf --manifest-path programs/broker/Cargo.toml --features bpf-entrypoint,per --sbf-out-dir <dir>`. Only the `per` build can run in a rollup (the default build keeps the listing's tokens in mainnet accounts, which a rollup does not write), so a deployable build without `per` refuses a validator at `init_config` with `NeedsPrivateBuild` (0x701B).
 2. **Deploy** the `.so` with the Solana CLI.
 3. **Initialise**: `node scripts/init.mjs --program <id> --usdc <mint> --swap <program> [--validator <rollup validator>] --keypair <admin file> --send`. In rollup mode this delegates the fee payer, sends its first top-up (a payer with only its rent cannot commit) and creates the reference board in the rollup.
 4. **Worker**: `cd worker && wrangler secret put ...` for each secret, then deploy. `GET /v1/token/<mint>` answering with a name is the check.

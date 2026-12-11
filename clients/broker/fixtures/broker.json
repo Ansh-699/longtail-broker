@@ -27,7 +27,8 @@
     "VaultTampered": 28695,
     "BookNotEmpty": 28696,
     "NotSealed": 28697,
-    "OverLock": 28698
+    "OverLock": 28698,
+    "NeedsPrivateBuild": 28699
   },
   "opcodes": {
     "INIT_CONFIG": 0,

@@ -1,7 +1,7 @@
-//! Emits `ID` (the program's own address). `BROKER_PROGRAM_ID` (base58)
-//! overrides the placeholder, so a deployable build is
-//! `BROKER_PROGRAM_ID=<id> cargo build-sbf ...`. Copy this file into a
-//! product program and change the variable name and the default.
+//! Emits `ID` (the program's own address) and `DEPLOYABLE`.
+//! `BROKER_PROGRAM_ID` (base58) overrides the placeholder, so a deployable
+//! build is `BROKER_PROGRAM_ID=<id> cargo build-sbf ...`. Copy this file
+//! into a product program and change the variable name and the default.
 use std::{env, fs, path::PathBuf};
 
 /// Not a deployable address: nobody holds a key for it. LiteSVM loads the
@@ -47,10 +47,15 @@ fn main() {
     let id = env::var("BROKER_PROGRAM_ID")
         .map(|text| base58_decode(text.trim()))
         .unwrap_or(PLACEHOLDER_ID);
+    let deployable = id != PLACEHOLDER_ID;
     let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR")).join("program_id.rs");
     fs::write(
         out,
-        format!("pub const ID: Address = Address::new_from_array({id:?});\n"),
+        format!(
+            "pub const ID: Address = Address::new_from_array({id:?});\n\
+             /// Built for a real address (`BROKER_PROGRAM_ID`), not the placeholder nobody can deploy.\n\
+             pub const DEPLOYABLE: bool = {deployable};\n"
+        ),
     )
     .expect("write program_id.rs");
 }

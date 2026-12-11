@@ -81,6 +81,23 @@ fn init_config_refuses_bad_settings_addresses_and_short_data() {
         .expect("init_config");
 }
 
+/// Rollup mode needs the `per` build wherever the program can be deployed.
+/// The suite runs the placeholder build, which keeps SPL custody in rollup
+/// mode for `runtime_rollup.rs`; built and run with `BROKER_PROGRAM_ID` set
+/// and without `per`, the same test checks the refusal.
+#[test]
+fn a_deployable_build_needs_the_private_build_for_a_rollup() {
+    let mut world = World::new();
+    world.env.load_mock_delegation_program();
+    let result = world.init(VALIDATOR, bid_mode::DIRECT, 0);
+    if broker::DEPLOYABLE && !cfg!(feature = "per") {
+        assert_err(result, Error::NeedsPrivateBuild);
+        assert!(!world.env.exists(&config()), "nothing is written");
+    } else {
+        result.expect("rollup mode");
+    }
+}
+
 #[test]
 fn only_the_upgrade_authority_inits() {
     let mut world = World::new();

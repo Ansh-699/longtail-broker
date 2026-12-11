@@ -54,6 +54,10 @@ pub enum Error {
     NotSealed = 0x7019,
     /// A direct bid that costs more than the listing's fixed lock.
     OverLock = 0x701A,
+    /// A deployable build without the `per` feature was given a rollup
+    /// validator: its token accounts would stay on mainnet, which a rollup
+    /// does not write.
+    NeedsPrivateBuild = 0x701B,
 }
 
 impl From<Error> for ProgramError {
