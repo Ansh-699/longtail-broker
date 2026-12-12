@@ -199,7 +199,7 @@ export function BlockStack({ size }: { size: number }) {
     }
     function draw(now: number) {
       id = 0;
-      const step = Math.min(50, now - last);
+      const step = Math.max(0, Math.min(50, now - last));
       last = now;
       const { size, x, y, paused } = target.current;
       const still = motion.matches || paused;
@@ -216,7 +216,8 @@ export function BlockStack({ size }: { size: number }) {
       el!.width = Math.round(640 * scale);
       el!.height = Math.round(580 * scale);
       ctx!.setTransform(scale, 0, 0, scale, el!.width / 2, el!.height / 2);
-      queue();
+      // Resizing the canvas clears it, including while the stack is paused.
+      render(ctx!, yaw, pitch, gap, Math.sin(clock * 1.12) * 4 - 10, target.current.size);
     }
     wake.current = queue;
     const resizeObserver = new ResizeObserver(resize);

@@ -34,6 +34,19 @@ try {
   await different(await frame(), "The stack should move");
   await click("Pause animation");
   await stable("Pause should hold the current frame");
+  await canvas.evaluate(el => {
+    const initial = el.width;
+    window.painted = false;
+    const observer = new ResizeObserver(() => {
+      if (initial === el.width) return;
+      observer.disconnect();
+      window.painted = el.getContext("2d").getImageData(el.width/2,el.height/2,1,1).data[3] > 0;
+    });
+    observer.observe(el);
+  });
+  await page.setViewportSize({width:390,height:850});
+  await page.waitForFunction(() => window.painted, null, {timeout:10000});
+  await page.setViewportSize({width:1280,height:720});
   const frozen = await frame();
   await page.getByRole("slider").press("End");
   await page.getByText("5,000 FIXT", {exact:true}).first().waitFor();
