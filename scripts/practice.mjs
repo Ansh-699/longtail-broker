@@ -36,7 +36,7 @@ try {
     const link = name => page.getByRole("link", { name }).click();
     const status = name => page.locator(".chip").filter({ hasText: name }).waitFor();
     await page.goto("/");
-    await page.getByText("Local demo", { exact: true }).waitFor();
+    await page.getByText("Simulation", { exact: true }).waitFor();
     await page.getByRole("slider").press("ArrowRight");
     await page.getByText("1,050 FIXT", { exact: true }).waitFor();
     await page.getByRole("slider").blur();

@@ -9,6 +9,13 @@ const env = (value: string | undefined, name: string) => {
   return value;
 };
 
+// The static simulation captures no host in its assets. Only the browser
+// reads sample accounts, from the matching read-only Worker on this origin.
+const sampleOrigin = process.env.NEXT_PUBLIC_BROKER_SAME_ORIGIN === "1"
+  && process.env.NEXT_PUBLIC_BROKER_REHEARSAL === "1"
+  ? (typeof window === "undefined" ? "https://sample.invalid" : window.location.origin)
+  : undefined;
+
 /** Everything here is public and set at build time. */
 export const CONFIG = {
   get program() {
@@ -22,9 +29,9 @@ export const CONFIG = {
     return address(env(process.env.NEXT_PUBLIC_AGENT_ADDRESS, "NEXT_PUBLIC_AGENT_ADDRESS"));
   },
   get worker() {
-    return env(process.env.NEXT_PUBLIC_WORKER_URL, "NEXT_PUBLIC_WORKER_URL").replace(/\/+$/, "");
+    return sampleOrigin ?? env(process.env.NEXT_PUBLIC_WORKER_URL, "NEXT_PUBLIC_WORKER_URL").replace(/\/+$/, "");
   },
-  l1Rpc: process.env.NEXT_PUBLIC_L1_RPC_URL ?? "https://api.devnet.solana.com",
+  l1Rpc: sampleOrigin ? `${sampleOrigin}/rpc` : process.env.NEXT_PUBLIC_L1_RPC_URL ?? "https://api.devnet.solana.com",
   cluster: process.env.NEXT_PUBLIC_CLUSTER ?? "devnet",
 };
 

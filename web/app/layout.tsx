@@ -3,13 +3,14 @@ import Link from "next/link";
 import localFont from "next/font/local";
 import "./globals.css";
 import { Attribution } from "./attribution.tsx";
+import { Navigation } from "./navigation.tsx";
 import { Providers } from "./providers.tsx";
 import { SessionButton } from "./session-button.tsx";
 
 const heading = localFont({ src: "./type/Montserrat-SemiBold.otf", weight: "600", variable: "--display" });
 
 export const metadata: Metadata = {
-  title: "Broker",
+  title: "Broker · Block sales on Solana",
   description: "Sell a thinly traded token without dumping it: a sealed-bid block sale, then slices, inside limits you set.",
 };
 
@@ -25,10 +26,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
               </svg>
               Broker
             </Link>
-            <nav>
-              <Link href="/">Mandates</Link>
-              <Link href="/new">New mandate</Link>
-            </nav>
+            <Navigation />
             <SessionButton />
           </header>
           <main>{children}</main>

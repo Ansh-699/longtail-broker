@@ -23,6 +23,7 @@ export default function ReportPage() {
 
 /** Each fill's price over time, against the market (the deepest pool's closes) and the dump estimate. */
 function FillsChart({ report, decimals, line }: { report: Report; decimals: number; line: [number, number][] }) {
+  const [selected, setSelected] = useState<number | null>(null);
   const fills = report.fills.filter((f) => BigInt(f.qty) > 0n).map((f) => ({ ...f, px: (BigInt(f.usdc) * PX_SCALE) / BigInt(f.qty) }));
   const market = marketLine(line, decimals);
   if (fills.length === 0 && market.length === 0) return <p className="muted">No sales yet.</p>;
@@ -32,8 +33,20 @@ function FillsChart({ report, decimals, line }: { report: Report; decimals: numb
   const [first, last] = [Math.min(...times), Math.max(...times)];
   const x = (ts: number) => 65 + (last === first ? 255 : ((ts - first) / (last - first)) * 510);
   const y = (px: number) => 170 - ((px - low) / (high - low || 1)) * 150;
-  return (
-    <svg viewBox="0 0 600 200" role="img" aria-label="Price of each sale over time, against the market and the dump estimate" style={{ width: "100%" }}>
+  const index = Math.min(selected ?? fills.length - 1, fills.length - 1);
+  const fill = fills[index];
+  const timestamp = (ts: number) => new Date(ts * 1000).toLocaleString(undefined, {
+    month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+  });
+  return <>
+    <svg viewBox="0 0 600 214" role="img" aria-label="Price of each sale over time, against the market and the dump estimate" style={{ width: "100%" }}
+      onPointerMove={event => {
+        if (!fills.length || event.pointerType === "touch") return;
+        const rect = event.currentTarget.getBoundingClientRect();
+        const point = (event.clientX - rect.left) * 600 / rect.width;
+        const distance = (i: number) => Math.abs(x(fills[i].ts) - point);
+        setSelected(fills.reduce((best, _, i) => distance(i) < distance(best) ? i : best, 0));
+      }}>
       {[low, (low + high) / 2, high].map((level, i) => (
         <g key={i}>
           <line x1="65" x2="580" y1={y(level)} y2={y(level)} stroke="var(--line)" />
@@ -41,7 +54,7 @@ function FillsChart({ report, decimals, line }: { report: Report; decimals: numb
         </g>
       ))}
       {[first, last].map((ts, i) => (
-        <text key={i} x={i ? 580 : 65} y={190} textAnchor={i ? "end" : "start"} fontSize="11" fill="var(--muted)">{new Date(ts * 1000).toLocaleString()}</text>
+        <text key={i} x={i ? 580 : 65} y={202} textAnchor={i ? "end" : "start"} fill="var(--muted)">{timestamp(ts)}</text>
       ))}
       <line x1="65" y1="170" x2="580" y2="170" stroke="var(--line)" />
       {market.length > 1 && <polyline points={market.map(([time, px]) => `${x(time)},${y(px)}`).join(" ")} fill="none" stroke="var(--curve)" strokeWidth="2" />}
@@ -51,13 +64,22 @@ function FillsChart({ report, decimals, line }: { report: Report; decimals: numb
           <text x="68" y={y(Number(report.dump_px)) - 4} fontSize="11" fill="var(--bad)">Immediate sale</text>
         </>
       )}
-      {fills.map((f) => (
-        <circle key={`${f.ts}-${f.tx_sig}`} cx={x(f.ts)} cy={y(Number(f.px))} r={f.kind === "auction" ? 7 : 4} fill={f.kind === "auction" ? "var(--auction)" : "var(--slices)"}>
+      {fill && <line x1={x(fill.ts)} x2={x(fill.ts)} y1="12" y2="170" stroke="var(--ink)" strokeDasharray="3 4" opacity=".55" />}
+      {fills.map((f, i) => (
+        <circle key={`${f.ts}-${f.tx_sig}-${i}`} stroke="var(--page)" strokeWidth="1.5" cx={x(f.ts)} cy={y(Number(f.px))} r={f.kind === "auction" ? 7 : 4} fill={f.kind === "auction" ? "var(--auction)" : "var(--slices)"}>
           <title>{`${f.kind}: ${formatUnits(BigInt(f.qty), decimals)} at ${formatPx(f.px, decimals)}`}</title>
         </circle>
       ))}
     </svg>
-  );
+    {fill && <div className="row inspect">
+      <div className="grow" aria-live="polite" aria-atomic="true">
+        <span>Fill {index + 1} of {fills.length} · {fill.kind} · {timestamp(fill.ts)}</span>
+        <strong>{formatUnits(BigInt(fill.qty), decimals, decimals)} tokens at {formatPx(fill.px, decimals)}</strong>
+      </div>
+      <button aria-label="Previous fill" disabled={index === 0} onClick={() => setSelected(index - 1)}>←</button>
+      <button aria-label="Next fill" disabled={index === fills.length - 1} onClick={() => setSelected(index + 1)}>→</button>
+    </div>}
+  </>;
 }
 
 function ReportView({ id }: { id: string }) {

@@ -36,12 +36,12 @@ These examples use invented market data. The recorded mandate uses account bytes
 
 | | |
 | --- | --- |
-| ![Planner](docs/screenshots/home.png) | **Planner**. Move the slider to see how an immediate sale changes the average price. |
+| ![Planner](docs/screenshots/home.png) | **Planner**. Move the slider to size the 3D block and see how an immediate sale changes the average price. The preview has a pause control and respects reduced motion. |
 | ![Draft](docs/screenshots/draft.png) | **Example sentence**. Edit the numbers and check the terms before starting. |
 | ![Simulation](docs/screenshots/simulation.png) | **Rehearsal**. The price drop stops the first slice. [Phone view](docs/screenshots/simulation-mobile.png) |
 | ![New mandate: the form and the market panel](docs/screenshots/new-mandate.png) | **New mandate** (fixture data). The owner enters sale limits and sees how much an immediate sale could return at the estimated pool depth. |
-| ![A mandate: progress, the auction result and the agent's decisions](docs/screenshots/mandate.png) | **Mandate** (fixture data). Sold in the auction, sold in slices, what is left; every decision as a card with its rule and transaction. |
-| ![The report: achieved price against the dump estimate, with the market line](docs/screenshots/report.png) | **Report** (fixture data). The +21.69% compares the average per token for 450 FIXT sold with an estimate for selling 1,000 at once. The remaining 550 are unsold. The chart shows each sale against the deepest pool’s 15-minute closes and the estimate. |
+| ![A mandate: progress, the auction result and the agent's decisions](docs/screenshots/mandate.png) | **Mandate** (fixture data). Sold in the auction, sold in slices, what is left; every decision on the timeline with its rule and transaction. |
+| ![The report: achieved price against the dump estimate, with the market line](docs/screenshots/report.png) | **Report** (fixture data). The +21.69% compares the average per token for 450 FIXT sold with an estimate for selling 1,000 at once. The remaining 550 are unsold. Use the arrows below the chart to inspect each fill against the deepest pool’s 15-minute closes and the estimate. |
 
 ## What is verified and what is not
 

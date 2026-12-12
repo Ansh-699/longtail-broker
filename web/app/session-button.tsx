@@ -5,7 +5,7 @@ import { useSession } from "./providers.tsx";
 
 export function SessionButton() {
   const { ready, authenticated, owner, login, loginLabel, logout } = useSession();
-  if (PRACTICE) return <span className="offline">Local demo</span>;
+  if (PRACTICE) return <span className="offline">Simulation</span>;
   if (!ready) return <span className="muted">…</span>;
   if (!authenticated) return loginLabel ? <button onClick={login}>{loginLabel}</button> : <span className="muted">Read only</span>;
   return (

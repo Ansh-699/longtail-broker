@@ -22,6 +22,30 @@ try {
   const click = name => page.getByRole("button", {name, exact:true}).click();
   const link = name => page.getByRole("link", {name, exact:true}).click();
   await page.goto(origin, {waitUntil:"networkidle"});
+  const canvas = page.locator(".stack canvas");
+  const frame = () => canvas.evaluate(async el => {
+    // Allow queued draws and resize callbacks to complete before comparing.
+    for (let i = 0; i < 3; i++) await new Promise(resolve => requestAnimationFrame(resolve));
+    return el.toDataURL();
+  });
+  const different = async (before, why) => assert.ok(before !== await frame(), why);
+  const stable = async why => assert.ok(await frame() === await frame(), why);
+  await page.emulateMedia({reducedMotion:"no-preference"});
+  await different(await frame(), "The stack should move");
+  await click("Pause animation");
+  await stable("Pause should hold the current frame");
+  const frozen = await frame();
+  await page.getByRole("slider").press("End");
+  await page.getByText("5,000 FIXT", {exact:true}).first().waitFor();
+  await different(frozen, "A paused stack should still update when the order changes");
+  await click("Play animation");
+  await different(await frame(), "Play should resume the stack");
+  await page.emulateMedia({reducedMotion:"reduce"});
+  await stable("The reduced motion preference should hold the stack still");
+  assert.ok(!await page.getByRole("button",{name:"Pause animation"}).isVisible());
+  await page.emulateMedia({reducedMotion:"no-preference"});
+  await page.reload({waitUntil:"networkidle"});
+  console.log("PASS animation, pause and resume, order updates, reduced motion");
   await link("Simulate a sale");
   await page.waitForLoadState("networkidle");
   await click("Start simulation");
@@ -37,6 +61,10 @@ try {
   await report.waitFor();
   await page.reload({waitUntil:"networkidle"});
   await report.waitFor();
+  await click("Previous fill");
+  await page.getByText(/Fill 12 of 13/).waitFor();
+  await click("Next fill");
+  await page.getByText(/Fill 13 of 13/).waitFor();
   const [download] = await Promise.all([page.waitForEvent("download"), report.click()]);
   const raw = await (await download.createReadStream()).toArray();
   assert.equal(Buffer.concat(raw).toString().trim().split("\n").length, 14);
@@ -52,6 +80,10 @@ try {
     const txt = await page.locator("body").innerText();
     console.log(path, txt.slice(0, 260).replaceAll("\n"," "));
     if (path.includes(fixture.pdas.mandate)) assert.match(txt, /525/);
+    if (path.endsWith("/report")) {
+      const chart = page.locator(".chart");
+      assert(await chart.evaluate(el => el.scrollWidth <= el.clientWidth), "Chart should fit the mobile viewport");
+    }
     const rsc = await fetch(origin+path, {headers: {rsc:"1"}});
     assert.equal(rsc.status, 200);
     assert.match(rsc.headers.get("content-type"), /^text\/x-component/);

@@ -4,21 +4,19 @@ The site serves six pages and read-only sample data from a single origin. It req
 
 ## Rebuild locally
 
-Start in a clean copy of this folder with Node 24, Chrome and Wrangler 4.136.3. The input archive comes from the Long Tail release. Check its SHA-256 before unpacking because the build imports code from it.
+Use Node 24, Chrome, pnpm 10 and Wrangler 4.136.3. Install the repository and web dependencies as described in the root README. The build uses the local Broker fixture and captures the six HTML and React Server Component responses from Next.js on port 17886. It replaces the generated public directory.
 
 ```sh
-archive=../../../releases/broker-fixture.zip
-echo "ea96f0439cda9f7dbfc42303ca4c85fe763039b3ea8f5f3b941ad697220ebcf8  $archive" | sha256sum -c - &&
-  unzip -qo "$archive" &&
-  node prepare.mjs
+cd deploy/cloudflare
+node prepare.mjs
 wrangler dev --local --config wrangler.json --port 8924 --inspector-port 9924
 ```
 
-Run `node verify.mjs` in a second terminal from this directory. The check imports Playwright from the project’s installed dependencies. It exercises the auction, floor protection, payout, saved report, CSV, mobile routes and rejected writes.
+Run `node verify.mjs` in a second terminal from this directory. The check imports Playwright from the project’s installed dependencies. It exercises the animated preview, reduced-motion mode, auction, floor protection, payout, saved report, fill inspection, CSV, mobile routes and rejected writes.
 
 ## Packaging
 
-Bundle `worker.mjs` with its generated `sample.mjs` and bind only `public/` to `ASSETS`. Preserve `run_worker_first: true` and `html_handling: "none"` for the HTML and React Server Component routes. Local development does not provision any domains. Keep the extracted fixture, scripts, tests and development files outside the asset root.
+Bundle `worker.mjs` with its generated `sample.mjs` and bind only `public/` to `ASSETS`. Preserve `run_worker_first: true` and `html_handling: "none"` for the HTML and React Server Component routes. Local development does not provision any domains. Keep the fixture, scripts, tests and development files outside the asset root.
 
 
 ## Publish the preview

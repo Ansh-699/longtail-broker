@@ -8,6 +8,7 @@ import { usePractice } from "../features/use-practice.ts";
 import { countdown, formatUsdc, formatUnits, saleProgress, statusChip } from "../features/model.ts";
 import { DEPTH, PRACTICE } from "../features/rehearsal.ts";
 import { Attribution } from "./attribution.tsx";
+import { BlockStack } from "./block-stack.tsx";
 import { DepthChart } from "./depth-chart.tsx";
 import { useSession } from "./providers.tsx";
 
@@ -40,38 +41,44 @@ function Planner({ loginLabel, login }: { loginLabel: string | null; login: () =
   const [size, setSize] = useState(1000);
   const { state } = usePractice();
   const sample = process.env.NEXT_PUBLIC_SAMPLE_MANDATE;
+  const label = `${size.toLocaleString("en-US")} FIXT`;
   return <>
     <div className="planner">
-      <section>
-        <h1>Sell a block on your terms</h1>
-        <p>Choose a price floor and deadline. Broker auctions the block first, then sells smaller amounts as buyers enter the market.</p>
-        <div className="row">
-          <label htmlFor="size" className="grow">Try a sample order</label>
-          <strong>{size.toLocaleString("en-US")} FIXT</strong>
-        </div>
-        <input id="size" type="range" min={50} max={5000} step={50} value={size} onChange={e => setSize(Number(e.target.value))} />
-        <div className="row">
-          <Link href={PRACTICE ? `/new?quantity=${size}` : "/new"} className="button primary">{PRACTICE ? "Simulate a sale" : "Preview a sale"}</Link>
+      <section className="intro">
+        <div className="eyebrow"><span aria-hidden="true" />Block sales on Solana</div>
+        <h1>Sell a block.<br />Set the pace<span>.</span></h1>
+        <p>Set a price floor and a deadline. Broker runs a sealed auction, then sells the rest in small slices as buyers arrive.</p>
+        <div className="row actions">
+          <Link href={PRACTICE ? `/new?quantity=${size}` : "/new"} className="button primary">
+            {PRACTICE ? "Simulate a sale" : "Preview a sale"}
+            <svg aria-hidden="true" width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.8">
+              <path d="M2 10H18M11 3L18 10L11 17" />
+            </svg>
+          </Link>
           {loginLabel && <button onClick={login}>{loginLabel}</button>}
+          {PRACTICE && sample && <Link className="action" href={`/m/${sample}`}>View sample mandate</Link>}
         </div>
       </section>
-      <aside className="ink">
-        <DepthChart depth={DEPTH} qty={BigInt(size) * 1_000_000_000n} decimals={9} />
-        <p>Synthetic pool of 10,000 FIXT and 11,800 USDC with a 0.30% fee. Concentrated liquidity could return more.</p>
-      </aside>
+      <BlockStack size={size} />
     </div>
-    {(sample || state) && <section className="ledger">
-      <h2>Example mandates</h2>
-      {state && <Link href="/m/practice" className="row ledger-entry">
-        <div className="grow"><strong>Your simulation</strong><div className="muted">{state.phase}</div></div>
-        <span>{formatUnits(state.sold, 9)} of {formatUnits(state.terms.qtyTotal, 9)} FIXT sold</span>
-        <span className="action">Resume simulation</span>
-      </Link>}
-      {sample && <Link href={`/m/${sample}`} className="row ledger-entry">
-        <div className="grow"><strong>Block auction and slice</strong><div className="muted">Sample execution report</div></div>
-        <span className="action">View sample mandate</span>
-      </Link>}
-    </section>}
+    {state && <Link href="/m/practice" className="row ledger-entry">
+      <span className="chip">{state.phase}</span>
+      <div className="grow"><strong>Your simulation</strong><div className="muted">{formatUnits(state.sold, 9)} of {formatUnits(state.terms.qtyTotal, 9)} FIXT sold</div></div>
+      <span className="action">Resume simulation</span>
+    </Link>}
+    <section className="simulator" aria-label="Immediate sale calculator">
+      <div className="quantity">
+        <label htmlFor="size">Sample order size</label>
+        <strong>{label}</strong>
+        <input id="size" type="range" min={50} max={5000} step={50} value={size} aria-valuetext={label}
+          style={{ backgroundSize: `${(size - 50) * 100 / 4950}% 3px, 100% 3px` }}
+          onChange={e => setSize(Number(e.target.value))} />
+        <div className="range"><span>50</span><span>5,000 FIXT</span></div>
+      </div>
+      <DepthChart depth={DEPTH} qty={BigInt(size) * 1_000_000_000n} decimals={9} />
+    </section>
+    <p className="footnote">Synthetic pool of 10,000 FIXT and 11,800 USDC with a 0.30% fee. Concentrated liquidity could return more.</p>
+    {!PRACTICE && sample && <Link className="action" href={`/m/${sample}`}>View sample mandate</Link>}
   </>;
 }
 
