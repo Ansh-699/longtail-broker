@@ -1,5 +1,5 @@
-//! The report: what the mandate achieved against what dumping the whole
-//! position at once was estimated to fetch when the agent listed it.
+//! The report compares the average over executed sales with a one-shot
+//! estimate for the most recent listed block. Their quantities can differ.
 //!
 //! The achieved figures come from the chain (the mandate's own totals).
 //! The dump estimate comes from the agent's log and is derived from
@@ -45,6 +45,8 @@ pub struct Report {
     pub achieved_px: Option<u64>,
     /// `None` once the estimate is older than 24 hours, or before listing.
     pub dump_px: Option<u64>,
+    /// The listed quantity used for this estimate, in token atoms.
+    pub dump_qty: Option<u64>,
     /// Achieved over the estimate, in bps of the estimate.
     pub difference_bps: Option<i64>,
     pub fills: Vec<Fill>,
@@ -85,12 +87,14 @@ pub fn report(totals: &Totals, decisions: &[Decision]) -> Report {
         .then(|| u128::from(totals.proceeds) * u128::from(PX_SCALE) / u128::from(totals.qty_sold))
         .and_then(|px| u64::try_from(px).ok());
     // The estimate made when the block was listed, if it is still kept.
-    let dump_px = decisions
-        .iter()
-        .rev()
-        .find(|d| d.kind == "list")
-        .and_then(|d| number(&d.inputs["dump_px"]))
-        .filter(|px| *px > 0);
+    let listing = decisions.iter().rev().find(|d| d.kind == "list");
+    let dump_px = listing.and_then(|d| number(&d.inputs["dump_px"])).filter(|px| *px > 0);
+    // Pair price and quantity from the same listing. A relist may be
+    // smaller than the original mandate. Never infer size from today's fills.
+    let dump_qty = listing
+        .filter(|_| dump_px.is_some())
+        .and_then(|d| number(&d.output["block_qty"]))
+        .filter(|qty| (1..=totals.qty_total).contains(qty));
     let difference_bps = achieved_px.zip(dump_px).map(|(achieved, dump)| {
         ((i128::from(achieved) - i128::from(dump)) * 10_000 / i128::from(dump)) as i64
     });
@@ -102,6 +106,7 @@ pub fn report(totals: &Totals, decisions: &[Decision]) -> Report {
         sold_in_slices,
         achieved_px,
         dump_px,
+        dump_qty,
         difference_bps,
         fills,
         note: ESTIMATE_NOTE,
@@ -189,6 +194,20 @@ mod tests {
     }
 
     #[test]
+    fn the_estimate_uses_the_last_listed_size_and_never_an_unrelated_quantity() {
+        let totals = Totals { qty_total: 1_000 * TOKEN, qty_sold: 450 * TOKEN, proceeds: 525 * USD };
+        let mut decisions = history();
+        assert_eq!(report(&totals, &decisions).dump_qty, Some(1_000 * TOKEN));
+        decisions.push(decision(7, "list", json!({"dump_px": 950_000}), json!({"block_qty": "550000000000"}), true));
+        let r = report(&totals, &decisions);
+        assert_eq!((r.dump_px, r.dump_qty), (Some(950_000), Some(550 * TOKEN)));
+        for output in [json!({}), json!({"block_qty": 0}), json!({"block_qty": 1_001 * TOKEN})] {
+            decisions.last_mut().unwrap().output = output;
+            assert_eq!(report(&totals, &decisions).dump_qty, None);
+        }
+    }
+
+    #[test]
     fn a_worse_result_than_the_estimate_is_shown_as_negative() {
         let totals = Totals {
             qty_total: 1_000 * TOKEN,
@@ -221,7 +240,7 @@ mod tests {
         };
         let r = report(&sold, &purged);
         assert_eq!(r.achieved_px, Some(1_168_888), "the product's own outcome stays");
-        assert_eq!((r.dump_px, r.difference_bps), (None, None));
+        assert_eq!((r.dump_px, r.dump_qty, r.difference_bps), (None, None, None));
         assert_eq!(r.fills.len(), 3);
 
         let empty = report(&unsold, &[]);

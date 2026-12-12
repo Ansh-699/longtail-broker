@@ -190,6 +190,8 @@ export interface Report {
   sold_in_slices: number | string;
   achieved_px: number | string | null;
   dump_px: number | string | null;
+  /** Size of the block quoted at listing. Older agents omit it. */
+  dump_qty?: number | string | null;
   difference_bps: number | null;
   fills: { ts: number; kind: string; qty: number | string; usdc: number | string; tx_sig: string | null }[];
   note: string;

@@ -58,6 +58,8 @@ pub enum Error {
     /// validator: its token accounts would stay on mainnet, which a rollup
     /// does not write.
     NeedsPrivateBuild = 0x701B,
+    /// Ephemeral custody may strand tokens. New private exposure is disabled.
+    PrivateCustodyDisabled = 0x701C,
 }
 
 impl From<Error> for ProgramError {

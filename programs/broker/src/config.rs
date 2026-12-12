@@ -10,14 +10,33 @@ use rollup_kit::{
 
 use crate::{error::Error, state::*};
 
-/// Whether this build may run in rollup mode. Only the `per` build can: in
-/// SPL custody the listing's token accounts are ordinary mainnet accounts,
-/// which a rollup does not write, so no bid, refund or settlement could run
-/// there. The placeholder build, which nobody can deploy, keeps SPL custody
-/// in rollup mode for the LiteSVM tests of the commit path
-/// (`runtime_rollup.rs`).
-pub fn rollup_allowed(per: bool, deployable: bool) -> bool {
-    per || !deployable
+/// Refuse new exposure on rollups using the current ephemeral token program.
+/// Check at intake as well as initialization so an upgrade protects existing
+/// deployments without turning off settlement, refunds or withdrawals.
+/// LiteSVM loads the non-deployable placeholder for both custody suites.
+pub(crate) fn require_custody(rollup: bool) -> ProgramResult {
+    if rollup {
+        rollup_access(
+            cfg!(feature = "per"),
+            crate::DEPLOYABLE,
+            crate::LOCAL_CUSTODY_TESTS,
+        )?;
+    }
+    Ok(())
+}
+
+fn rollup_access(per: bool, deployable: bool, local_test: bool) -> Result<(), Error> {
+    if !deployable {
+        return Ok(());
+    }
+    if !per {
+        // A rollup cannot write ordinary SPL accounts on Solana.
+        return Err(Error::NeedsPrivateBuild);
+    }
+    if !local_test {
+        return Err(Error::PrivateCustodyDisabled);
+    }
+    Ok(())
 }
 
 fn check_bids(mode: u8, reveal_secs: u32) -> ProgramResult {
@@ -39,8 +58,8 @@ fn check_bids(mode: u8, reveal_secs: u32) -> ProgramResult {
 /// only that key may initialise, so nobody can init a fresh deploy first and
 /// own its config. Data `validator [32]` (zero = local mode), `reporter
 /// [32]`, `usdc_mint [32]`, `swap_program [32]`, `bid_mode u8`,
-/// `reveal_secs u32`. A deployable build without the `per` feature refuses a
-/// validator (`NeedsPrivateBuild`, see [`rollup_allowed`]).
+/// `reveal_secs u32`. A deployable build only accepts a validator for an
+/// explicit private custody rehearsal (see `require_custody`).
 pub fn init_config(
     program_id: &Address,
     accounts: &[AccountView],
@@ -60,9 +79,7 @@ pub fn init_config(
     if usdc_mint == [0; 32] {
         return Err(Error::InvalidParameter.into());
     }
-    if validator != [0; 32] && !rollup_allowed(cfg!(feature = "per"), crate::DEPLOYABLE) {
-        return Err(Error::NeedsPrivateBuild.into());
-    }
+    require_custody(validator != [0; 32])?;
     let (config_address, config_bump) = Address::find_program_address(&[CONFIG_SEED], program_id);
     let (payer_address, payer_bump) = Address::find_program_address(&[PAYER_SEED], program_id);
     if *config.address() != config_address || *payer.address() != payer_address {
@@ -155,13 +172,27 @@ pub fn set_config(
 
 #[cfg(test)]
 mod tests {
-    use super::rollup_allowed;
+    use super::{rollup_access, Error};
 
     #[test]
-    fn only_the_private_build_or_the_placeholder_takes_a_rollup() {
-        assert!(rollup_allowed(true, true), "a deployable per build");
-        assert!(rollup_allowed(true, false));
-        assert!(rollup_allowed(false, false), "the placeholder, for LiteSVM");
-        assert!(!rollup_allowed(false, true), "a deployable build without per");
+    fn real_program_ids_require_private_support_and_explicit_local_test_builds() {
+        for opt_in in [false, true] {
+            assert_eq!(
+                rollup_access(false, true, opt_in),
+                Err(Error::NeedsPrivateBuild)
+            );
+            for private in [false, true] {
+                assert_eq!(
+                    rollup_access(private, false, opt_in),
+                    Ok(()),
+                    "LiteSVM placeholder"
+                );
+            }
+        }
+        assert_eq!(
+            rollup_access(true, true, false),
+            Err(Error::PrivateCustodyDisabled)
+        );
+        assert_eq!(rollup_access(true, true, true), Ok(()));
     }
 }

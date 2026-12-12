@@ -54,6 +54,10 @@ jobs:
           cp target/deploy/mock_swap.so target/deploy-per/
           SBF_OUT_DIR=$PWD/target/deploy-per REQUIRE_REAL_DLP=1 cargo test -p broker --features runtime-tests,per
 
+      - name: Check private custody restrictions on non-placeholder builds
+        working-directory: broker
+        run: bash scripts/check-custody.sh
+
   agent:
     runs-on: ubuntu-24.04
     env:

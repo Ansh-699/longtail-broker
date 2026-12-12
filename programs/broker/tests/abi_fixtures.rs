@@ -102,10 +102,11 @@ fn error_name(error: Error) -> &'static str {
         Error::NotSealed => "NotSealed",
         Error::OverLock => "OverLock",
         Error::NeedsPrivateBuild => "NeedsPrivateBuild",
+        Error::PrivateCustodyDisabled => "PrivateCustodyDisabled",
     }
 }
 
-const ERRORS: [Error; 28] = [
+const ERRORS: [Error; 29] = [
     Error::InvalidInstruction,
     Error::Unauthorized,
     Error::Paused,
@@ -134,6 +135,7 @@ const ERRORS: [Error; 28] = [
     Error::NotSealed,
     Error::OverLock,
     Error::NeedsPrivateBuild,
+    Error::PrivateCustodyDisabled,
 ];
 
 const OPCODES: [(&str, u8); 18] = [

@@ -7,7 +7,7 @@ import { address, isAddress } from "@solana/kit";
 import { PX_SCALE } from "../../../../../clients/broker/src/index.ts";
 import { usePractice } from "../../../../features/use-practice.ts";
 import { PRACTICE } from "../../../../features/rehearsal.ts";
-import { fillsCsv, reconcile } from "../../../../features/execution.ts";
+import { comparisonSize, fillsCsv, reconcile } from "../../../../features/execution.ts";
 import { CONFIG } from "../../../../features/chain.ts";
 import { decisionTitle, explorerTx, formatPx, formatUnits, formatUsdc, marketLine, reportFigures, type Decision, type Report } from "../../../../features/model.ts";
 import { useChart, useDecisions, useMandate, useReport, useToken } from "../../../../features/use-broker.ts";
@@ -99,7 +99,11 @@ function Execution({ id, report, decisions, decimals, symbol, line, partial }: {
   const [filter, setFilter] = useState("all");
   const shown = decisions.filter(d => filter === "all" || d.kind === filter);
   const figures = reportFigures(report, decimals);
-  const qty = (n: number | string) => formatUnits(BigInt(n), decimals, decimals);
+  const qty = (n: number | string | bigint) => formatUnits(BigInt(n), decimals, decimals);
+  const size = comparisonSize(report);
+  const units = symbol || "tokens";
+  const gapTone = !size.comparable || figures.better === null ? "" : figures.better ? "good" : "bad";
+  const missingSize = report.dump_px !== null && size.estimated === null;
   function download() {
     const content = fillsCsv(report.fills, decimals);
     const url = URL.createObjectURL(new Blob([content], { type: "text/csv;charset=utf-8" }));
@@ -116,9 +120,26 @@ function Execution({ id, report, decisions, decimals, symbol, line, partial }: {
         <Link className="button" href={`/m/${id}`}>Back to the mandate</Link>
       </div>
       <div className="figures">
-        <div className="figure"><span>Average sale price</span><strong>{figures.achieved}</strong></div>
-        <div className="figure"><span>Immediate sale estimate</span><strong>{figures.estimate}</strong></div>
-        <div className="figure"><span>Difference</span><strong className={figures.better === null ? "" : figures.better ? "good" : "bad"}>{figures.difference}</strong></div>
+        <div className="figure">
+          <span>Average sale price</span>
+          <strong>{figures.achieved}</strong>
+          <small>{qty(size.sold)} {units} sold</small>
+        </div>
+        <div className="figure">
+          <span>Immediate sale estimate</span>
+          <strong>{figures.estimate}</strong>
+          <small>{size.estimated !== null ? `${qty(size.estimated)} ${units} at once` : missingSize ? "Size unavailable" : "Estimate unavailable"}</small>
+        </div>
+        <div className="figure">
+          <span>Price difference</span>
+          <strong className={gapTone}>{missingSize ? "–" : figures.difference}</strong>
+          <small>Per token vs. estimate</small>
+        </div>
+        {size.different && <p className="comparison-note" role="note">
+          <b>Different sale sizes.</b> {size.remaining > 0n && <>{qty(size.remaining)} {units} remain unsold. </>}
+          A larger sale can lower the price per token. The percentage compares prices only and excludes any value for unsold tokens.
+        </p>}
+        {missingSize && <p className="comparison-note" role="note">The estimate has no verified sale size. A price comparison is unavailable.</p>}
       </div>
       <div className="columns report">
         <section>

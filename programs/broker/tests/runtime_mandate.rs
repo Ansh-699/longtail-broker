@@ -81,21 +81,57 @@ fn init_config_refuses_bad_settings_addresses_and_short_data() {
         .expect("init_config");
 }
 
-/// Rollup mode needs the `per` build wherever the program can be deployed.
-/// The suite runs the placeholder build, which keeps SPL custody in rollup
-/// mode for `runtime_rollup.rs`; built and run with `BROKER_PROGRAM_ID` set
-/// and without `per`, the same test checks the refusal.
+/// The normal suites use a placeholder for LiteSVM. scripts/check-custody.sh
+/// runs this test with a real ID in all three build configurations.
 #[test]
 fn a_deployable_build_needs_the_private_build_for_a_rollup() {
     let mut world = World::new();
     world.env.load_mock_delegation_program();
     let result = world.init(VALIDATOR, bid_mode::DIRECT, 0);
-    if broker::DEPLOYABLE && !cfg!(feature = "per") {
-        assert_err(result, Error::NeedsPrivateBuild);
-        assert!(!world.env.exists(&config()), "nothing is written");
-    } else {
+    let opt_in = std::env::var("BROKER_LOCAL_CUSTODY_TESTS").as_deref() == Ok("1");
+    assert_eq!(broker::LOCAL_CUSTODY_TESTS, opt_in, "build flag is stale");
+    if !broker::DEPLOYABLE || (cfg!(feature = "per") && opt_in) {
         result.expect("rollup mode");
+        return;
     }
+    let refusal = if cfg!(feature = "per") {
+        Error::PrivateCustodyDisabled
+    } else {
+        Error::NeedsPrivateBuild
+    };
+    assert_err(result, refusal);
+    assert!(!world.env.exists(&config()), "nothing is written");
+    assert!(!world.env.exists(&payer_pda()), "no delegated payer");
+
+    // Model an upgrade by restoring a nonzero validator after local setup.
+    // New exposure is refused before any CPI. An existing seller keeps
+    // the right to cancel and withdraw the portion still in a free vault.
+    let mut world = World::local();
+    let terms = Terms::default();
+    let (alice, free) = world.owner_with_mandate(11, terms);
+    let (_, live) = world.owner_with_mandate(12, terms);
+    let listing = world.list(&live, 100 * TOKEN, 5);
+    let bidder = world.wallet(13, 0, 100 * USD);
+    let seller = world.wallet(14, terms.qty_total, 0);
+    let agent = world.agent.insecure_clone();
+    let mut data = world.env.data(&config());
+    let at = core::mem::offset_of!(Config, validator);
+    data[at..at + 32].copy_from_slice(&VALIDATOR);
+    world.env.set_data(config(), data);
+    assert_err(world.create_mandate(&seller, 0, terms), refusal);
+    assert_eq!(world.tokens(&seller.pubkey()), terms.qty_total);
+    assert_err(
+        world.list_as(&agent, &free, TOKEN, world.now() + MINUTE),
+        refusal,
+    );
+    assert_eq!(world.mandate_state(&free).live, 0);
+    assert_err(world.delegate_as(&agent, &live, &listing), refusal);
+    assert_eq!(world.listing_state(&listing).delegated, 0);
+    assert_err(world.bid(&bidder, &listing, PX, 100 * TOKEN), refusal);
+    assert_eq!(world.usdc(&bidder.pubkey()), 100 * USD);
+    world.cancel(&alice, &free).unwrap();
+    world.close(&alice, &free).unwrap();
+    assert_eq!(world.tokens(&alice.pubkey()), terms.qty_total);
 }
 
 #[test]

@@ -151,6 +151,7 @@ pub fn list_block(
     if state.pause != 0 {
         return Err(Error::Paused.into());
     }
+    crate::config::require_custody(state.rollup())?;
     token::check_program(token_program)?;
     let m = load_mandate_mut(mandate, program_id)?;
     if !agent.is_signer() || agent.address().to_bytes() != m.agent {
@@ -324,6 +325,7 @@ pub fn delegate_listing(program_id: &Address, accounts: &[AccountView]) -> Progr
     if !state.rollup() {
         return Ok(());
     }
+    crate::config::require_custody(true)?;
     // Written before the accounts are handed over, so the flags travel with
     // them: an account that was delegated is the one that commits back.
     l.delegated = 1;

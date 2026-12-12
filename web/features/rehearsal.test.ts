@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { meetsMin } from "../../clients/broker/src/index.ts";
-import { fillsCsv, reconcile } from "./execution.ts";
+import { comparisonSize, fillsCsv, reconcile } from "./execution.ts";
 import { DEFAULT_TERMS, DEPTH, EXAMPLE, MAX_STEPS, loadPractice, readShorthand, rehearse, slicePlan, type Practice } from "./rehearsal.ts";
 
 const start: Practice = { input: DEFAULT_TERMS, started: 1_800_000_000, steps: [] };
@@ -78,6 +78,28 @@ describe("sale rehearsal", () => {
 describe("report reconciliation", () => {
   const { report, terms, sold, proceeds } = rehearse({ ...start, steps: ["normal", "normal"] });
   const mandate = { qtyTotal: terms.qtyTotal, qtySold: sold, proceeds };
+
+  it("separates mismatched sale sizes from missing ledger entries", () => {
+    const basis = {
+      sold: 450n * unit, remaining: 550n * unit, estimated: 1_000n * unit, different: true, comparable: false,
+    };
+    const missing = { ...report, fills: report.fills.slice(1) };
+    expect(reconcile(report, mandate)).toBe("matched");
+    expect(reconcile(missing, mandate)).toBe("partial");
+    expect(comparisonSize(report)).toEqual(basis);
+    expect(comparisonSize(missing)).toEqual(basis);
+    expect(comparisonSize(rehearse(start).report)).toMatchObject({ sold: 0n, comparable: false, different: false });
+    expect(comparisonSize(rehearse(start, "normal").report)).toMatchObject({
+      sold: 1_000n * unit, remaining: 0n, comparable: true, different: false,
+    });
+  });
+
+  it("never assumes a full-order estimate when the size or price is unavailable", () => {
+    for (const change of [{ dump_qty: undefined }, { dump_qty: null }, { dump_qty: "invalid" },
+      { dump_qty: "0" }, { dump_qty: String(1_001n * unit) }, { dump_px: null, difference_bps: null }]) {
+      expect(comparisonSize({ ...report, ...change })).toMatchObject({ estimated: null, comparable: false, different: false });
+    }
+  });
 
   it("distinguishes complete and incomplete ledgers from stale or invalid reports", () => {
     expect(reconcile(report, mandate)).toBe("matched");

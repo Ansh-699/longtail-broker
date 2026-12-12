@@ -4,6 +4,14 @@ How to bring Broker up, keep it running and recover it. Nothing here has run on 
 
 **Use disposable test tokens only.** Private listing custody can freeze on the current ephemeral token program. The README describes the affected states and the limits of recovery.
 
+## Private custody restrictions
+
+Use single-ledger SPL custody with commit and reveal. Leave `BROKER_LOCAL_CUSTODY_TESTS` unset and omit `--validator`. For builds with a real program ID, the default binary refuses a validator with `NeedsPrivateBuild` (0x701B) and the `per` binary refuses one with `PrivateCustodyDisabled` (0x701C).
+
+For a previously initialized rollup, keep the `per` feature in any recovery build. The guarded build refuses new mandates, listings, delegations and bids on that rollup. Owners can still cancel. Clearing, settlement, refund, withdrawal and closure retain their existing checks. Closing a mandate still requires every live listing to be resolved. This restriction cannot bring back a frozen external account. Stop new submissions and inspect the listing and its vault balances before retrying a failed operation.
+
+Run `bash scripts/check-custody.sh` for an isolated LiteSVM check. To reproduce the private validator rehearsal with disposable tokens, prefix only its `per` build command with `BROKER_LOCAL_CUSTODY_TESTS=1` as shown in the README. That opt-in is compiled into the binary. It does not check the cluster at runtime. Keep the artifact separate and never deploy it to a public network. The LiteSVM placeholder requires no opt-in.
+
 ## Keys and secrets
 
 | Key | Held by | Used for |
@@ -25,9 +33,9 @@ Keys are passed in the environment, never read from files by the services. `.env
 
 ## Bring up
 
-1. **Build** (README, "Setup"). A deployable program needs its id at build time: `BROKER_PROGRAM_ID=<id> pnpm build:program` for local mode (one ledger, commit-and-reveal bids), or the `per` build for a rollup: `BROKER_PROGRAM_ID=<id> cargo build-sbf --manifest-path programs/broker/Cargo.toml --features bpf-entrypoint,per --sbf-out-dir <dir>`. Only the `per` build can run in a rollup (the default build keeps the listing's tokens in mainnet accounts, which a rollup does not write), so a deployable build without `per` refuses a validator at `init_config` with `NeedsPrivateBuild` (0x701B).
+1. **Build** the single-ledger program with `BROKER_PROGRAM_ID=<id> pnpm build:program`. Private validator rehearsals are covered under [private custody restrictions](#private-custody-restrictions).
 2. **Deploy** the `.so` with the Solana CLI.
-3. **Initialise**: `node scripts/init.mjs --program <id> --usdc <mint> --swap <program> [--validator <rollup validator>] --keypair <admin file> --send`. Omit `--send` for the dry run. Local mode defaults to commit and reveal. With a validator the program uses direct bids inside the sealed book. Set `TEE_RPC_URL` or pass `--er <query filtering service root>` and provide `--reporter-keypair <file>` to keep the reporter separate from the upgrade authority. The script logs in as the reporter before it initializes the base chain, delegates the fee payer, sends its first top-up and creates the reference board in the rollup.
+3. **Initialise**: `node scripts/init.mjs --program <id> --usdc <mint> --swap <program> [--validator <rollup validator>] --keypair <admin file> --send`. Omit `--send` for the dry run. Local mode defaults to commit and reveal. Only the explicit local private test build accepts a validator and uses direct bids inside the sealed book. Set `TEE_RPC_URL` or pass `--er <query filtering service root>` and provide `--reporter-keypair <file>` to keep the reporter separate from the upgrade authority. The script logs in as the reporter before it initializes the base chain, delegates the fee payer, sends its first top-up and creates the reference board in the rollup.
 4. **Worker**: `cd worker && wrangler secret put ...` for each secret, then deploy. `GET /v1/token/<mint>` answering with a name is the check.
 5. **Agent**: `broker-agent --role seller` with the environment of `.env.example`; demo buyers with `--role buyer`, the house with `--role house`. `GET /healthz` answers `ok`; `GET /status` shows the mode and, in rollup mode, the fee payer.
 6. **App**: build `web/` with the `NEXT_PUBLIC_` values, deploy, and run `bash scripts/smoke-web.sh <url>` against it.

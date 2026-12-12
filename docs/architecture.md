@@ -66,6 +66,8 @@ Invariant, tested after every step of the property test: `vault + block out + so
 
 ## Modes and custody
 
+**Build policy.** The placeholder accepts both modes for LiteSVM. A real program ID requires both the `per` feature and a build-time `BROKER_LOCAL_CUSTODY_TESTS=1` for rollup custody. The same check protects initialization, new mandates, listings, delegation and bids after an upgrade. It leaves the existing recovery paths available. A guarded `per` binary can process old private settlements and refunds where the underlying accounts remain accessible. See the [operator guide](runbook.md#private-custody-restrictions).
+
 `Config.validator` all zeros is **local mode**: no MagicBlock call, the reference board is an ordinary account, one ledger runs every instruction. LiteSVM runs it, and a local validator has run whole mandates in it.
 
 **Rollup mode** delegates the payer, each listing and its book; the reference board is an ephemeral account; `settle` and `close_book` schedule commits. A delegated payer holding only its rent cannot commit, so it is topped up from mainnet before the first commit (`scripts/init.mjs`) and whenever it runs low (the agent's top-up job).

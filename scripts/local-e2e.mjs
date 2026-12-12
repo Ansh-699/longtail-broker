@@ -4,7 +4,7 @@
 //
 //   ID=$(solana-keygen pubkey <a throwaway keypair>); SWAP=$(solana-keygen pubkey <another>)
 //   AUTHORITY=<a third throwaway keypair file>   # the upgrade authority, which init_config requires
-//   BROKER_PROGRAM_ID=$ID cargo build-sbf --manifest-path programs/broker/Cargo.toml --features bpf-entrypoint,per --sbf-out-dir <dir>
+//   BROKER_LOCAL_CUSTODY_TESTS=1 BROKER_PROGRAM_ID=$ID cargo build-sbf --manifest-path programs/broker/Cargo.toml --features bpf-entrypoint,per --sbf-out-dir <dir>
 //   cargo build-sbf --manifest-path programs/broker/tests/mock_swap/Cargo.toml --sbf-out-dir <dir>
 //   LOCAL_ROLLUP_PRIVATE=1 ../rollup-kit/scripts/local-rollup.sh "$ID=<dir>/broker.so@$AUTHORITY" "$SWAP=<dir>/mock_swap.so" -- \
 //     node scripts/local-e2e.mjs --program $ID --swap $SWAP --authority $AUTHORITY --send [--crank]

@@ -30,6 +30,7 @@ export const BROKER_ERRORS: ErrorTable = {
   0x7019: { name: "NotSealed", message: "The auction's book is not sealed yet, so it takes no bid." },
   0x701a: { name: "OverLock", message: "The bid costs more than the listing's fixed lock." },
   0x701b: { name: "NeedsPrivateBuild", message: "Rollup mode needs the program's private-rollup (per) build." },
+  0x701c: { name: "PrivateCustodyDisabled", message: "Private token custody is disabled because balances can get stuck. Use a single-ledger deployment with commit and reveal." },
 };
 
 export const ERRORS: ErrorTable = { ...KIT_ERRORS, ...BROKER_ERRORS };

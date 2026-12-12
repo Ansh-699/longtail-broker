@@ -182,9 +182,11 @@ pub fn place_bid(program_id: &Address, accounts: &[AccountView], data: &mut Read
     if !bidder.is_signer() {
         return Err(ProgramError::MissingRequiredSignature);
     }
-    if load_config(config, program_id)?.pause != 0 {
+    let state = load_config(config, program_id)?;
+    if state.pause != 0 {
         return Err(Error::Paused.into());
     }
+    crate::config::require_custody(state.rollup())?;
     token::check_program(token_program)?;
     let l = load_listing(listing, program_id, false)?;
     let b = load_book_mut(book, program_id)?;

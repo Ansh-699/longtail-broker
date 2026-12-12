@@ -4,7 +4,7 @@ An agent that sells a block of a thinly traded Solana token without dumping it. 
 
 Long Tail hackathon, AI Agents track. A Pinocchio program, a Rust agent, a MagicBlock rollup, Privy, CoinGecko's onchain data, a Cloudflare Worker and a Next.js app, built on [rollup-kit](../rollup-kit).
 
-**Use test funds only.** The local private rollup exposed a custody issue that can leave a listing and its funds frozen. See the verification notes below. Real-money use also requires independent price validation and live tests of the signing and swap services.
+**Use test funds only.** Normal builds with a real program ID refuse private custody because the current ephemeral token program can leave balances frozen. Use single-ledger SPL custody with commit and reveal for rehearsals. The [runbook](docs/runbook.md#private-custody-restrictions) covers the separate local test build and recovery limits. Real-money use also requires independent price validation and live tests of the signing and swap services.
 
 The program enforces the owner's minimum price, maximum slice size, minimum gap and expiry. The owner can cancel a mandate and close it when its listings have settled. Only the owner receives the remaining vault balances. The language model can suggest terms and write explanations. It has no signing key.
 
@@ -39,7 +39,7 @@ These examples use invented market data. The recorded mandate uses account bytes
 | ![Simulation](docs/screenshots/simulation.png) | **Rehearsal**. The price drop stops the first slice. [Phone view](docs/screenshots/simulation-mobile.png) |
 | ![New mandate: the form and the market panel](docs/screenshots/new-mandate.png) | **New mandate** (fixture data). The owner enters sale limits and sees how much an immediate sale could return at the estimated pool depth. |
 | ![A mandate: progress, the auction result and the agent's decisions](docs/screenshots/mandate.png) | **Mandate** (fixture data). Sold in the auction, sold in slices, what is left; every decision as a card with its rule and transaction. |
-| ![The report: achieved price against the dump estimate, with the market line](docs/screenshots/report.png) | **Report** (fixture data). Achieved average price against the dump estimate; each sale against the market (the deepest pool's 15-minute closes) and the estimate. |
+| ![The report: achieved price against the dump estimate, with the market line](docs/screenshots/report.png) | **Report** (fixture data). The +21.69% compares the average per token for 450 FIXT sold with an estimate for selling 1,000 at once. The remaining 550 are unsold. The chart shows each sale against the deepest pool’s 15-minute closes and the estimate. |
 
 ## What is verified and what is not
 
@@ -61,9 +61,9 @@ Nothing has touched devnet or mainnet: there are no deploy keys. "Verified" mean
 | The money adds up over random histories | `runtime_property`: 8 seeded walks of 500 steps (direct and commit-and-reveal bids, hostile callers, a dishonest swap venue); tokens and USDC accounted to the atom after every step |
 | The program's rules are tested, not just present | `python3 scripts/mutate.py`: **65 of 65** one-rule mutations of the default build (drop a check, widen a comparison, round the other way), each built for SBF and run against the suites, make a test fail. `python3 scripts/mutate.py --per`: **34 of 34** mutations of the private path (the fixed lock, the winner paid on mainnet, the eatas closed among them), re-run in full after the round 4 review's fixes; the default build's 65 were run after round 4's changes. The one check they cannot reach is the refusal of rollup mode by a deployable build without `per`: the suites run the placeholder build, so that one is shown by the run in the row on `init_config` |
 | The TypeScript client matches the program byte for byte, SPL and private path, and fits a transaction | `pnpm test`: the client rebuilds one accepted instruction of every opcode (`fixtures/broker.json`) and every private-path instruction and ephemeral-token call the `per` build made (`fixtures/private.json`); both fixtures fail their Rust test when stale |
-| The client, the Worker and the web view-model, on `@solana/kit` 8.6.0 | `pnpm test`: **73 passed** on 12 Dec 2026, 3 skipped (the Worker's live tests); `pnpm typecheck` and `(cd web && pnpm typecheck)` clean |
+| The client, the Worker and the web view-model, on `@solana/kit` 8.6.0 | `pnpm test`: **75 passed** on 12 Dec 2026, 3 skipped (the Worker's live tests); `pnpm typecheck` and `(cd web && pnpm typecheck)` clean |
 | CoinGecko's shapes are the ones the code reads | Verified again on 12 Dec 2026 using read-only API requests. `cargo test --test live -- --ignored` in `agent/` (**2 passed**) and `COINGECKO_LIVE=1 pnpm vitest run worker/test/live.test.ts` (**3 passed**). They found two real faults, fixed (see "How CoinGecko API is used") |
-| The agent's rules, form validation, log, report, measurement, polling plan, top-up status and instruction builders | `cargo test` in `agent/`: **83 passed** on 12 Dec 2026 (its private-path builders rebuild all fourteen instructions of `fixtures/private.json` byte for byte); `cargo clippy --all-targets -- -D warnings` clean |
+| The agent's rules, form validation, log, report, measurement, polling plan, top-up status and instruction builders | `cargo test` in `agent/`: **84 passed** on 12 Dec 2026 (its private-path builders rebuild all fourteen instructions of `fixtures/private.json` byte for byte); `cargo clippy --all-targets -- -D warnings` clean |
 | **The agent drives a private listing** on the local rollup | `LOCAL_ROLLUP_PRIVATE=1 LOCAL_ROLLUP_CRANKER=1 ../rollup-kit/scripts/local-rollup.sh ... -- node scripts/agents-e2e.mjs --private ...`: the agent binary as seller and two buyer processes, unattended against made-up market data, every key logged in to the door itself: **11 of 11** (listed in ephemeral custody with a lock of the block at the market price, delegated, opened with the crank, the crank cleared it and the agent never sent `clear`, settled, withdrawn with the winner paid on mainnet, the book closed in two calls, the log in that order, the report: 990,000 against a dump estimate of 987,128) |
 | The app builds, serves and attributes CoinGecko | `next build --webpack` (on `@solana/kit` 8.6.0) and `next start` against the fixture server; `bash scripts/smoke-web.sh`: **7 of 7** routes with the right status and both attribution links. `web/features/attribution.test.ts` fails if a page that shows CoinGecko data lacks them |
 | Offline rehearsal on 12 Dec 2026 | `node scripts/practice.mjs` passed on both a Next production build and the extracted offline package in Chrome at 1440 and 375 pixels. It covered draft validation, clearing, price rejection, slicing, reload, cancellation, payout, filters, the recorded example and CSV output. |
@@ -116,14 +116,15 @@ cargo build-sbf --manifest-path programs/broker/Cargo.toml --features bpf-entryp
 cp target/deploy/mock_swap.so target/deploy-per/
 
 # Tests
+bash scripts/check-custody.sh  # three non-placeholder builds in LiteSVM, no wallet or cluster
 REQUIRE_REAL_DLP=1 cargo test -p broker --features runtime-tests                                              # 113
 SBF_OUT_DIR=$PWD/target/deploy-per REQUIRE_REAL_DLP=1 cargo test -p broker --features runtime-tests,per        # 122
-pnpm test && pnpm typecheck                                                                                   # 73, 3 skipped
-(cd agent && cargo test && cargo clippy --all-targets -- -D warnings)                                         # 83
+pnpm test && pnpm typecheck                                                                                   # 75, 3 skipped
+(cd agent && cargo test && cargo clippy --all-targets -- -D warnings)                                         # 84
 (cd web && pnpm typecheck)
 ```
 
-Without `BROKER_PROGRAM_ID` the program is built for the placeholder `7dJANDkWDDN93tYiC5N7sfbWZEUWD1kGgky7vPfhjDaw`, which LiteSVM and a local validator load at any address. A deployable build is `BROKER_PROGRAM_ID=<base58> pnpm build:program` (local mode) or the same with `--features bpf-entrypoint,per` (a rollup: a deployable build without `per` refuses a validator). TypeScript runs on `@solana/kit` 8.6.0. `.env.example` names every variable, with no values. `docs/runbook.md` covers deploying, initialising (`scripts/init.mjs`), watching and recovering.
+Without `BROKER_PROGRAM_ID` the program is built for the placeholder `7dJANDkWDDN93tYiC5N7sfbWZEUWD1kGgky7vPfhjDaw`, which LiteSVM and a local validator load at any address. For a real program ID use `BROKER_PROGRAM_ID=<base58> pnpm build:program` and omit the validator at initialization. Both standard and `per` builds reject new rollup custody with a real program ID by default. The placeholder fixtures exercise the original private path. TypeScript runs on `@solana/kit` 8.6.0. `.env.example` names every variable, with no values. `docs/runbook.md` covers deploying, initialising (`scripts/init.mjs`), watching and recovering.
 
 ### The app, with no chain or services
 
@@ -160,8 +161,8 @@ LOCAL_ROLLUP_MINUTES=12 ../rollup-kit/scripts/local-rollup.sh "$ID=target/e2e/br
   node scripts/devnet-e2e.mjs --program $ID --swap $SWAP --l1 localnet --keypair $AUTH --send"         # 11 of 11
 # (agents-e2e.mjs in local mode the same way, on another id: 13 of 13)
 
-# The private path (per build) on a local private rollup
-BROKER_PROGRAM_ID=$ID cargo build-sbf --manifest-path programs/broker/Cargo.toml --features bpf-entrypoint,per --sbf-out-dir target/e2e
+# Disposable tokens only. Keep this test binary separate from deployment builds.
+BROKER_LOCAL_CUSTODY_TESTS=1 BROKER_PROGRAM_ID=$ID cargo build-sbf --manifest-path programs/broker/Cargo.toml --features bpf-entrypoint,per --sbf-out-dir target/e2e
 LOCAL_ROLLUP_PRIVATE=1 LOCAL_ROLLUP_CRANKER=1 LOCAL_ROLLUP_MINUTES=12 ../rollup-kit/scripts/local-rollup.sh "$ID=target/e2e/broker.so@$AUTH" "$SWAP=target/e2e/mock_swap.so" -- \
   node scripts/local-e2e.mjs --program $ID --swap $SWAP --authority $AUTH --send [--crank]     # 63 of 63, 65 of 65 with --crank
 # --squat: a stranger funds the old fixed addresses first (68 of 68); --strand: it sends the custodian's eata
@@ -236,6 +237,8 @@ Data rule, following CoinGecko's terms (nothing kept or derived beyond a 24 hour
 * The decision log keeps market inputs and reasons for 24 hours, then blanks them and keeps the rule, the outcome and the transaction (`agent/src/log.rs`).
 
 Attribution: "Data by CoinGecko API" (linked to https://www.coingecko.com/en/api) and "On-chain data provided by GeckoTerminal" (linked to https://www.geckoterminal.com) are in the footer of every page and beside every card and chart that shows CoinGecko data, and in every display answer of the Worker. `web/features/attribution.test.ts` fails if a page that uses a CoinGecko data hook lacks them; `scripts/smoke-web.sh` checks the served pages.
+
+The report compares the average price on all sold tokens with the estimated price per token for the latest listed block. The agent records the quoted amount as `dump_qty` in token atoms. A relisted block may be smaller than the original order. Different sale sizes can affect the price, so the report labels both quantities and warns when they differ. The percentage excludes the unsold balance. Missing or invalid size metadata hides the comparison. The estimate expires after 24 hours. Missing fill rows are flagged separately and do not change the vault totals.
 
 The dump estimate treats the pools as constant-product. Concentrated liquidity pays more near the current price, so the estimate is low for such pools and the reported improvement is flattering to that extent. The app says so next to the number.
 
@@ -313,7 +316,7 @@ What Broker carried in round 4, rollup-kit now has, and Broker uses it (round 5)
 * The agent relists after an auction that sold nothing, up to three auctions.
 * In the private rollup every bid locks the listing's `bid_lock`, not its own cost, and may cost no more than that (`OverLock`); the winner gets the difference back. Token balances there are readable, so the exact cost would give each bid away.
 * In the private rollup the winner is paid on mainnet by `withdraw_listing`, not in the rollup by `settle`.
-* Only the `per` build runs in rollup mode: a deployable build without it refuses a validator (`NeedsPrivateBuild`).
+* With a real program ID, an ordinary build refuses a validator with `NeedsPrivateBuild`. A `per` build returns `PrivateCustodyDisabled` unless explicitly compiled for a local custody test. This prevents new exposure and cannot release funds that are already frozen.
 * Vaults are PDAs `["vault", mandate, mint]`, not associated token accounts.
 * The agent uses Claude if configured, otherwise Workers AI if configured. Without a model the owner fills in the form and the rules supply the explanation.
 * One preconfigured agent wallet serves every mandate. A Privy authorization key can sign requests for it. Per-user wallet provisioning is still open.

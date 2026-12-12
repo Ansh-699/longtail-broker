@@ -112,6 +112,9 @@ try {
   await capture("mandate");
   await page.getByRole("link", { name: "Report" }).click();
   await page.getByText("+21.69%").waitFor();
+  await page.getByText("450 FIXT sold", { exact: true }).waitFor();
+  await page.getByText("1,000 FIXT at once", { exact: true }).waitFor();
+  await page.getByRole("note").filter({ hasText: "550 FIXT remain unsold" }).waitFor();
   await page.locator("svg circle").nth(1).waitFor({ state: "attached" });
   await page.locator("tbody tr").nth(5).waitFor();
   assert.equal(await page.locator("svg circle").count(), 2);

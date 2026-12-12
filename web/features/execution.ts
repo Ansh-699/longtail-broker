@@ -38,6 +38,22 @@ export function reconcile(report: Report, mandate: Pick<Mandate, "qtyTotal" | "q
   return auction + slices === mandate.qtySold ? "matched" : "partial";
 }
 
+/** Missing fill rows and different trade sizes are independent. The price
+ * comparison uses vault totals and the size quoted by the agent at listing. */
+export function comparisonSize(report: Report) {
+  const sold = BigInt(report.qty_sold);
+  const total = BigInt(report.qty_total);
+  const quoted = report.dump_px !== null && amount(report.dump_qty) ? BigInt(report.dump_qty) : null;
+  const estimated = quoted !== null && quoted > 0n && quoted <= total ? quoted : null;
+  return {
+    sold,
+    remaining: total - sold,
+    estimated,
+    comparable: sold > 0n && estimated === sold,
+    different: sold > 0n && estimated !== null && estimated !== sold,
+  };
+}
+
 /** Trade outcomes only. Never export the reference price, pool or reasons. */
 export function fillsCsv(fills: Report["fills"], decimals: number) {
   const plain = (n: string | number, d: number) => formatUnits(BigInt(n), d, d).replaceAll(",", "");

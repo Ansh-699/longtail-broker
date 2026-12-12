@@ -26,6 +26,12 @@ try {
           fullPage: true, animations: "disabled" });
       }
     };
+    const checkComparison = async () => {
+      await page.getByText("450 FIXT sold", { exact: true }).waitFor();
+      await page.getByText("1,000 FIXT at once", { exact: true }).waitFor();
+      await page.getByRole("note").filter({ hasText: "550 FIXT remain unsold" }).waitFor();
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "comparison overflows");
+    };
     const click = name => page.getByRole("button", { name, exact: true }).click();
     const link = name => page.getByRole("link", { name }).click();
     const status = name => page.locator(".chip").filter({ hasText: name }).waitFor();
@@ -61,6 +67,7 @@ try {
     await page.getByText(/Auction 40% · Slices 5%/).waitFor();
     await check("simulation");
     await link("Report");
+    await checkComparison();
     const download = page.waitForEvent("download");
     await click("Download 2 logged fills (CSV)");
     const csv = await readFile(await (await download).path(), "utf8");
@@ -72,6 +79,10 @@ try {
     await link("Back to the mandate");
     await click("Run until sold or paused");
     await status("Sold");
+    await link("Report");
+    await page.getByText("1,000 FIXT sold", { exact: true }).waitFor();
+    assert.equal(await page.locator(".comparison-note").count(), 0);
+    await link("Back to the mandate");
     await click("Close and pay out");
     await status("Closed");
     await link("Mandates");
@@ -90,10 +101,16 @@ try {
       await link("View sample mandate");
       await page.getByText(/Auction 40% · Slices 5%/).waitFor();
       await link("Report");
+      await checkComparison();
       await page.getByText("+21.69%").waitFor();
       await page.locator("tbody tr").nth(5).waitFor();
       assert.equal(await page.locator("tbody tr").count(), 6);
       await check("sample");
+      if (width === 1440 && process.env.BROKER_REPORT_SCREENSHOT === "1") {
+        await page.locator("svg polyline").waitFor({ state: "attached" });
+        await page.evaluate(() => document.fonts.ready);
+        await page.screenshot({ path: "docs/screenshots/report.png", fullPage: true, animations: "disabled" });
+      }
     }
     assert.deepEqual(errors, []);
     await page.close();

@@ -172,6 +172,7 @@ export function rehearse({ input, started, steps }: Practice, auto?: Market) {
     qty_total: String(qtyTotal), qty_sold: String(sold), proceeds: String(proceeds),
     sold_in_auction: String(auction), sold_in_slices: String(sold - auction),
     achieved_px: achieved === null ? null : String(achieved), dump_px: dump ? String(dump) : null,
+    dump_qty: dump ? String(qtyTotal) : null,
     difference_bps: achieved !== null && dump ? Number((achieved - dump) * 10_000n / dump) : null,
     fills, note: "Synthetic market. Each step starts with fresh reserves. Concentrated liquidity can pay more than the constant-product estimate.",
   };

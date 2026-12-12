@@ -20,6 +20,7 @@
 // The authority is the program's upgrade authority, which init_config
 // requires; it is the admin and the reporter here.
 //
+// For --private, use a disposable local build with BROKER_LOCAL_CUSTODY_TESTS=1.
 // --private runs the same on a local PRIVATE rollup, with the program's
 // `per` build in rollup mode: the seller lists in ephemeral custody with a
 // fixed lock, delegates, opens a sealed book with a Hydra crank, and settles,

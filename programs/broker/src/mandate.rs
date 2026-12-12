@@ -43,6 +43,7 @@ pub fn create_mandate(
     if state.pause != 0 {
         return Err(Error::Paused.into());
     }
+    crate::config::require_custody(state.rollup())?;
     let now = now()?;
     if qty_total == 0
         || min_px == 0

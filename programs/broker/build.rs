@@ -43,6 +43,12 @@ fn base58_decode(text: &str) -> [u8; 32] {
 
 fn main() {
     println!("cargo:rerun-if-env-changed=BROKER_PROGRAM_ID");
+    println!("cargo:rerun-if-env-changed=BROKER_LOCAL_CUSTODY_TESTS");
+    // Deliberately outside the feature set so --all-features cannot opt in.
+    let local_custody_tests = env::var("BROKER_LOCAL_CUSTODY_TESTS").as_deref() == Ok("1");
+    if local_custody_tests {
+        println!("cargo:warning=Broker ephemeral custody enabled for disposable test assets only");
+    }
     println!("cargo:rerun-if-changed=build.rs");
     let id = env::var("BROKER_PROGRAM_ID")
         .map(|text| base58_decode(text.trim()))
@@ -54,7 +60,8 @@ fn main() {
         format!(
             "pub const ID: Address = Address::new_from_array({id:?});\n\
              /// Built for a real address (`BROKER_PROGRAM_ID`), not the placeholder nobody can deploy.\n\
-             pub const DEPLOYABLE: bool = {deployable};\n"
+             pub const DEPLOYABLE: bool = {deployable};\n\
+             pub const LOCAL_CUSTODY_TESTS: bool = {local_custody_tests};\n"
         ),
     )
     .expect("write program_id.rs");

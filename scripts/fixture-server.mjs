@@ -86,9 +86,10 @@ const routes = {
       sold_in_slices: "50000000000",
       achieved_px: "1166666",
       dump_px: "958653",
+      dump_qty: String(decisions[0].output.block_qty),
       difference_bps: 2169,
       fills,
-      note: "Fixture data. The dump estimate assumes constant-product pools; concentrated liquidity pays more near the price.",
+      note: "Sample data. The constant-product estimate can understate proceeds from a pool with concentrated liquidity.",
     },
   },
 };
