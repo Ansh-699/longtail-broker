@@ -1,5 +1,7 @@
 # Broker
 
+[Simulate a sale](https://broker.ansht.in) with sample buyers and download the resulting fills. No wallet or live trades. [Cloudflare build and verification](deploy/cloudflare/README.md)
+
 An agent that sells a block of a thinly traded Solana token without dumping it. The owner moves tokens into a vault and states limits: a minimum price, a largest slice, a deadline. The agent offers the whole block in a sealed-bid auction, settles with the winner, relists if nobody met the reserve, then works what is left into the market's own buying in small slices. A report sets the price it achieved against what dumping everything at once was estimated to fetch.
 
 Long Tail hackathon, AI Agents track. A Pinocchio program, a Rust agent, a MagicBlock rollup, Privy, CoinGecko's onchain data, a Cloudflare Worker and a Next.js app, built on [rollup-kit](../rollup-kit).
