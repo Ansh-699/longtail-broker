@@ -1,0 +1,84 @@
+1
+00:00:00,330 --> 00:00:04,264
+Selling a thin token all at once
+can move the market against you.
+
+2
+00:00:04,264 --> 00:00:08,502
+Broker starts with a sealed block
+auction before trying smaller sales.
+
+3
+00:00:10,330 --> 00:00:13,878
+In this example, the owner
+requires ninety cents per token,
+
+4
+00:00:13,878 --> 00:00:17,005
+at most fifty per slice,
+and a minute between sales.
+
+5
+00:00:17,005 --> 00:00:19,470
+The Solana program enforces those limits.
+
+6
+00:00:20,330 --> 00:00:22,689
+CoinGecko pool data informs the reserve.
+
+7
+00:00:22,689 --> 00:00:25,165
+In this sample auction, the winning bidder
+
+8
+00:00:25,165 --> 00:00:27,760
+buys four hundred tokens
+at a dollar twenty.
+
+9
+00:00:27,760 --> 00:00:29,470
+The rest stay in the mandate.
+
+10
+00:00:30,330 --> 00:00:33,280
+Demand reaches five hundred
+tokens in five minutes.
+
+11
+00:00:33,280 --> 00:00:36,346
+The agent offers one tenth
+of that volume, subject to
+
+12
+00:00:36,346 --> 00:00:39,470
+price and impact limits,
+then waits when demand fades.
+
+13
+00:00:40,330 --> 00:00:44,208
+The report compares the average fill
+with an estimated immediate sale.
+
+14
+00:00:44,208 --> 00:00:46,534
+A constant product model can underestimate
+
+15
+00:00:46,534 --> 00:00:49,470
+concentrated liquidity and
+overstate the improvement.
+
+16
+00:00:50,330 --> 00:00:54,352
+The decision log shows the inputs
+and the rule behind each action.
+
+17
+00:00:54,352 --> 00:00:55,936
+These fills are simulated.
+
+18
+00:00:55,936 --> 00:00:59,470
+Private custody can still freeze,
+so use test tokens only.
+

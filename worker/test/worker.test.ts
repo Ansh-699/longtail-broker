@@ -236,8 +236,11 @@ describe("the Worker", () => {
     await handle(get(`/v1/token/${MINT}`), ENV, w.deps);
     expect(w.calls).toHaveLength(2);
     expect(w.calls[1].url).toBe(`https://pro-api.coingecko.com/api/v3/onchain/networks/solana/tokens/${MINT}`);
+    w.advance(30_000);
+    await handle(get("/v1/token/11111111111111111111111111111111"), ENV, w.deps);
+    expect(w.deps.cache.has(`token:${MINT}`)).toBe(false);
     expect((await handle(get("/v1/token/not-a-mint"), ENV, w.deps)).status).toBe(400);
-    expect(w.calls).toHaveLength(2);
+    expect(w.calls).toHaveLength(3);
   });
 
   it("never caches a failure, and says which side failed without quoting it", async () => {

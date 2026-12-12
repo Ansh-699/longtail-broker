@@ -8,8 +8,9 @@
 //!   `PRIVY_WALLET_ADDRESS` (the agent wallet), or `AGENT_KEYPAIR_JSON` for
 //!   a local key; `REPORTER_KEYPAIR_JSON`; `WORKER_URL` and
 //!   `WORKER_SERVICE_TOKEN` (CoinGecko through the Worker, and the token the
-//!   Worker presents to this API); `JUPITER_API_URL`;
-//!   `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_AI_TOKEN`, `BROKER_MODEL`;
+//!   Worker presents to this API); `JUPITER_API_URL`, `JUPITER_API_KEY`;
+//!   `ANTHROPIC_API_KEY` or `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_AI_TOKEN`,
+//!   `BROKER_MODEL`, `PRIVY_AUTHORIZATION_KEY`;
 //!   `BROKER_DB` (default `broker.sqlite`), `BROKER_API_ADDR` (default
 //!   `127.0.0.1:8790`), `BROKER_MAX_TOKENS` (default 2). In rollup mode the
 //!   reporter key also keeps the program's fee payer funded in the rollup:
@@ -29,7 +30,7 @@ use broker_agent::{
     bidder::{Bidder, Kind},
     chain::{read, Chain},
     jupiter::Jupiter,
-    llm::WorkersAi,
+    llm::LanguageModel,
     log::Log,
     privy::{Privy, Wallet},
     runner::Seller,
@@ -79,34 +80,44 @@ async fn main() -> Result<()> {
         (Some(_), None) => bail!("the program runs in rollup mode: TEE_RPC_URL is not set"),
         (None, _) => None,
     };
-    let rollup_for = |key: Option<Keypair>| {
+    let rollup_for = |key: Keypair| {
         let (l1, door) = (l1.clone(), door.clone());
         async move {
-            Ok::<_, anyhow::Error>(match (door, key) {
-                (Some(door), Some(key)) => Arc::new(door_rpc(&door, &key).await.with_context(|| format!("logging in to the private rollup at {door}"))?),
-                (Some(_), None) => bail!("the private rollup's door needs a local key to sign its login: a Privy wallet cannot yet"),
-                (None, _) => l1,
+            Ok::<_, anyhow::Error>(match door {
+                Some(door) => Arc::new(door_rpc(&door, &key).await.context("logging in to the private rollup")?),
+                None => l1,
             })
         }
     };
+    if door.is_some() && config.bid_mode != bid_mode::DIRECT {
+        bail!("private custody needs direct bids in a sealed book, update the config before starting");
+    }
     let reveal_secs = if config.bid_mode == bid_mode::COMMIT_REVEAL { config.reveal_secs } else { 0 };
 
     match role.as_str() {
         "seller" => {
             let wallet = match (env("PRIVY_APP_ID"), env("PRIVY_APP_SECRET"), env("PRIVY_WALLET_ID"), env("PRIVY_WALLET_ADDRESS")) {
-                (Some(id), Some(secret), Some(wallet), Some(address)) => Wallet::Privy(Privy::new(&id, &secret, &wallet, pubkey(&address)?)?),
-                _ => Wallet::Local(Keypair::from_json(&need("AGENT_KEYPAIR_JSON").context("no Privy wallet is configured")?)?),
+                (Some(id), Some(secret), Some(wallet), Some(address)) => {
+                    let mut signer = Privy::new(&id, &secret, &wallet, pubkey(&address)?)?;
+                    if let Some(key) = env("PRIVY_AUTHORIZATION_KEY") {
+                        signer = signer.with_authorization(&key)?;
+                    }
+                    Wallet::Privy(signer)
+                }
+                (None, None, None, None) if env("PRIVY_AUTHORIZATION_KEY").is_none() =>
+                    Wallet::Local(Keypair::from_json(&need("AGENT_KEYPAIR_JSON").context("no Privy wallet is configured")?)?),
+                _ => bail!("incomplete Privy wallet configuration"),
             };
             let reporter_key = env("REPORTER_KEYPAIR_JSON").map(|json| Keypair::from_json(&json)).transpose()?;
             let reporter = match &reporter_key {
-                Some(key) => Some((Wallet::Local(key.clone()), rollup_for(Some(key.clone())).await?)),
+                Some(key) => Some((Wallet::Local(key.clone()), rollup_for(key.clone()).await?)),
                 None => None,
             };
-            let rollup = rollup_for(match &wallet {
-                Wallet::Local(key) => Some(key.clone()),
-                Wallet::Privy(_) => None,
-            })
-            .await?;
+            let rollup = match (&wallet, &door) {
+                (Wallet::Local(key), _) => rollup_for(key.clone()).await?,
+                (Wallet::Privy(privy), Some(door)) => Arc::new(privy.rollup(door).await?),
+                (Wallet::Privy(_), None) => l1.clone(),
+            };
             // Rollup mode: the program's fee payer pays every commit, and one
             // left with only its rent cannot commit at all. The reporter's key
             // tops it up from mainnet whenever it falls under the floor.
@@ -116,13 +127,13 @@ async fn main() -> Result<()> {
                         Ok(env(name).map(|v| v.parse::<f64>()).transpose().with_context(|| format!("{name} is an amount of SOL"))?.unwrap_or(default))
                     };
                     let (floor, amount) = (sol("PAYER_FLOOR_SOL", 0.02)?, sol("PAYER_TOPUP_SOL", 0.05)?);
-                    match &reporter_key {
-                        Some(key) => {
-                            let (tee, l1_url) = (need("TEE_RPC_URL")?, need("L1_RPC_URL")?);
-                            let job = TopUp::new(&tee, &l1_url, &l1_url, key.clone(), chain.payer(), "broker fee payer".into(), floor, amount)?;
+                    match &reporter {
+                        Some((Wallet::Local(key), rpc)) => {
+                            let l1_url = need("L1_RPC_URL")?;
+                            let job = TopUp::new(rpc.url(), &l1_url, &l1_url, key.clone(), chain.payer(), "broker fee payer".into(), floor, amount)?;
                             tokio::spawn(Arc::new(job).run(Duration::from_secs(60)));
                         }
-                        None => tracing::warn!("rollup mode without REPORTER_KEYPAIR_JSON: nothing tops up the program's fee payer"),
+                        _ => tracing::warn!("rollup mode without REPORTER_KEYPAIR_JSON: nothing tops up the program's fee payer"),
                     }
                     Some(PayerWatch {
                         rollup: rollup.clone(),
@@ -140,7 +151,7 @@ async fn main() -> Result<()> {
             let tokens: u32 = env("BROKER_MAX_TOKENS").and_then(|v| v.parse().ok()).unwrap_or(2);
             // Refuses to start when polling this many tokens would outrun the month's quota.
             budget.plan(&broker_agent::runner::polls(tokens))?;
-            let model = match WorkersAi::from_env() {
+            let model = match LanguageModel::from_env() {
                 Some(model) => Some(Arc::new(model?)),
                 None => {
                     tracing::warn!("no language model is configured: reasons are written by the rules and sentences are not parsed");
@@ -153,6 +164,7 @@ async fn main() -> Result<()> {
                 model: model.clone(),
                 service_token: token,
                 l1: l1.clone(),
+                program,
                 usdc_mint: config.usdc_mint,
                 reveal_secs,
                 payer,
@@ -172,7 +184,10 @@ async fn main() -> Result<()> {
                 reporter,
                 coingecko: Client::new(plan, budget)?,
                 network: "solana".into(),
-                jupiter: env("JUPITER_API_URL").map(|url| Jupiter::new(&url)).transpose()?,
+                jupiter: match (env("JUPITER_API_URL"), env("JUPITER_API_KEY")) {
+                    (None, None) => None,
+                    (url, key) => Some(Jupiter::new(url.as_deref().unwrap_or("https://api.jup.ag/swap/v2"), key.as_deref())?),
+                },
                 model,
                 log,
                 swap_program: config.swap_program,
@@ -194,7 +209,7 @@ async fn main() -> Result<()> {
                 // Each buyer a little less keen than the last: 1%, 2.5%, 4% under the mid price.
                 let kind = Kind::Buyer { discount_bps: 100 + 150 * index as u64, want: u64::MAX };
                 let key = Keypair::from_json(&key.to_string())?;
-                let rollup = rollup_for(Some(key.clone())).await?;
+                let rollup = rollup_for(key.clone()).await?;
                 bidders.push(Bidder::new(chain, l1.clone(), rollup, key, kind));
             }
             let last = bidders.pop().expect("at least one buyer");
@@ -209,7 +224,7 @@ async fn main() -> Result<()> {
                 agent: pubkey(&need("HOUSE_AGENT")?)?,
             };
             let key = Keypair::from_json(&need("HOUSE_KEYPAIR_JSON")?)?;
-            let rollup = rollup_for(Some(key.clone())).await?;
+            let rollup = rollup_for(key.clone()).await?;
             Bidder::new(chain, l1, rollup, key, kind).run().await
         }
         other => bail!("unknown role {other}: seller, buyer or house"),

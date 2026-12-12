@@ -29,6 +29,8 @@ anyhow = "1"
 axum = "0.8"
 base64 = "0.22"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2"] }
+# Already used by rustls. Privy request authorization and wallet signatures.
+ring = "0.17"
 # Links the system libsqlite3. Add the `bundled` feature to build it in.
 rusqlite = "0.32"
 serde = { version = "1", features = ["derive"] }

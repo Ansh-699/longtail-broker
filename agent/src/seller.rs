@@ -231,6 +231,19 @@ pub fn decide(v: &View) -> Action {
     }
 }
 
+/// Only fetch a quote if it can change the next action. A waiting private
+/// refund can hide a sale behind the fallback CloseBook action.
+pub fn needs_market(v: &View) -> bool {
+    if v.market.is_some() {
+        return false;
+    }
+    let needs_quote = Action::Wait(Wait::NoMarketData);
+    match decide(v) {
+        Action::CloseBook if v.listing.is_some_and(|l| l.locks_left) => after_listing(v) == needs_quote,
+        next => next == needs_quote,
+    }
+}
+
 /// The mandate's next step once its latest listing holds nothing up.
 fn after_listing(v: &View) -> Action {
     let m = &v.mandate;
@@ -440,6 +453,29 @@ mod tests {
         v.market = Some(market());
         v.mandate.qty_sold = 1_000 * TOKEN;
         assert_eq!(decide(&v), Action::CloseBook);
+    }
+
+    #[test]
+    fn market_reads_follow_sales_and_leave_settlement_and_refunds_independent() {
+        let mut v = view(mandate(mandate_status::OPEN), None);
+        v.market = None;
+        assert!(needs_market(&v));
+        v.mandate.status = mandate_status::LISTED;
+        v.listing = Some(listing(listing_status::OPEN));
+        assert!(needs_market(&v));
+        v.listing.as_mut().unwrap().opened = true;
+        assert!(!needs_market(&v));
+        v.listing.as_mut().unwrap().status = listing_status::CLEARED;
+        assert!(!needs_market(&v));
+        v.mandate.status = mandate_status::WORKING;
+        v.listing.as_mut().unwrap().withdrawn = true;
+        assert!(!needs_market(&v));
+        v.listing.as_mut().unwrap().locks_left = true;
+        assert!(needs_market(&v));
+        for status in [mandate_status::CANCELLED, mandate_status::CLOSED] {
+            v.mandate.status = status;
+            assert!(!needs_market(&v));
+        }
     }
 
     #[test]

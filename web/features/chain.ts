@@ -67,15 +67,15 @@ export interface MandateView {
 
 export async function fetchMandate(key: Address): Promise<MandateView | null> {
   const [account] = await fetchAccounts(rpc, [key]);
-  const mandate = tryDecode(account, broker.decodeMandate);
-  if (!mandate) return null;
+  const mandate = account?.owner === CONFIG.program ? tryDecode(account, broker.decodeMandate) : null;
+  if (!mandate || await broker.mandatePda(CONFIG.program, mandate.owner, mandate.id) !== key) throw new Error("Mandate not found on this network.");
   if (mandate.listings === 0) return { mandate, listing: null };
   const [listing] = await fetchAccounts(rpc, [await broker.listingPda(CONFIG.program, key, mandate.listings - 1)]);
   return { mandate, listing: tryDecode(listing, broker.decodeListing) };
 }
 
 async function worker<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`${CONFIG.worker}${path}`, init);
+  const response = await fetch(`${CONFIG.worker}${path}`, { signal: AbortSignal.timeout(30_000), ...init });
   const body = (await response.json().catch(() => ({}))) as T & { error?: string };
   if (!response.ok && response.status !== 422) throw new Error(body.error ?? `The service answered ${response.status}.`);
   return body;
@@ -90,8 +90,21 @@ export interface TokenInfo {
   attribution: string;
 }
 
-export const fetchToken = (mint: string) => worker<TokenInfo>(`/v1/token/${mint}`);
-export const fetchDepth = (mint: string, decimals: number) => worker<Depth & { attribution: string }>(`/v1/pools/${mint}?decimals=${decimals}`);
+export async function fetchToken(mint: string): Promise<TokenInfo> {
+  const token = await worker<TokenInfo>(`/v1/token/${mint}`);
+  if (token.mint !== mint || token.decimals === null || !Number.isInteger(token.decimals) || token.decimals < 0 || token.decimals > 18) {
+    throw new Error("Token metadata is missing or unsupported. Check the mint address.");
+  }
+  return token;
+}
+export async function fetchDepth(mint: string, decimals: number) {
+  const pool = await worker<Depth & { attribution: string }>(`/v1/pools/${mint}?decimals=${decimals}`);
+  if (![pool.rUsdc, pool.rToken, pool.midPx].every(n => typeof n === "string" && /^\d{1,20}$/.test(n) && BigInt(n) > 0n && BigInt(n) < 1n << 64n) ||
+      !Number.isInteger(pool.feeBps) || pool.feeBps < 0 || pool.feeBps >= 10_000) {
+    throw Error("No reliable pool estimate. Wait for a fresh quote.");
+  }
+  return pool;
+}
 /** The report's market line: 15-minute closes of the token's deepest pool, in dollars per whole token. */
 export const fetchChart = (mint: string) => worker<{ pool: string; points: [number, number][] }>(`/v1/chart/${mint}`);
 export const fetchDecisions = async (mandate: string) => (await worker<{ decisions: Decision[] }>(`/v1/mandates/${mandate}/decisions`)).decisions;
@@ -99,9 +112,9 @@ export const fetchReport = async (mandate: string) => (await worker<{ report: Re
 
 export interface ParsedForm {
   mint: string;
-  qty_total: number;
-  min_px: number;
-  max_slice_qty: number;
+  qty_total: number | string;
+  min_px: number | string;
+  max_slice_qty: number | string;
   min_gap: number;
   expiry: number;
 }
@@ -128,8 +141,30 @@ export interface NewMandate {
   expiry: bigint;
 }
 
+/** The safe default is the single-ledger SPL path with commit and reveal.
+ * In a test build only, a pinned validator enables experimental custody.
+ * This preflight cannot protect other clients or recover a frozen listing. */
+export function checkFunding(config: broker.Config | null, secondsLeft: number, expectedValidator = process.env.NEXT_PUBLIC_TEST_VALIDATOR) {
+  if (!config || config.usdcMint !== CONFIG.usdcMint) throw new Error("Broker configuration or USDC mint mismatch. Check the network.");
+  if (config.pause) throw new Error("The operator paused new sales. You can still cancel or close an existing mandate.");
+  if (config.validator !== SYSTEM_PROGRAM_ID) {
+    if (!["devnet", "localnet"].includes(CONFIG.cluster) || config.validator !== expectedValidator || config.bidMode !== broker.BidMode.Direct) {
+      throw new Error("Private custody can freeze withdrawals. Use a single-ledger deployment with commit and reveal.");
+    }
+  } else if (config.bidMode !== broker.BidMode.CommitReveal || !config.revealSecs || config.revealSecs > broker.MAX_REVEAL_SECONDS) {
+    throw new Error("This public ledger needs commit and reveal before funding a sale.");
+  }
+  if (secondsLeft <= 300 + config.revealSecs) throw new Error("Extend the deadline so a five-minute auction and disclosure window can finish.");
+}
+
 /** The one transaction that starts a mandate: tokens into the vault, the agent named. */
-export async function createMandateInstructions(owner: Address, id: bigint, form: NewMandate): Promise<Instruction[]> {
+export async function createMandateInstructions(owner: Address, id: bigint, form: NewMandate, expectedDecimals: number): Promise<Instruction[]> {
+  const [mint, settings] = await fetchAccounts(rpc, [form.mint, await broker.configPda(CONFIG.program)]);
+  if (mint?.owner !== TOKEN_PROGRAM_ID || mint.data.length !== 82 || mint.data[45] !== 1 || mint.data[44] !== expectedDecimals) {
+    throw new Error("Token details disagree with the mint on Solana. Check the address before signing.");
+  }
+  const config = settings?.owner === CONFIG.program ? tryDecode(settings, broker.decodeConfig) : null;
+  checkFunding(config, Number(form.expiry) - Math.floor(Date.now() / 1000));
   return [
     // So that closing can always pay the proceeds out.
     await ensureTokenAccount(owner, owner, CONFIG.usdcMint),

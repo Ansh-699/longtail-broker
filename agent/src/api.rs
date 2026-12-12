@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 
 use crate::{
     chain::read,
-    llm::{self, Problem, TokenInfo, WorkersAi},
+    llm::{self, Problem, TokenInfo, LanguageModel},
     log::Log,
     net,
     report::{report, Totals},
@@ -29,10 +29,11 @@ use crate::{
 
 pub struct Api {
     pub log: Arc<Log>,
-    pub model: Option<Arc<WorkersAi>>,
+    pub model: Option<Arc<LanguageModel>>,
     /// `WORKER_SERVICE_TOKEN`.
     pub service_token: String,
     pub l1: Arc<Rpc>,
+    pub program: Pubkey,
     pub usdc_mint: [u8; 32],
     pub reveal_secs: u32,
     /// Rollup mode: the program's delegated fee payer, whose rollup balance
@@ -92,10 +93,24 @@ fn check(headers: &HeaderMap, api: &Api) -> Result<(), Reply> {
     }
 }
 
+/// Keep large token quantities exact through JSON.parse in the browser.
+fn browser_json(mut value: Value) -> Json<Value> {
+    fn exact(v: &mut Value) {
+        match v {
+            Value::Object(map) => map.values_mut().for_each(exact),
+            Value::Array(items) => items.iter_mut().for_each(exact),
+            Value::Number(n) if n.as_u64().is_some_and(|a| a >= 1 << 53) => *v = Value::String(n.to_string()),
+            _ => {}
+        }
+    }
+    exact(&mut value);
+    Json(value)
+}
+
 /// The body of a parse answer: the form to confirm, or what to fix.
 pub fn parse_reply(result: Result<llm::Form, Vec<Problem>>) -> Reply {
     match result {
-        Ok(form) => (StatusCode::OK, Json(json!({"form": form}))),
+        Ok(form) => (StatusCode::OK, browser_json(json!({"form": form}))),
         Err(problems) => (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"problems": problems}))),
     }
 }
@@ -136,7 +151,7 @@ async fn decisions(State(api): State<Arc<Api>>, headers: HeaderMap, Path(mandate
         return reply;
     }
     match api.log.for_mandate(&mandate) {
-        Ok(rows) => (StatusCode::OK, Json(json!({"decisions": rows}))),
+        Ok(rows) => (StatusCode::OK, browser_json(json!({"decisions": rows}))),
         Err(_) => refuse(StatusCode::INTERNAL_SERVER_ERROR, "the decision log could not be read"),
     }
 }
@@ -148,9 +163,9 @@ async fn mandate_report(State(api): State<Arc<Api>>, headers: HeaderMap, Path(ma
     let Ok(key) = pubkey(&mandate) else {
         return refuse(StatusCode::BAD_REQUEST, "not a mandate address");
     };
-    let state = match api.l1.account(&key).await {
-        Ok(Some(data)) => read::<Mandate>(&data),
-        Ok(None) => return refuse(StatusCode::NOT_FOUND, "no such mandate"),
+    let state = match net::info(&api.l1, &key).await {
+        Ok(Some((owner, data))) if owner == api.program => read::<Mandate>(&data),
+        Ok(_) => return refuse(StatusCode::NOT_FOUND, "no such mandate"),
         Err(_) => return refuse(StatusCode::BAD_GATEWAY, "the chain could not be read"),
     };
     let Ok(m) = state else {
@@ -162,7 +177,7 @@ async fn mandate_report(State(api): State<Arc<Api>>, headers: HeaderMap, Path(ma
         proceeds: m.proceeds,
     };
     match api.log.for_mandate(&mandate) {
-        Ok(rows) => (StatusCode::OK, Json(json!({"report": report(&totals, &rows)}))),
+        Ok(rows) => (StatusCode::OK, browser_json(json!({"report": report(&totals, &rows)}))),
         Err(_) => refuse(StatusCode::INTERNAL_SERVER_ERROR, "the decision log could not be read"),
     }
 }
@@ -245,6 +260,7 @@ mod tests {
             model: None,
             service_token: "token".into(),
             l1: rpc,
+            program: [7; 32],
             usdc_mint: [0; 32],
             reveal_secs: 0,
             payer,
@@ -278,6 +294,9 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["form"]["qty_total"], 5);
         assert_eq!(body["form"]["min_px"], 7);
+        let Json(wire) = browser_json(json!({"form":{"qty_total":u64::MAX},"fills":[{"qty":9_007_199_254_740_993u64}]}));
+        assert_eq!(wire["form"]["qty_total"], "18446744073709551615");
+        assert_eq!(wire["fills"][0]["qty"], "9007199254740993");
         let (status, Json(body)) = parse_reply(Err(vec![Problem::Quantity, Problem::Deadline]));
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(body, json!({"problems": ["quantity", "deadline"]}));

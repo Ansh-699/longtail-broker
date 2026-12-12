@@ -26,7 +26,7 @@ use crate::{
     chain::{self, listing_view, mandate_view, read, Chain, Nonce},
     depth::{self, Measurement},
     jupiter::{self, Jupiter},
-    llm::{self, WorkersAi},
+    llm::{self, LanguageModel},
     log::{Log, NewDecision},
     net, privy::Wallet,
     rules,
@@ -66,7 +66,7 @@ pub struct Seller {
     /// CoinGecko's name for the chain, `solana`.
     pub network: String,
     pub jupiter: Option<Jupiter>,
-    pub model: Option<Arc<WorkersAi>>,
+    pub model: Option<Arc<LanguageModel>>,
     pub log: Arc<Log>,
     pub swap_program: Pubkey,
     pub reveal_secs: u32,
@@ -103,6 +103,9 @@ impl Seller {
 
     pub async fn tick(&self) -> Result<()> {
         self.log.purge(now_s() as i64)?;
+        self.market.purge();
+        self.pools.purge();
+        self.decimals.purge();
         let agent = self.wallet.pubkey();
         let offset = core::mem::offset_of!(Mandate, agent);
         let mandates = net::scan(&self.l1, &self.chain.program, &Mandate::DISC, Mandate::LEN, Some((offset, &agent))).await?;
@@ -250,21 +253,27 @@ impl Seller {
             }
             None => None,
         };
-        let market = match self.measure(&m.mint).await {
-            Ok(found) => Some(found),
-            Err(error) => {
-                tracing::warn!("mandate {id}: no market data: {error:#}");
-                None
-            }
-        };
-        let view = View {
+        // Clearing, withdrawals and closed mandates never need a quote.
+        let mut view = View {
             now,
             rollup: self.chain.validator.is_some(),
             reveal_secs: self.reveal_secs,
             mandate: mandate_view(m),
             listing: listing_view,
-            market: market.map(|(measurement, net_buy_qty)| Market { pool: measurement.pool, net_buy_qty }),
+            market: None,
         };
+        let market = if crate::seller::needs_market(&view) {
+            match self.measure(&m.mint).await {
+                Ok(found) => Some(found),
+                Err(error) => {
+                    tracing::warn!("mandate {id}: no market data: {error:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        view.market = market.map(|(measurement, net_buy_qty)| Market { pool: measurement.pool, net_buy_qty });
         let action = decide(&view);
         let inputs = json!({
             "view": view,
@@ -285,6 +294,10 @@ impl Seller {
                 }
             }
         };
+        // Repeated waits and completed mandates need neither a new row nor a billable model call.
+        if outcome.signature.is_none() && self.log.last(&id)?.is_some_and(|d| d.kind == outcome.kind && d.output == outcome.output) {
+            return Ok(());
+        }
         let text = llm::reason(self.model.as_deref(), outcome.rule, &outcome.facts).await;
         let decision = NewDecision {
             mandate: &id,
@@ -300,7 +313,7 @@ impl Seller {
         match outcome.signature {
             Some(signature) => self.log.set_signature(self.log.record(&decision)?, &signature)?,
             None => {
-                self.log.record_change(&decision)?;
+                self.log.record(&decision)?;
             }
         }
         Ok(())
@@ -494,7 +507,7 @@ impl Seller {
             Action::Slice { qty } => {
                 let (measurement, net_buy) = market.ok_or_else(|| anyhow!("no market data"))?;
                 let jupiter = self.jupiter.as_ref().ok_or_else(|| anyhow!("no swap route is configured"))?;
-                let quote = jupiter.quote(&m.mint, &c.usdc_mint, qty, SLIPPAGE_BPS).await?;
+                let quote = jupiter.quote(&m.mint, &c.usdc_mint, qty, SLIPPAGE_BPS, key).await?;
                 let min_out = jupiter::quote_min_out(&quote).ok_or_else(|| anyhow!("the quote has no amount"))?;
                 let mut facts = vec![
                     ("slice", tokens(qty)),

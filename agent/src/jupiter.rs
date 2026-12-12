@@ -95,26 +95,41 @@ pub struct Jupiter {
 }
 
 impl Jupiter {
-    pub fn new(base: &str) -> Result<Self> {
+    pub fn new(base: &str, key: Option<&str>) -> Result<Self> {
+        let mut headers = reqwest::header::HeaderMap::new();
+        if let Some(key) = key {
+            let url = reqwest::Url::parse(base)?;
+            if url.origin().ascii_serialization() != "https://api.jup.ag" {
+                bail!("JUPITER_API_KEY may only be sent to https://api.jup.ag");
+            }
+            let mut value = reqwest::header::HeaderValue::from_str(key)?;
+            value.set_sensitive(true);
+            headers.insert("x-api-key", value);
+        }
         Ok(Self {
-            http: reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build()?,
+            http: reqwest::Client::builder().default_headers(headers).redirect(reqwest::redirect::Policy::none()).timeout(std::time::Duration::from_secs(10)).build()?,
             base: base.trim_end_matches('/').to_string(),
         })
     }
 
-    /// `GET /quote` for selling `amount` atoms of `mint` for USDC, direct
-    /// routes only (one swap program call, no intermediate accounts).
-    pub async fn quote(&self, mint: &Pubkey, usdc_mint: &Pubkey, amount: u64, slippage_bps: u16) -> Result<Value> {
-        let response = self
-            .http
-            .get(format!("{}/quote", self.base))
-            .query(&[
-                ("inputMint", b58(mint)),
-                ("outputMint", b58(usdc_mint)),
-                ("amount", amount.to_string()),
-                ("slippageBps", slippage_bps.to_string()),
-                ("onlyDirectRoutes", "true".into()),
+    /// V2 returns the quote and swap instruction in one request. The local
+    /// validator's fixture server and legacy integrations use the V1 pair.
+    pub async fn quote(&self, mint: &Pubkey, usdc_mint: &Pubkey, amount: u64, slippage_bps: u16, mandate: &Pubkey) -> Result<Value> {
+        let request = if self.base.ends_with("/swap/v2") {
+            self.http.get(format!("{}/build", self.base)).query(&[
+                ("taker", b58(mandate)),
+                ("wrapAndUnwrapSol", "false".into()),
+                ("maxAccounts", "20".into()),
             ])
+        } else {
+            self.http.get(format!("{}/quote", self.base)).query(&[("onlyDirectRoutes", "true")])
+        };
+        let response = request.query(&[
+            ("inputMint", b58(mint)),
+            ("outputMint", b58(usdc_mint)),
+            ("amount", amount.to_string()),
+            ("slippageBps", slippage_bps.to_string()),
+        ])
             .send()
             .await
             .map_err(|e| anyhow!("Jupiter quote: {}", e.without_url()))?;
@@ -122,11 +137,18 @@ impl Jupiter {
         if !status.is_success() {
             bail!("Jupiter quote answered {status}");
         }
-        response.json().await.map_err(|e| anyhow!("Jupiter quote: {}", e.without_url()))
+        let quote: Value = response.json().await.map_err(|e| anyhow!("Jupiter quote: {}", e.without_url()))?;
+        if quote["inputMint"] != b58(mint) || quote["outputMint"] != b58(usdc_mint) || quote["inAmount"].as_str().and_then(|n| n.parse::<u64>().ok()) != Some(amount) {
+            bail!("Jupiter quote does not match the requested pair and quantity");
+        }
+        Ok(quote)
     }
 
     /// `POST /swap-instructions` for `quote` with the mandate as the user.
     pub async fn swap_instruction(&self, quote: &Value, mandate: &Pubkey) -> Result<Value> {
+        if self.base.ends_with("/swap/v2") {
+            return Ok(quote["swapInstruction"].clone());
+        }
         let response = self
             .http
             .post(format!("{}/swap-instructions", self.base))
@@ -176,6 +198,27 @@ mod tests {
 
     fn convert(accounts: &[(Pubkey, bool, bool)]) -> Result<Route> {
         route(&swap(accounts), &MANDATE, &MINT, &USDC, &VAULT_T, &VAULT_USDC)
+    }
+
+    #[tokio::test]
+    async fn build_checks_the_pair_and_quantity_and_supplies_the_swap_instruction() {
+        use axum::{extract::Query, routing::get, Json, Router};
+        let server = Router::new().route("/swap/v2/build", get(|Query(params): Query<Value>| async move {
+            assert_eq!(params["taker"], b58(&MANDATE));
+            assert_eq!(params["wrapAndUnwrapSol"], "false");
+            Json(json!({"inputMint":b58(&MINT),"outputMint":b58(&USDC),"inAmount":"42","otherAmountThreshold":"100","swapInstruction":swap(&usual())}))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/swap/v2", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+        assert!(Jupiter::new(&base, Some("token")).is_err());
+        assert!(Jupiter::new("https://api.jup.ag/swap/v2", Some("token")).is_ok());
+        let jup = Jupiter::new(&base, None).unwrap();
+        let quote = jup.quote(&MINT, &USDC, 42, 100, &MANDATE).await.unwrap();
+        assert_eq!(quote_min_out(&quote), Some(100));
+        assert_eq!(jup.swap_instruction(&quote, &MANDATE).await.unwrap(), swap(&usual()));
+        assert!(jup.quote(&MINT, &USDC, 41, 100, &MANDATE).await.is_err());
+        assert!(jup.quote(&USDC, &MINT, 42, 100, &MANDATE).await.is_err());
     }
 
     #[test]

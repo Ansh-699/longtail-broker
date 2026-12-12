@@ -5,10 +5,7 @@ on:
   push:
   pull_request:
 
-# Written for the pinned toolchain in toolchain/runtime.env. This workflow
-# has never run: the repository has no remote. It also expects rollup-kit
-# checked out beside this repository, which is how the path dependencies
-# point until they become a pinned git revision.
+# Use a repository-specific read-only key to fetch the pinned private dependency.
 jobs:
   program:
     runs-on: ubuntu-24.04
@@ -21,6 +18,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/rollup-kit
+          ssh-key: ${{ secrets.ROLLUP_KIT_SSH_KEY }}
+          persist-credentials: false
+          ref: 4c217c6103290fd692b6999d3050cae23ed1667e
           path: rollup-kit
       - uses: actions-rust-lang/setup-rust-toolchain@v1
 
@@ -65,6 +65,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/rollup-kit
+          ssh-key: ${{ secrets.ROLLUP_KIT_SSH_KEY }}
+          persist-credentials: false
+          ref: 4c217c6103290fd692b6999d3050cae23ed1667e
           path: rollup-kit
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
@@ -85,6 +88,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/rollup-kit
+          ssh-key: ${{ secrets.ROLLUP_KIT_SSH_KEY }}
+          persist-credentials: false
+          ref: 4c217c6103290fd692b6999d3050cae23ed1667e
           path: rollup-kit
       - uses: pnpm/action-setup@v4
         with:
@@ -115,10 +121,12 @@ jobs:
           NEXT_PUBLIC_USDC_MINT: CktRuQ2mttgRGkXJtyksdKHjUdc2C4TgDzyB98oEzy8
           NEXT_PUBLIC_AGENT_ADDRESS: 8SFqwqnq4whPhs8icwHA2hQg3hUoN1qrCLK1SBx3WKwe
           NEXT_PUBLIC_CLUSTER: localnet
+          NEXT_PUBLIC_SAMPLE_MANDATE: 9tx4seFJySyuKkR9TyJJYdrvejBnJWVDSwBSKFCxXFxk
         run: |
-          (cd web && pnpm build)
+          (cd web && pnpm build --webpack)
           node scripts/fixture-server.mjs --port 8788 &
           (cd web && ./node_modules/.bin/next start -p 3100 -H 127.0.0.1 &)
           for i in $(seq 60); do curl -s -o /dev/null http://127.0.0.1:3100/ && break; sleep 1; done
           bash scripts/smoke-web.sh
-          ! grep -rlE "COINGECKO_API_KEY|PRIVY_APP_SECRET|SERVICE_TOKEN|KEYPAIR_JSON|pro-api.coingecko.com" web/.next/static
+          node scripts/browser.mjs
+          ! grep -rlE "COINGECKO_API_KEY|PRIVY_APP_SECRET|PRIVY_AUTHORIZATION_KEY|ANTHROPIC_API_KEY|JUPITER_API_KEY|CLOUDFLARE_AI_TOKEN|SERVICE_TOKEN|KEYPAIR_JSON|pro-api.coingecko.com" web/.next/static

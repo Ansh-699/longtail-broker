@@ -61,13 +61,19 @@ async function read(path: string, search: string, env: Env, deps: Deps): Promise
  */
 async function display(key: string, build: () => Promise<unknown>, deps: Deps): Promise<Response> {
   const headers = { "cache-control": `public, max-age=${DISPLAY_TTL_MS / 1000}` };
+  const now = deps.now();
+  for (const [id, entry] of deps.cache) {
+    if (now - entry.at < DISPLAY_TTL_MS) break;
+    deps.cache.delete(id);
+  }
   const cached = deps.cache.get(key);
-  if (cached && deps.now() - cached.at < DISPLAY_TTL_MS) return new Response(cached.body, { headers: { "content-type": "application/json", ...headers } });
-  deps.cache.delete(key);
+  if (cached) return new Response(cached.body, { headers: { "content-type": "application/json", "cache-control": `public, max-age=${Math.floor((cached.at + DISPLAY_TTL_MS - now) / 1000)}` } });
   const shaped = await build();
   if (shaped instanceof Response) return shaped;
   if (shaped === null) return refuse(404, "no pool of this token has liquidity on both sides");
   const body = JSON.stringify(shaped);
+  // Updating a concurrently filled key must keep the map ordered by insertion time.
+  deps.cache.delete(key);
   deps.cache.set(key, { at: deps.now(), body });
   return new Response(body, { headers: { "content-type": "application/json", ...headers } });
 }

@@ -1,17 +1,22 @@
 "use client";
 
+import { useState } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { address, isAddress } from "@solana/kit";
 import { PX_SCALE } from "../../../../../clients/broker/src/index.ts";
+import { usePractice } from "../../../../features/use-practice.ts";
+import { PRACTICE } from "../../../../features/rehearsal.ts";
+import { fillsCsv, reconcile } from "../../../../features/execution.ts";
 import { CONFIG } from "../../../../features/chain.ts";
-import { decisionTitle, explorerTx, formatPx, formatUnits, formatUsdc, marketLine, reportFigures, type Report } from "../../../../features/model.ts";
+import { decisionTitle, explorerTx, formatPx, formatUnits, formatUsdc, marketLine, reportFigures, type Decision, type Report } from "../../../../features/model.ts";
 import { useChart, useDecisions, useMandate, useReport, useToken } from "../../../../features/use-broker.ts";
 import { Attribution } from "../../../attribution.tsx";
 
 /** The report: the price achieved against the estimate of dumping it all at once, and every decision behind it. */
 export default function ReportPage() {
   const { id } = useParams<{ id: string }>();
+  if (PRACTICE && id === "practice") return <PracticeReport />;
   if (!isAddress(id)) return <p className="error">That is not a mandate address.</p>;
   return <ReportView id={id} />;
 }
@@ -25,16 +30,25 @@ function FillsChart({ report, decimals, line }: { report: Report; decimals: numb
   const [low, high] = [Math.min(...levels) * 0.98, Math.max(...levels) * 1.02];
   const times = [...fills.map((f) => f.ts), ...market.map(([time]) => time)];
   const [first, last] = [Math.min(...times), Math.max(...times)];
-  const x = (ts: number) => 40 + (last === first ? 260 : ((ts - first) / (last - first)) * 520);
+  const x = (ts: number) => 65 + (last === first ? 255 : ((ts - first) / (last - first)) * 510);
   const y = (px: number) => 170 - ((px - low) / (high - low || 1)) * 150;
   return (
     <svg viewBox="0 0 600 200" role="img" aria-label="Price of each sale over time, against the market and the dump estimate" style={{ width: "100%" }}>
-      <line x1="40" y1="170" x2="580" y2="170" stroke="var(--line)" />
-      {market.length > 1 && <polyline points={market.map(([time, px]) => `${x(time)},${y(px)}`).join(" ")} fill="none" stroke="var(--muted)" strokeWidth="1.5" />}
+      {[low, (low + high) / 2, high].map((level, i) => (
+        <g key={i}>
+          <line x1="65" x2="580" y1={y(level)} y2={y(level)} stroke="var(--line)" />
+          <text x="60" y={y(level) + 4} textAnchor="end" fontSize="10" fill="var(--muted)">{formatPx(BigInt(Math.round(level)), decimals, 2)}</text>
+        </g>
+      ))}
+      {[first, last].map((ts, i) => (
+        <text key={i} x={i ? 580 : 65} y={190} textAnchor={i ? "end" : "start"} fontSize="11" fill="var(--muted)">{new Date(ts * 1000).toLocaleString()}</text>
+      ))}
+      <line x1="65" y1="170" x2="580" y2="170" stroke="var(--line)" />
+      {market.length > 1 && <polyline points={market.map(([time, px]) => `${x(time)},${y(px)}`).join(" ")} fill="none" stroke="var(--curve)" strokeWidth="2" />}
       {report.dump_px !== null && (
         <>
-          <line x1="40" x2="580" y1={y(Number(report.dump_px))} y2={y(Number(report.dump_px))} stroke="var(--bad)" strokeDasharray="4 4" />
-          <text x="44" y={y(Number(report.dump_px)) - 4} fontSize="11" fill="var(--bad)">dump estimate {formatPx(BigInt(report.dump_px), decimals)}</text>
+          <line x1="65" x2="580" y1={y(Number(report.dump_px))} y2={y(Number(report.dump_px))} stroke="var(--bad)" strokeDasharray="4 4" />
+          <text x="68" y={y(Number(report.dump_px)) - 4} fontSize="11" fill="var(--bad)">Immediate sale</text>
         </>
       )}
       {fills.map((f) => (
@@ -47,61 +61,115 @@ function FillsChart({ report, decimals, line }: { report: Report; decimals: numb
 }
 
 function ReportView({ id }: { id: string }) {
-  const { data: view } = useMandate(address(id));
+  const { data: view, error: chainError } = useMandate(address(id));
   const { data: report, error } = useReport(id);
-  const { data: decisions } = useDecisions(id);
-  const { data: token } = useToken(view?.mandate.mint ?? null);
+  const { data: decisions, error: decisionError } = useDecisions(id);
+  const { data: token, error: tokenError } = useToken(view?.mandate.mint ?? null);
   const { data: chart } = useChart(view?.mandate.mint ?? null);
   const decimals = token?.decimals ?? null;
 
+  if ((!view && chainError) || (decimals === null && tokenError)) return <p className="error">{chainError ?? tokenError}</p>;
   if (error && !report) return <p className="error">{error}</p>;
   if (!report || decimals === null) return <p className="muted">Building the report…</p>;
+  if (!view) return null;
+  const checked = reconcile(report, view.mandate);
+  if (checked === "invalid" || checked === "pending") return <>
+    <h1>Report pending</h1>
+    <p role="status">The agent’s figures and the vault balances don’t agree yet. Checking again in 15 seconds.</p>
+    <Link href={`/m/${id}`}>Back to the mandate</Link>
+  </>;
+  return <>
+    {(error || chainError || decisionError) && <p className="error">Some updates failed. Showing the latest available records.</p>}
+    <Execution id={id} report={report} decisions={decisions ?? []} decimals={decimals} symbol={token?.symbol}
+      line={chart?.points ?? []} partial={checked === "partial"} />
+  </>;
+}
+
+function PracticeReport() {
+  const { plan, state } = usePractice();
+  if (plan === undefined) return <p>Loading your simulation…</p>;
+  if (!state) return <p>This tab has no simulation. <Link href="/new">Start one</Link></p>;
+  return <Execution id="practice" report={state.report} decisions={state.decisions} decimals={9} symbol="FIXT" line={state.line} />;
+}
+
+function Execution({ id, report, decisions, decimals, symbol, line, partial }: {
+  id: string; report: Report; decisions: Decision[]; decimals: number; symbol?: string | null;
+  line: [number, number][]; partial?: boolean;
+}) {
+  const [filter, setFilter] = useState("all");
+  const shown = decisions.filter(d => filter === "all" || d.kind === filter);
   const figures = reportFigures(report, decimals);
+  const qty = (n: number | string) => formatUnits(BigInt(n), decimals, decimals);
+  function download() {
+    const content = fillsCsv(report.fills, decimals);
+    const url = URL.createObjectURL(new Blob([content], { type: "text/csv;charset=utf-8" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `broker-${PRACTICE ? "demo-" : ""}${id}-fills.csv`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
   return (
     <>
-      <div className="row">
-        <h1 className="grow">Report{token?.symbol ? `: ${token.symbol}` : ""}</h1>
+      <div className="row heading">
+        <h1 className="grow">{symbol} report</h1>
         <Link className="button" href={`/m/${id}`}>Back to the mandate</Link>
       </div>
-      <div className="card figures">
-        <div className="figure"><span className="muted">Achieved average price</span><strong>{figures.achieved}</strong></div>
-        <div className="figure"><span className="muted">Dump estimate at listing</span><strong>{figures.estimate}</strong></div>
-        <div className="figure"><span className="muted">Difference</span><strong className={figures.better === null ? "" : figures.better ? "good" : "bad"}>{figures.difference}</strong></div>
+      <div className="figures">
+        <div className="figure"><span>Average sale price</span><strong>{figures.achieved}</strong></div>
+        <div className="figure"><span>Immediate sale estimate</span><strong>{figures.estimate}</strong></div>
+        <div className="figure"><span>Difference</span><strong className={figures.better === null ? "" : figures.better ? "good" : "bad"}>{figures.difference}</strong></div>
       </div>
-      <Attribution />
-      <p>
-        {formatUnits(BigInt(report.qty_sold), decimals)} of {formatUnits(BigInt(report.qty_total), decimals)} tokens sold for {formatUsdc(BigInt(report.proceeds))}: {formatUnits(BigInt(report.sold_in_auction), decimals)} in the auction and {formatUnits(BigInt(report.sold_in_slices), decimals)} in slices.
-      </p>
+      <div className="columns report">
+        <section>
+          <h2>Execution prices</h2>
+          <div className="chart"><FillsChart report={report} decimals={decimals} line={line} /></div>
+          <div className="row legend">
+            <span>Auction</span><span>Slice</span><span>{id === "practice" ? "Simulated price" : "Market at 15-minute intervals"}</span>
+          </div>
+          {!PRACTICE && <Attribution />}
+        </section>
+        <aside>
+          <h2>Sale breakdown</h2>
+          <dl className="terms">
+            <div><dt>Sold</dt><dd>{qty(report.qty_sold)} of {qty(report.qty_total)}</dd></div>
+            <div><dt>At auction</dt><dd>{qty(report.sold_in_auction)}</dd></div>
+            <div><dt>In slices</dt><dd>{qty(report.sold_in_slices)}</dd></div>
+            <div><dt>USDC received</dt><dd>{formatUsdc(BigInt(report.proceeds))}</dd></div>
+          </dl>
+          {partial && <p className="risk">Some fills are missing from the log. The totals above include every sale recorded by the program.</p>}
+          <button className="wide" onClick={download} disabled={!report.fills.length}>Download {report.fills.length} logged {report.fills.length === 1 ? "fill" : "fills"} (CSV)</button>
+        </aside>
+      </div>
       <p className="muted">{report.note}</p>
-      {report.dump_px === null && <p className="muted">The dump estimate is derived from market data and is kept for 24 hours after the listing. Past that, or before a listing, it is not shown.</p>}
+      {report.dump_px === null && <p className="muted">Immediate sale estimates are available for 24 hours after listing.</p>}
 
-      <h2>Sales</h2>
-      <div className="card">
-        <FillsChart report={report} decimals={decimals} line={chart?.points ?? []} />
-        <p className="muted">Large dots: the auction. Small dots: slices. Grey line: the market, 15-minute closes of the token's deepest pool over the last day.</p>
-        <Attribution />
+      <div className="row section-title">
+        <h2 className="grow">Agent decisions</h2>
+        <select aria-label="Filter decisions" value={filter} onChange={e => setFilter(e.target.value)}>
+          <option value="all">All decisions ({decisions.length})</option>
+          {[...new Set(decisions.map(d => d.kind))].map(k => <option key={k} value={k}>{decisionTitle(k)}</option>)}
+        </select>
       </div>
-
-      <h2>Every decision</h2>
-      <div className="card" style={{ overflowX: "auto" }}>
-        <table>
-          <thead>
-            <tr><th>When</th><th>Decision</th><th>Rule</th><th>Inputs</th><th>Outcome</th><th>Transaction</th></tr>
-          </thead>
-          <tbody>
-            {(decisions ?? []).map((d) => (
-              <tr key={d.id}>
-                <td>{new Date(d.ts * 1000).toLocaleString()}</td>
-                <td>{decisionTitle(d.kind)}</td>
-                <td>{d.rule}</td>
-                <td className="mono">{JSON.stringify(d.inputs)}</td>
-                <td className="mono">{JSON.stringify(d.output)}</td>
-                <td>{d.tx_sig ? <a href={explorerTx(d.tx_sig, CONFIG.cluster)}>{d.tx_sig.slice(0, 8)}…</a> : "–"}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
+      {shown.length ? <table>
+        <thead><tr><th>When</th><th>Decision</th><th>Rule and evidence</th>{!PRACTICE && <th>Transaction</th>}</tr></thead>
+        <tbody>
+          {shown.map((d) => (
+            <tr key={d.id}>
+              <td>{new Date(d.ts * 1000).toLocaleString()}</td>
+              <td><strong>{decisionTitle(d.kind)}</strong></td>
+              <td>{d.rule}
+                <details>
+                  <summary>Inputs and outcome</summary>
+                  <p>{d.text}</p>
+                  <pre className="mono">{JSON.stringify({ inputs: d.inputs, outcome: d.output }, null, 2)}</pre>
+                </details>
+              </td>
+              {!PRACTICE && <td>{d.tx_sig ? <a href={explorerTx(d.tx_sig, CONFIG.cluster)}>{d.tx_sig.slice(0, 8)}…</a> : "–"}</td>}
+            </tr>
+          ))}
+        </tbody>
+      </table> : <p className="muted">No decisions to display yet.</p>}
     </>
   );
 }

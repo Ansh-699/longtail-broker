@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { BidMode, Custody, MandateStatus } from "../../clients/broker/src/index.ts";
-import { biddingNote, countdown, decisionTitle, dumpNow, explorerTx, formatPx, formatUnits, formatUsdc, inputFromParsed, marketLine, minPxFromPrice, parseUnits, progress, readForm, reportFigures, statusChip, type Report } from "./model.ts";
+import { biddingNote, countdown, decisionTitle, dumpNow, explorerTx, formatPx, formatUnits, formatUsdc, inputFromParsed, marketLine, minPxFromPrice, parseUnits, progress, readForm, reportFigures, saleProgress, statusChip, type Report } from "./model.ts";
 
 const TOKEN = 1_000_000_000n;
 const USD = 1_000_000n;
@@ -17,7 +17,7 @@ describe("amounts", () => {
     expect(parseUnits("1.230", 2)).toBe(123n);
     expect(parseUnits("0.000000001", 9)).toBe(1n);
     expect(parseUnits("0.0000000001", 9)).toBeNull();
-    for (const bad of ["", ".", "-1", "1e9", "1.2.3", "12abc", "$5", "five", " "]) expect(parseUnits(bad, 9), bad).toBeNull();
+    for (const bad of ["", ".", "-1", "1e9", "1.2.3", "12abc", "0,5", "1,2,3", "_5", "$5", "five", " "]) expect(parseUnits(bad, 9), bad).toBeNull();
   });
 
   it("shows atoms the way people read them, cut not rounded", () => {
@@ -42,6 +42,8 @@ describe("amounts", () => {
     expect(formatPx(12_000n, 9)).toBe("$0.012");
     expect(formatPx(12_000_000n, 6)).toBe("$0.012");
     expect(formatPx(1_168_888n, 9)).toBe("$1.168888");
+    expect(formatPx(1n, 6)).toBe("$0.000000001");
+    expect(formatPx(1n, 0)).toBe("$0.000000000000001");
   });
 });
 
@@ -66,6 +68,7 @@ describe("the mandate form", () => {
     expect(problems({ deadlineHours: "soon" })).toEqual(["deadline"]);
     expect(problems({ maxSlice: "50001" })).toEqual(["maxSlice"]);
     expect(problems({ minGapSeconds: "1.5" })).toEqual(["minGap"]);
+    expect(problems({ minGapSeconds: "1e4", deadlineHours: "0x10" })).toEqual(["deadline", "minGap"]);
     expect(problems({ quantity: "", minPrice: "", deadlineHours: "" })).toEqual(["quantity", "minPrice", "deadline"]);
     expect(readForm({ ...input, deadlineHours: "720" }, 9, NOW)).toHaveProperty("values");
   });
@@ -103,6 +106,15 @@ describe("the mandate list", () => {
     expect(progress(1_000n * TOKEN, 450n * TOKEN, 900n * TOKEN)).toEqual({ auction: 45, slices: 0, remaining: 55 });
     expect(progress(0n, 0n, null)).toEqual({ auction: 0, slices: 0, remaining: 100 });
     expect(progress(10n, 99n, null)).toEqual({ auction: 100, slices: 0, remaining: 0 });
+  });
+
+  it("never shows phantom remaining tokens or a split from a stale report", () => {
+    const mandate = { qtyTotal: 3n, qtySold: 3n };
+    const report = { qty_total: "3", qty_sold: "3", sold_in_auction: "1", sold_in_slices: "2" };
+    expect(saleProgress(mandate, report)).toEqual({ bar: { auction: 33.3, slices: 66.7, remaining: 0 }, sold: "Auction 33.3% · Slices 66.7%" });
+    for (const stale of [null, { ...report, qty_sold: "2" }, { ...report, sold_in_slices: "1" }, { ...report, sold_in_auction: "?" }]) {
+      expect(saleProgress(mandate, stale).sold).toBe("100% sold");
+    }
   });
 
   it("counts down to a deadline", () => {

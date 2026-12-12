@@ -141,6 +141,7 @@ dependencies = [
  "broker",
  "feed-kit",
  "reqwest",
+ "ring",
  "rollup-kit",
  "rusqlite",
  "serde",

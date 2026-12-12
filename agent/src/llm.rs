@@ -1,5 +1,4 @@
-//! The language model: one small trait, a Cloudflare Workers AI
-//! implementation and a deterministic fake.
+//! Claude Messages and Cloudflare Workers AI, behind the same validation rules.
 //!
 //! The model does three things and decides nothing. It turns the owner's
 //! sentence into a form, which [`validate`] checks and the owner confirms;
@@ -10,7 +9,7 @@
 
 use std::future::Future;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, Result};
 use broker::state::{MAX_MANDATE_SECONDS, PX_SCALE};
 use feed_kit::solana::{b58, pubkey, Pubkey};
 use serde::{Deserialize, Serialize};
@@ -23,38 +22,72 @@ pub trait Model: Send + Sync {
     fn complete(&self, system: &str, user: &str) -> impl Future<Output = Result<String>> + Send;
 }
 
-/// Cloudflare Workers AI over REST. `CLOUDFLARE_ACCOUNT_ID`,
-/// `CLOUDFLARE_AI_TOKEN`, and the model id in `BROKER_MODEL`.
-pub struct WorkersAi {
+/// REST configuration shared by the API and the seller loop.
+enum Provider {
+    Claude(String),
+    Cloudflare(String),
+}
+
+pub struct LanguageModel {
     http: reqwest::Client,
-    url: String,
+    provider: Provider,
     token: String,
 }
 
 pub const DEFAULT_MODEL: &str = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
 
-impl WorkersAi {
-    pub fn new(account_id: &str, token: &str, model: &str) -> Result<Self> {
-        if account_id.is_empty() || token.is_empty() {
-            bail!("the Workers AI account id and token must not be empty");
+impl LanguageModel {
+    fn new(provider: Provider, token: &str) -> Result<Self> {
+        if token.is_empty() {
+            bail!("the language model token must not be empty");
         }
         Ok(Self {
             http: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(30))
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(std::time::Duration::from_secs(15))
                 .build()?,
-            url: format!("https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{model}"),
+            provider,
             token: token.to_string(),
         })
     }
 
-    /// `None` when the account id or the token is not set: the agent then
-    /// runs on its rule-written reasons and refuses to parse sentences.
     pub fn from_env() -> Option<Result<Self>> {
         let var = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+        if let Some(token) = var("ANTHROPIC_API_KEY") {
+            let model = var("BROKER_MODEL").unwrap_or_else(|| "claude-haiku-5-5".to_string());
+            return Some(Self::new(Provider::Claude(model), &token));
+        }
         let (account, token) = (var("CLOUDFLARE_ACCOUNT_ID")?, var("CLOUDFLARE_AI_TOKEN")?);
         let model = var("BROKER_MODEL").unwrap_or_else(|| DEFAULT_MODEL.to_string());
-        Some(Self::new(&account, &token, &model))
+        let url = format!("https://api.cloudflare.com/client/v4/accounts/{account}/ai/run/{model}");
+        Some(Self::new(Provider::Cloudflare(url), &token))
     }
+
+    fn request(&self, system: &str, user: &str) -> reqwest::RequestBuilder {
+        let instruction = json!({"role": "user", "content": user});
+        match &self.provider {
+            Provider::Claude(model) => self.http.post("https://api.anthropic.com/v1/messages")
+                .header("x-api-key", &self.token)
+                .header("anthropic-version", "2023-06-01")
+                .json(&json!({"model": model, "system": system, "messages": [instruction], "max_tokens": 1024})),
+            Provider::Cloudflare(url) => self.http.post(url).bearer_auth(&self.token)
+                .json(&json!({"messages": [{"role":"system","content":system}, instruction], "max_tokens":400, "temperature":0})),
+        }
+    }
+}
+
+fn claude_text(body: &Value) -> Result<String> {
+    if body["stop_reason"] != "end_turn" {
+        bail!("Claude did not complete its answer");
+    }
+    let text = body["content"].as_array().into_iter().flatten()
+        .filter(|block| block["type"] == "text")
+        .filter_map(|block| block["text"].as_str())
+        .collect::<String>();
+    if text.trim().is_empty() {
+        bail!("Claude sent no text");
+    }
+    Ok(text)
 }
 
 /// The text of a Workers AI answer: `{"result": {"response": "..."},
@@ -70,32 +103,16 @@ pub fn workers_ai_text(body: &Value) -> Result<String> {
         .ok_or_else(|| anyhow!("Workers AI sent no text"))
 }
 
-impl Model for WorkersAi {
+impl Model for LanguageModel {
     async fn complete(&self, system: &str, user: &str) -> Result<String> {
-        let body = json!({
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
-            "max_tokens": 400,
-            "temperature": 0,
-        });
-        // Errors carry the status only: never the URL (the account id) or
-        // the token.
-        let response = self
-            .http
-            .post(&self.url)
-            .bearer_auth(&self.token)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|error| anyhow!("Workers AI request failed: {}", error.without_url()))?;
-        let status = response.status();
-        let body: Value = response
-            .json()
-            .await
-            .map_err(|_| anyhow!("Workers AI answered {status} without JSON"))?;
-        workers_ai_text(&body).with_context(|| format!("Workers AI answered {status}"))
+        let response = self.request(system, user).send().await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|error| anyhow!("model request failed: {}", error.without_url()))?;
+        let body: Value = response.json().await.map_err(|_| anyhow!("model answered without JSON"))?;
+        match &self.provider {
+            Provider::Claude(_) => claude_text(&body),
+            Provider::Cloudflare(_) => workers_ai_text(&body),
+        }
     }
 }
 
@@ -172,8 +189,14 @@ pub const DEFAULT_MIN_GAP: u32 = 60;
 /// `None` for anything else: a sign, an exponent, more fractional digits
 /// than `decimals` (nothing is rounded away silently), or too large.
 pub fn scaled(text: &str, decimals: u32) -> Option<u128> {
-    let text: String = text.trim().chars().filter(|c| *c != ',' && *c != '_').collect();
-    let (whole, fraction) = text.split_once('.').unwrap_or((&text, ""));
+    let text = text.trim();
+    let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+    if let Some((first, groups)) = whole.split_once(',') {
+        if !(1..=3).contains(&first.len()) || groups.split(',').any(|group| group.len() != 3) {
+            return None;
+        }
+    }
+    let whole = whole.replace(',', "");
     if whole.is_empty() && fraction.is_empty() {
         return None;
     }
@@ -386,10 +409,11 @@ pub fn numbers_in(text: &str) -> Vec<String> {
 }
 
 fn same_number(a: &str, b: &str) -> bool {
-    match (a.parse::<f64>(), b.parse::<f64>()) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
+    fn normalized(text: &str) -> (&str, &str) {
+        let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+        (whole.trim_start_matches('0'), fraction.trim_end_matches('0'))
     }
+    normalized(a) == normalized(b)
 }
 
 /// True when every number in `text` also appears in one of `sources`: the
@@ -473,7 +497,7 @@ mod tests {
         assert_eq!(scaled("0.000000001", 9), Some(1));
         // One digit finer than the token has: refused, not rounded.
         assert_eq!(scaled("0.0000000001", 9), None);
-        for bad in ["", ".", "-1", "1e9", "1.2.3", "12abc", "$5", "five", " "] {
+        for bad in ["", ".", "-1", "1e9", "1.2.3", "12abc", "0,5", "1,2,3", "_5", "$5", "five", " "] {
             assert_eq!(scaled(bad, 9), None, "{bad:?}");
         }
         assert_eq!(scaled("340282366920938463463374607431768211456", 0), None);
@@ -635,6 +659,7 @@ mod tests {
         assert_eq!(numbers_in("Sold 1,250.50 tokens in 5 minutes."), ["1250.50", "5"]);
         assert_eq!(numbers_in("at 0.80, then 49.75 bps; 10%"), ["0.80", "49.75", "10"]);
         assert_eq!(numbers_in("no figures"), Vec::<String>::new());
+        assert!(!grounded("9,007,199,254,740,993", &["9007199254740992"]));
         assert_eq!(numbers_in("v2 of 3"), ["2", "3"]);
         assert_eq!(numbers_in("7"), ["7"]);
     }
@@ -665,7 +690,7 @@ mod tests {
         assert_eq!(reason(Some(&fixed(&"word ".repeat(200))), rule, &facts).await, plain);
         let down = Fake(|_: &str, _: &str| Err(anyhow!("down")));
         assert_eq!(reason(Some(&down), rule, &facts).await, plain);
-        assert_eq!(reason(None::<&WorkersAi>, rule, &facts).await, plain);
+        assert_eq!(reason(None::<&LanguageModel>, rule, &facts).await, plain);
         assert_eq!(plain_reason("Wait", &[]), "Wait.");
     }
 
@@ -678,7 +703,22 @@ mod tests {
         let refused = json!({"result": null, "success": false, "errors": [{"code": 10000, "message": "Authentication error"}]});
         assert!(workers_ai_text(&refused).unwrap_err().to_string().contains("Authentication error"));
         assert!(workers_ai_text(&json!({"result": {}})).is_err());
-        assert!(WorkersAi::new("", "token", DEFAULT_MODEL).is_err());
-        assert!(WorkersAi::new("account", "", DEFAULT_MODEL).is_err());
+        assert!(LanguageModel::new(Provider::Cloudflare("account".into()), "").is_err());
+    }
+
+    #[test]
+    fn claude_receives_only_the_prompt_and_must_finish_its_reply() {
+        let model = LanguageModel::new(Provider::Claude("claude-test".into()), "test-token").unwrap();
+        let req = model.request("rules", "sell").build().unwrap();
+        assert_eq!(req.url().as_str(), "https://api.anthropic.com/v1/messages");
+        assert_eq!(req.headers()["x-api-key"], "test-token");
+        assert_eq!(req.headers()["anthropic-version"], "2023-06-01");
+        let body: Value = serde_json::from_slice(req.body().unwrap().as_bytes().unwrap()).unwrap();
+        assert_eq!(body, json!({"model":"claude-test","system":"rules","messages":[{"role":"user","content":"sell"}],"max_tokens":1024}));
+        let mut answer = json!({"stop_reason":"end_turn","content":[{"type":"thinking","thinking":"ignored"},{"type":"text","text":"15"}]});
+        assert_eq!(claude_text(&answer).unwrap(), "15");
+        answer["stop_reason"] = json!("max_tokens");
+        assert!(claude_text(&answer).is_err());
+        assert!(claude_text(&json!({"stop_reason":"end_turn","content":[]})).is_err());
     }
 }

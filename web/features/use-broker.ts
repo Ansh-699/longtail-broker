@@ -65,12 +65,15 @@ export interface ActionState {
 /** Runs one transaction at a time and keeps what happened to the last one. */
 export function useAction(wallet: SigningWallet, afterwards?: () => void) {
   const [state, setState] = useState<ActionState>({ busy: false, error: null, signature: null });
+  const sending = useRef(false);
   const run = useCallback(
     async (build: () => Promise<Instruction[]> | Instruction[]): Promise<string | null> => {
+      if (sending.current) return null;
       if (!wallet.address) {
         setState({ busy: false, error: "Log in first: the wallet is not ready to sign.", signature: null });
         return null;
       }
+      sending.current = true;
       setState({ busy: true, error: null, signature: null });
       try {
         const { signature } = await send(wallet, await build());
@@ -80,6 +83,7 @@ export function useAction(wallet: SigningWallet, afterwards?: () => void) {
         setState({ busy: false, error: e instanceof Error ? e.message : String(e), signature: (e as { signature?: string }).signature ?? null });
         return null;
       } finally {
+        sending.current = false;
         afterwards?.();
       }
     },

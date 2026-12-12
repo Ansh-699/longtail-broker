@@ -8,8 +8,10 @@ const USDC_DECIMALS = 6;
 
 /** A plain decimal (`"1,250.5"`) as atoms; `null` for anything else, or finer than `decimals`. Nothing is rounded away. */
 export function parseUnits(text: string, decimals: number): bigint | null {
-  const clean = text.trim().replace(/[,_]/g, "");
-  if (!/^(\d+\.?\d*|\.\d+)$/.test(clean)) return null;
+  const raw = text.trim();
+  if (raw.length > 80 || !/^(?:\d+|\d{1,3}(?:,\d{3})+)?(?:\.\d*)?$/.test(raw)) return null;
+  const clean = raw.replace(/,/g, "");
+  if (!clean || clean === ".") return null;
   const [whole, fraction = ""] = clean.split(".");
   const trimmed = fraction.replace(/0+$/, "");
   if (trimmed.length > decimals) return null;
@@ -43,8 +45,9 @@ export function minPxFromPrice(price: string, decimals: number): bigint | null {
 /** A program price as dollars per whole token, to `show` digits. */
 export function formatPx(px: bigint, decimals: number, show = 6): string {
   // px is USDC atoms per 1e9 token atoms; a whole token is 10^decimals atoms.
-  const micro = (px * 10n ** BigInt(decimals) * 10n ** BigInt(12 - USDC_DECIMALS)) / PX_SCALE;
-  return `$${formatUnits(micro, 12, show)}`;
+  const atoms = px * 10n ** BigInt(decimals);
+  const text = formatUnits(atoms, 15, show);
+  return `$${text === "0" && atoms > 0n ? formatUnits(atoms, 15, 15) : text}`;
 }
 
 export interface FormInput {
@@ -79,7 +82,7 @@ export function readForm(input: FormInput, decimals: number, nowSeconds: number)
   if (minPx === null) problems.push("minPrice");
   const hours = Number(input.deadlineHours);
   const seconds = Math.floor(hours * 3600);
-  if (input.deadlineHours.trim() === "" || !Number.isFinite(hours) || seconds <= MIN_SECONDS || seconds > MAX_SECONDS) problems.push("deadline");
+  if (parseUnits(input.deadlineHours, 12) === null || !Number.isFinite(hours) || seconds <= MIN_SECONDS || seconds > MAX_SECONDS) problems.push("deadline");
   // Judged against the quantity only when there is one: a bad quantity is one problem, not two.
   let maxSliceQty: bigint | null = 0n;
   if (qtyTotal !== null) {
@@ -87,7 +90,7 @@ export function readForm(input: FormInput, decimals: number, nowSeconds: number)
     if (maxSliceQty === null || maxSliceQty > qtyTotal) problems.push("maxSlice");
   }
   const minGap = input.minGapSeconds.trim() === "" ? 60 : Number(input.minGapSeconds);
-  if (!Number.isInteger(minGap) || minGap < 0 || minGap > 0xffff_ffff) problems.push("minGap");
+  if (!/^\d*$/.test(input.minGapSeconds.trim()) || !Number.isInteger(minGap) || minGap < 0 || minGap > 0xffff_ffff) problems.push("minGap");
   if (problems.length || qtyTotal === null || minPx === null || maxSliceQty === null) return { problems };
   return { values: { qtyTotal, minPx, maxSliceQty, minGap, expiry: BigInt(nowSeconds + seconds) } };
 }
@@ -137,8 +140,19 @@ export function progress(qtyTotal: bigint, qtySold: bigint, soldInAuction: bigin
   const sold = qtySold > qtyTotal ? qtyTotal : qtySold;
   const auction = soldInAuction === null || soldInAuction > sold ? sold : soldInAuction;
   const tenths = (part: bigint) => Number((part * 1000n) / qtyTotal) / 10;
-  const [a, s] = [tenths(auction), tenths(sold - auction)];
-  return { auction: a, slices: s, remaining: Math.round((100 - a - s) * 10) / 10 };
+  const [a, total] = [tenths(auction), tenths(sold)];
+  return { auction: a, slices: Math.round((total - a) * 10) / 10, remaining: Math.round((100 - total) * 10) / 10 };
+}
+
+/** Use the report breakdown only while its totals agree with Solana. */
+export function saleProgress(mandate: Pick<Mandate, "qtyTotal" | "qtySold">, report: Pick<Report, "qty_total" | "qty_sold" | "sold_in_auction" | "sold_in_slices"> | null) {
+  const atoms = (n: number | string) => typeof n === "number" ? Number.isSafeInteger(n) && n >= 0 : /^\d{1,20}$/.test(n);
+  const valid = report && [report.qty_total, report.qty_sold, report.sold_in_auction, report.sold_in_slices].every(atoms)
+    && BigInt(report.qty_total) === mandate.qtyTotal && BigInt(report.qty_sold) === mandate.qtySold
+    && BigInt(report.sold_in_auction) + BigInt(report.sold_in_slices) === mandate.qtySold;
+  const bar = progress(mandate.qtyTotal, mandate.qtySold, valid ? BigInt(report.sold_in_auction) : null);
+  const sold = valid ? `Auction ${bar.auction}% · Slices ${bar.slices}%` : `${bar.auction}% sold`;
+  return { bar, sold };
 }
 
 /** `4m 12s`, `2h 05m`, `3d 4h`; `now` once it has passed. */

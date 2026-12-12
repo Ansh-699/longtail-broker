@@ -1,0 +1,40 @@
+import { dumpNow, formatPx, formatUnits, formatUsdc, type Depth } from "../features/model.ts";
+
+/** One sale at the marked size, on the same reserves as the mandate form. */
+export function DepthChart({ depth, qty, decimals }: { depth: Depth; qty: bigint; decimals: number }) {
+  const sale = dumpNow(depth, qty);
+  if (!sale) return <p>Enter a quantity to see the effect on price.</p>;
+  const mid = BigInt(depth.midPx);
+  // Use a fixed horizontal scale until the sale exceeds half the pool.
+  const extent = [qty * 5n / 4n, BigInt(depth.rToken) / 2n, 1n].reduce((a, b) => a > b ? a : b);
+  const width = 430;
+  // Each point is the average execution price, including fees, for the
+  // entire quantity at x. Zero marks the pre-trade mid.
+  const coord = (q: bigint) => {
+    const px = q ? dumpNow(depth, q)?.px ?? 0n : mid;
+    const x = 8 + Number(q) * width / Number(extent);
+    const y = 15 + Math.min(1, Math.max(0, 1 - Number(px) / Number(mid))) * 104;
+    return { x, y, point: `${x.toFixed(2)},${y.toFixed(2)}` };
+  };
+  const { x, y } = coord(qty);
+  const curve = Array.from({ length: 101 }, (_, i) => coord(extent * BigInt(i) / 100n).point);
+  const qtyLabel = formatUnits(qty, decimals, decimals);
+  return (
+    <div className="depth">
+      <div className="row">
+        <span className="grow">Immediate sale estimate</span>
+        <span className="loss">{(sale.belowMidBps / 100).toFixed(2)}% below mid</span>
+      </div>
+      <strong className="big">{formatUsdc(sale.usdc)}</strong>
+      <div className="row chart-caption"><span className="grow">{formatPx(sale.px, decimals)} per token</span><span>Mid {formatPx(mid, decimals)}</span></div>
+      <svg className="curve" viewBox="0 0 446 130" role="img" aria-label={`Selling ${qtyLabel} tokens into the pool would average ${formatPx(sale.px, decimals)} each`}>
+        {[15, 50, 85, 120].map((level) => <path key={level} stroke="currentColor" opacity=".17" d={`M8 ${level}h430`} />)}
+        <path fill="currentColor" opacity=".11" d={`M${curve.join(" L")} L438 120 H8 Z`} />
+        <path fill="none" stroke="currentColor" strokeWidth="2.5" d={`M${curve.join(" L")}`} />
+        <path stroke="currentColor" strokeDasharray="4 3" d={`M${x} 9V120`} />
+        <circle cx={x} cy={y} r="6" fill="var(--lime)" stroke="var(--navy)" strokeWidth="2" />
+      </svg>
+      <div className="row chart-caption"><span className="grow">0</span><span>Sale size in tokens</span><span className="grow right">{formatUnits(extent, decimals, 2)}</span></div>
+    </div>
+  );
+}

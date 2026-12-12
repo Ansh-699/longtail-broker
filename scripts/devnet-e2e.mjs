@@ -26,7 +26,7 @@
 // without it the slices are skipped.
 import { address, generateKeyPairSigner, lamports } from "@solana/kit";
 import { ATA_PROGRAM_ID, Data, SYSTEM_PROGRAM_ID, TOKEN_PROGRAM_ID, ZERO_ADDRESS, ataPda, instruction, newNonce, pda, r, rs, w, ws } from "rollup-kit-web";
-import { accountBytes, banner, loadSigner, options, rpcFor, send } from "rollup-kit-web/scripts";
+import { accountBytes, banner, devnetOnly, loadSigner, options, rpcFor, send } from "rollup-kit-web/scripts";
 import * as broker from "../clients/broker/src/index.ts";
 
 const TOKEN = 1_000_000_000n;
@@ -35,12 +35,13 @@ const REVEAL_SECONDS = 15;
 const AUCTION_SECONDS = 25;
 
 const o = options({ program: process.env.BROKER_PROGRAM_ID, swap: "" });
-const local = /127\.0\.0\.1|localhost/.test(o.l1);
+const local = ["127.0.0.1", "localhost", "[::1]"].includes(new URL(o.l1).hostname);
 banner(o, "Broker end to end: local mode, commit and reveal");
 if (!o.program) throw new Error("--program <broker program id> (or BROKER_PROGRAM_ID)");
 const program = address(o.program);
 const swap = o.swap ? address(o.swap) : null;
 const rpc = rpcFor(o.l1);
+if (!local) await devnetOnly(o, rpc);
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const results = [];

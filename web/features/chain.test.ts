@@ -3,7 +3,7 @@ import { AccountRole, address, type AccountMeta, type Instruction } from "@solan
 import { ATA_PROGRAM_ID, SYSTEM_PROGRAM_ID, TOKEN_PROGRAM_ID, ataPda } from "rollup-kit-web";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { decodeMandate } from "../../clients/broker/src/index.ts";
+import { BidMode, decodeConfig, decodeMandate } from "../../clients/broker/src/index.ts";
 
 // The instructions the program accepted in LiteSVM (`programs/broker/tests/abi_fixtures.rs`).
 const fixture = JSON.parse(readFileSync(new URL("../../clients/broker/fixtures/broker.json", import.meta.url), "utf8"));
@@ -32,15 +32,50 @@ async function tokenAccountFor(payer: string, owner: string, mint: string) {
 describe("what the owner signs", () => {
   const { owner, mint, usdcMint } = create.args;
 
+  it("refuses unsafe or unexpected custody before signing and preserves the explicit test path", () => {
+    const config = decodeConfig(Buffer.from(fixture.samples.config.hex, "hex"));
+    const local = { ...config, validator: SYSTEM_PROGRAM_ID, bidMode: BidMode.CommitReveal, revealSecs: 120 };
+    expect(() => chain.checkFunding(null, 900)).toThrow("mismatch");
+    expect(() => chain.checkFunding({ ...local, usdcMint: config.admin }, 900)).toThrow("mismatch");
+    expect(() => chain.checkFunding({ ...local, pause: 1 }, 900)).toThrow("paused");
+    expect(() => chain.checkFunding({ ...local, bidMode: BidMode.Direct }, 900)).toThrow("commit and reveal");
+    expect(() => chain.checkFunding(local, 420)).toThrow("deadline");
+    expect(() => chain.checkFunding(local, 421)).not.toThrow();
+    expect(() => chain.checkFunding(config, 900, "")).toThrow("freeze");
+    expect(() => chain.checkFunding(config, 900, config.admin)).toThrow("freeze");
+    expect(() => chain.checkFunding(config, 900, config.validator)).not.toThrow();
+    const cluster = chain.CONFIG.cluster;
+    try {
+      chain.CONFIG.cluster = "mainnet";
+      expect(() => chain.checkFunding(config, 900, config.validator)).toThrow("freeze");
+    } finally { chain.CONFIG.cluster = cluster; }
+  });
+
   it("creates a mandate with the instruction the program accepted, after making sure the owner can be paid", async () => {
-    const instructions = await chain.createMandateInstructions(address(owner), BigInt(create.args.id), {
+    vi.setSystemTime(new Date((Number(create.args.expiry) - 3600) * 1000));
+    const config = Buffer.from(fixture.samples.config.hex, "hex");
+    config.fill(0, 80, 112);
+    config[11] = BidMode.CommitReveal;
+    config.writeUInt32LE(60, 12);
+    const account = Buffer.alloc(82);
+    account.set([9, 1], 44);
+    vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
+      const { id } = JSON.parse(String(init.body));
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id, result: { context: { slot: 1 }, value: [{ owner: fixture.programId, lamports: 1, data: [config.toString("base64"), "base64"] }, { owner: TOKEN_PROGRAM_ID, lamports: 1, data: [account.toString("base64"), "base64"] }].reverse() } }));
+    });
+    const form = {
       mint: address(mint),
       qtyTotal: BigInt(create.args.qtyTotal),
       minPx: BigInt(create.args.minPx),
       maxSliceQty: BigInt(create.args.maxSliceQty),
       minGap: create.args.minGap,
       expiry: BigInt(create.args.expiry),
-    });
+    };
+    const build = (decimals: number) => chain.createMandateInstructions(address(owner), BigInt(create.args.id), form, decimals);
+    await expect(build(6)).rejects.toThrow("disagree");
+    const instructions = await build(9);
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
     expect(instructions).toHaveLength(2);
     expect(instructions[0].programAddress).toBe(ATA_PROGRAM_ID);
     expect(plain(instructions[0])).toEqual(await tokenAccountFor(owner, owner, usdcMint));
@@ -76,7 +111,7 @@ describe("what the pages ask the Worker", () => {
   const answer = (body: unknown, status = 200) => vi.fn(async (_url: string, _init?: RequestInit) => new Response(JSON.stringify(body), { status }));
 
   it("reads the token, its depth, the decisions and the report from their routes", async () => {
-    const fetched = answer({ decisions: [{ id: 1 }], report: { qty_sold: "5" }, symbol: "THIN", rToken: "1" });
+    const fetched = answer({ decisions: [{ id: 1 }], report: { qty_sold: "5" }, mint: "Mint1", decimals: 9, symbol: "THIN", rToken: "1", rUsdc: "2", midPx: "3", feeBps: 30 });
     vi.stubGlobal("fetch", fetched);
     expect((await chain.fetchToken("Mint1")).symbol).toBe("THIN");
     expect((await chain.fetchDepth("Mint1", 9)).rToken).toBe("1");
@@ -88,6 +123,20 @@ describe("what the pages ask the Worker", () => {
       "https://worker.example/v1/mandates/Mandate1/decisions",
       "https://worker.example/v1/mandates/Mandate1/report",
     ]);
+  });
+
+  it("rejects a partial or invalid pool before calculating a price", async () => {
+    for (const change of [{ midPx: "0" }, { feeBps: -1 }, { feeBps: 0.5 }, { rUsdc: "unknown" }, { rToken: "0" }]) {
+      vi.stubGlobal("fetch", answer({ rToken: "1", rUsdc: "2", midPx: "3", feeBps: 30, ...change }));
+      await expect(chain.fetchDepth("Mint1", 9)).rejects.toThrow("No reliable pool");
+    }
+  });
+
+  it("refuses mismatched mints and unsupported decimal counts before calculating amounts", async () => {
+    for (const token of [{ mint: "Mint2", decimals: 9 }, { mint: "Mint1", decimals: -1 }, { mint: "Mint1", decimals: 1e10 }, { mint: "Mint1", decimals: null }]) {
+      vi.stubGlobal("fetch", answer(token));
+      await expect(chain.fetchToken("Mint1")).rejects.toThrow("Token metadata");
+    }
   });
 
   it("sends a sentence with the person's access token and returns the form or what is missing", async () => {

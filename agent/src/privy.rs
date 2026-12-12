@@ -10,7 +10,12 @@
 
 use anyhow::{anyhow, bail, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
-use feed_kit::solana::{compile_message, pubkey, sign_transaction, Instruction, Keypair, Pubkey, COMPUTE_BUDGET_PROGRAM};
+use feed_kit::rpc::{door_login_with, Rpc};
+use feed_kit::solana::{b58, compile_message, pubkey, sign_transaction, Instruction, Keypair, Pubkey, COMPUTE_BUDGET_PROGRAM};
+use ring::{
+    rand::SystemRandom,
+    signature::{EcdsaKeyPair, UnparsedPublicKey, ECDSA_P256_SHA256_ASN1_SIGNING, ED25519},
+};
 use serde_json::{json, Value};
 
 /// True when every instruction targets the Broker program or the compute
@@ -57,34 +62,56 @@ pub struct Privy {
     http: reqwest::Client,
     app_id: String,
     app_secret: String,
-    wallet_id: String,
+    url: String,
+    authorization: Option<Box<EcdsaKeyPair>>,
     address: Pubkey,
 }
 
 impl Privy {
     pub fn new(app_id: &str, app_secret: &str, wallet_id: &str, address: Pubkey) -> Result<Self> {
-        if app_id.is_empty() || app_secret.is_empty() || wallet_id.is_empty() {
+        if app_id.is_empty() || app_secret.is_empty() || wallet_id.is_empty() || !wallet_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
             bail!("the Privy app id, app secret and wallet id must not be empty");
         }
         Ok(Self {
-            http: reqwest::Client::builder().timeout(std::time::Duration::from_secs(15)).build()?,
+            http: reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(std::time::Duration::from_secs(15)).build()?,
             app_id: app_id.into(),
             app_secret: app_secret.into(),
-            wallet_id: wallet_id.into(),
+            url: format!("https://api.privy.io/v1/wallets/{wallet_id}/rpc"),
+            authorization: None,
             address,
         })
     }
 
-    // ponytail: app-owned wallets only (basic auth). A wallet with an owner
-    // key also needs the `privy-authorization-signature` header, a P-256
-    // signature over the request; add it when the wallets get owners.
-    async fn sign(&self, unsigned: &[u8]) -> Result<Vec<u8>> {
-        let response = self
-            .http
-            .post(format!("https://api.privy.io/v1/wallets/{}/rpc", self.wallet_id))
+    /// PKCS#8 P-256 key from Privy's dashboard. No fallback to basic auth on a bad key.
+    pub fn with_authorization(mut self, secret: &str) -> Result<Self> {
+        let bytes = B64.decode(secret.strip_prefix("wallet-auth:").unwrap_or(secret))
+            .map_err(|_| anyhow!("invalid PRIVY_AUTHORIZATION_KEY encoding"))?;
+        self.authorization = Some(Box::new(
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &bytes, &SystemRandom::new())
+                .map_err(|_| anyhow!("invalid PRIVY_AUTHORIZATION_KEY, expected PKCS#8 P-256"))?,
+        ));
+        Ok(self)
+    }
+
+    async fn rpc(&self, body: Value) -> Result<Value> {
+        let mut request = self.http.post(&self.url)
             .basic_auth(&self.app_id, Some(&self.app_secret))
             .header("privy-app-id", &self.app_id)
-            .json(&json!({"method": "signTransaction", "params": {"transaction": B64.encode(unsigned), "encoding": "base64"}}))
+            .json(&body);
+        if let Some(key) = &self.authorization {
+            let expiry = ((feed_kit::now_s() + 60) * 1000).to_string();
+            // These two methods have ASCII keys and strings only, plus version 1.
+            // serde_json's sorted maps thus produce RFC 8785 canonical JSON.
+            let payload = json!({
+                "body": body, "headers": {"privy-app-id": self.app_id, "privy-request-expiry": expiry},
+                "method": "POST", "url": self.url, "version": 1,
+            });
+            let signed = key.sign(&SystemRandom::new(), &serde_json::to_vec(&payload)?)
+                .map_err(|_| anyhow!("could not authorize the Privy request"))?;
+            request = request.header("privy-request-expiry", expiry)
+                .header("privy-authorization-signature", B64.encode(signed.as_ref()));
+        }
+        let response = request
             .send()
             .await
             .map_err(|e| anyhow!("Privy request failed: {}", e.without_url()))?;
@@ -93,8 +120,49 @@ impl Privy {
             // A policy refusal lands here; the body may quote the request.
             bail!("Privy answered {status}");
         }
-        let body: Value = response.json().await.map_err(|_| anyhow!("Privy answered without JSON"))?;
-        signed_from_response(&body)
+        response.json().await.map_err(|_| anyhow!("Privy answered without JSON"))
+    }
+
+    fn verify(&self, message: &[u8], signature: &[u8]) -> Result<()> {
+        UnparsedPublicKey::new(&ED25519, self.address)
+            .verify(message, signature)
+            .map_err(|_| anyhow!("invalid signature for the configured Privy wallet address"))
+    }
+
+    async fn sign(&self, unsigned: &[u8]) -> Result<Vec<u8>> {
+        let response = self.rpc(json!({
+            "method": "signTransaction", "params": {"encoding": "base64", "transaction": B64.encode(unsigned)}
+        })).await?;
+        let signed = signed_from_response(&response)?;
+        if !same_message(unsigned, &signed) {
+            bail!("Privy returned a different transaction than the one it was asked to sign");
+        }
+        self.verify(&signed[65..], &signed[1..65])?;
+        Ok(signed)
+    }
+
+    /// Only sign a fresh MagicBlock Query Filtering Service login for this wallet.
+    async fn sign_login(&self, challenge: &str) -> Result<[u8; 64]> {
+        let timestamp = challenge.strip_prefix("Login to Query Filtering Service\nTimestamp: ")
+            .and_then(|rest| rest.strip_suffix(&format!("\nUser: {}", b58(&self.address))))
+            .and_then(|ts| ts.parse::<u64>().ok());
+        if !timestamp.is_some_and(|ts| ts.abs_diff(feed_kit::now_s()) <= 60) {
+            bail!("unexpected or expired private rollup challenge");
+        }
+        let response = self.rpc(json!({
+            "method": "signMessage", "params": {"encoding": "base64", "message": B64.encode(challenge)}
+        })).await?;
+        let encoded = response["data"]["signature"].as_str().ok_or_else(|| anyhow!("Privy sent no login signature"))?;
+        let signature = B64.decode(encoded)?;
+        self.verify(challenge.as_bytes(), &signature)?;
+        signature.try_into().map_err(|_| anyhow!("invalid login signature length"))
+    }
+
+    pub async fn rollup(&self, door: &str) -> Result<Rpc> {
+        let token = door_login_with(door, &self.address, async |text| self.sign_login(text).await).await?;
+        let mut url = reqwest::Url::parse(door)?;
+        url.query_pairs_mut().append_pair("token", &token);
+        Rpc::new(url.as_str())
     }
 }
 
@@ -122,11 +190,7 @@ impl Wallet {
             Self::Local(key) => Ok(sign_transaction(key, instructions, blockhash)?.0),
             Self::Privy(privy) => {
                 let unsigned = unsigned_wire(&compile_message(&privy.address, instructions, blockhash)?);
-                let signed = privy.sign(&unsigned).await?;
-                if !same_message(&unsigned, &signed) {
-                    bail!("Privy returned a different transaction than the one it was asked to sign");
-                }
-                Ok(signed)
+                privy.sign(&unsigned).await
             }
         }
     }
@@ -190,6 +254,57 @@ mod tests {
         longer.push(0);
         assert!(!same_message(&unsigned, &longer));
         assert!(!same_message(&[], &[]));
+    }
+
+    #[tokio::test]
+    async fn the_server_wallet_authorizes_login_and_broker_transactions() {
+        use axum::{http::HeaderMap, routing::{get, post}, Json, Router};
+        use ring::signature::{KeyPair, ECDSA_P256_SHA256_ASN1};
+        let der = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &SystemRandom::new()).unwrap();
+        let wallet = Keypair::from_seed(&[5; 32]);
+        let key = wallet.pubkey();
+        let mut privy = Privy::new("app", "secret", "wallet", key).unwrap()
+            .with_authorization(&format!("wallet-auth:{}", B64.encode(der.as_ref()))).unwrap();
+        assert!(privy.sign_login("arbitrary message").await.is_err());
+        assert!(privy.sign_login(&format!("Login to Query Filtering Service\nTimestamp: 1\nUser: {}", b58(&key))).await.is_err());
+        let auth = privy.authorization.as_ref().unwrap().public_key().as_ref().to_vec();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let door = format!("http://{}", listener.local_addr().unwrap());
+        privy.url = format!("{door}/rpc");
+        let url = privy.url.clone();
+        let challenge = format!("Login to Query Filtering Service\nTimestamp: {}\nUser: {}", feed_kit::now_s(), b58(&key));
+        let app = Router::new()
+            .route("/auth/challenge", get(move || async move { Json(json!({"challenge":challenge})) }))
+            .route("/auth/login", post(move |Json(body): Json<Value>| async move {
+                let key = Keypair::from_seed(&[5; 32]);
+                assert_eq!(body["signature"], b58(&key.sign_message(body["challenge"].as_str().unwrap().as_bytes())));
+                Json(json!({"token": "safe-token"}))
+            }))
+            .route("/rpc", post(move |headers: HeaderMap, Json(body): Json<Value>| async move {
+                let expiry = headers["privy-request-expiry"].to_str().unwrap();
+                let payload = format!(r#"{{"body":{body},"headers":{{"privy-app-id":"app","privy-request-expiry":"{expiry}"}},"method":"POST","url":"{url}","version":1}}"#);
+                let signature = B64.decode(headers["privy-authorization-signature"].as_bytes()).unwrap();
+                UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, auth).verify(payload.as_bytes(), &signature).unwrap();
+                assert_eq!(headers["privy-app-id"], "app");
+                assert_eq!(body["params"]["encoding"], "base64");
+                if body["method"] == "signMessage" {
+                    let message = B64.decode(body["params"]["message"].as_str().unwrap()).unwrap();
+                    Json(json!({"data":{"signature":B64.encode(wallet.sign_message(&message))}}))
+                } else {
+                    assert_eq!(body["method"], "signTransaction");
+                    let mut tx = B64.decode(body["params"]["transaction"].as_str().unwrap()).unwrap();
+                    let signature = wallet.sign_message(&tx[65..]);
+                    tx[1..65].copy_from_slice(&signature);
+                    Json(json!({"data":{"signed_transaction": B64.encode(tx)}}))
+                }
+            }));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        assert_eq!(privy.rollup(&door).await.unwrap().url(), format!("{door}/?token=safe-token"));
+        let instructions = [ix(PROGRAM)];
+        let blockhash = [2; 32];
+        let signed = Wallet::Privy(privy).sign(&PROGRAM, &instructions, &blockhash).await.unwrap();
+        let expected = Wallet::Local(Keypair::from_seed(&[5; 32])).sign(&PROGRAM, &instructions, &blockhash).await.unwrap();
+        assert_eq!(signed, expected);
     }
 
     #[test]
