@@ -150,7 +150,7 @@ async fn decisions(State(api): State<Arc<Api>>, headers: HeaderMap, Path(mandate
     if let Err(reply) = check(&headers, &api) {
         return reply;
     }
-    match api.log.for_mandate(&mandate) {
+    match api.log.for_mandate(&mandate, now_s() as i64) {
         Ok(rows) => (StatusCode::OK, browser_json(json!({"decisions": rows}))),
         Err(_) => refuse(StatusCode::INTERNAL_SERVER_ERROR, "the decision log could not be read"),
     }
@@ -176,7 +176,7 @@ async fn mandate_report(State(api): State<Arc<Api>>, headers: HeaderMap, Path(ma
         qty_sold: m.qty_sold,
         proceeds: m.proceeds,
     };
-    match api.log.for_mandate(&mandate) {
+    match api.log.for_mandate(&mandate, now_s() as i64) {
         Ok(rows) => (StatusCode::OK, browser_json(json!({"report": report(&totals, &rows)}))),
         Err(_) => refuse(StatusCode::INTERNAL_SERVER_ERROR, "the decision log could not be read"),
     }

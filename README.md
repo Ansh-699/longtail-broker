@@ -63,7 +63,7 @@ Nothing has touched devnet or mainnet: there are no deploy keys. "Verified" mean
 | The TypeScript client matches the program byte for byte, SPL and private path, and fits a transaction | `pnpm test`: the client rebuilds one accepted instruction of every opcode (`fixtures/broker.json`) and every private-path instruction and ephemeral-token call the `per` build made (`fixtures/private.json`); both fixtures fail their Rust test when stale |
 | The client, the Worker and the web view-model, on `@solana/kit` 8.6.0 | `pnpm test`: **75 passed** on 12 Dec 2026, 3 skipped (the Worker's live tests); `pnpm typecheck` and `(cd web && pnpm typecheck)` clean |
 | CoinGecko's shapes are the ones the code reads | Verified again on 12 Dec 2026 using read-only API requests. `cargo test --test live -- --ignored` in `agent/` (**2 passed**) and `COINGECKO_LIVE=1 pnpm vitest run worker/test/live.test.ts` (**3 passed**). They found two real faults, fixed (see "How CoinGecko API is used") |
-| The agent's rules, form validation, log, report, measurement, polling plan, top-up status and instruction builders | `cargo test` in `agent/`: **84 passed** on 12 Dec 2026 (its private-path builders rebuild all fourteen instructions of `fixtures/private.json` byte for byte); `cargo clippy --all-targets -- -D warnings` clean |
+| The agent's rules, form validation, log, report, measurement, feed routing, polling plan, top-up status and instruction builders | In `agent/`, `cargo test` passed **86 tests** on 12 Dec 2026. Its private builders reproduce all fourteen instructions of `fixtures/private.json` byte for byte. `cargo clippy --all-targets -- -D warnings` passed. |
 | **The agent drives a private listing** on the local rollup | `LOCAL_ROLLUP_PRIVATE=1 LOCAL_ROLLUP_CRANKER=1 ../rollup-kit/scripts/local-rollup.sh ... -- node scripts/agents-e2e.mjs --private ...`: the agent binary as seller and two buyer processes, unattended against made-up market data, every key logged in to the door itself: **11 of 11** (listed in ephemeral custody with a lock of the block at the market price, delegated, opened with the crank, the crank cleared it and the agent never sent `clear`, settled, withdrawn with the winner paid on mainnet, the book closed in two calls, the log in that order, the report: 990,000 against a dump estimate of 987,128) |
 | The app builds, serves and attributes CoinGecko | `next build --webpack` (on `@solana/kit` 8.6.0) and `next start` against the fixture server; `bash scripts/smoke-web.sh`: **7 of 7** routes with the right status and both attribution links. `web/features/attribution.test.ts` fails if a page that shows CoinGecko data lacks them |
 | Offline rehearsal on 12 Dec 2026 | `node scripts/practice.mjs` passed on both a Next production build and the extracted offline package in Chrome at 1440 and 375 pixels. It covered draft validation, clearing, price rejection, slicing, reload, cancellation, payout, filters, the recorded example and CSV output. |
@@ -120,7 +120,7 @@ bash scripts/check-custody.sh  # three non-placeholder builds in LiteSVM, no wal
 REQUIRE_REAL_DLP=1 cargo test -p broker --features runtime-tests                                              # 113
 SBF_OUT_DIR=$PWD/target/deploy-per REQUIRE_REAL_DLP=1 cargo test -p broker --features runtime-tests,per        # 122
 pnpm test && pnpm typecheck                                                                                   # 75, 3 skipped
-(cd agent && cargo test && cargo clippy --all-targets -- -D warnings)                                         # 84
+(cd agent && cargo test && cargo clippy --all-targets -- -D warnings)                                         # 86
 (cd web && pnpm typecheck)
 ```
 
@@ -215,7 +215,7 @@ The agent's rules (`agent/src/rules.rs`): a slice is the smallest of the owner's
 
 ## How CoinGecko API is used
 
-CoinGecko's onchain (GeckoTerminal) endpoints are the agent's only view of the market and the source of every market figure the app shows.
+CoinGecko's onchain GeckoTerminal endpoints supply the connected app and the rollup seller. The browser simulation and local rehearsals use invented figures.
 
 | Endpoint | Used for | Every |
 | --- | --- | --- |
@@ -229,12 +229,14 @@ The key lives only in the Worker (`worker/src`), which proxies the onchain paths
 
 **What the live tests found** (10 Dec, `agent/tests/live.rs`, `worker/test/live.test.ts`): a token's pool list carries no composition and no fee, even with `include_composition=true`, so round 1's measurement, made from that list, would have measured no real token; it now reads composition from `pools/multi`, which has both sides and `pool_fee_percentage` (null where a venue states no fee: 0.30% is used). And summing the pools' token sides priced BONK at 0.60 of its market price with a 70% spread between pools, which the program's 5% confidence cap refuses; the token is now priced at the pools' own price, weighted by the dollars on their other side, with those dollars as the depth. On BONK's real pools the reference is then within 0.5% of the deepest pool's price with a 0.7% spread. Fixtures keep the confirmed shapes with invented values.
 
-Data rule, following CoinGecko's terms (nothing kept or derived beyond a 24 hour cache):
+**Single-ledger rehearsals must use synthetic prices.** The board is a regular account and the transaction history persists. The seller requests only `/v1/fixtures` in this mode. The test server in `scripts/agents-e2e.mjs` supplies the samples. The real Worker returns 404 on that route. Never proxy live data through it.
+
+In rollup mode the seller verifies its RPC identity and the reporter’s against the configured validator at startup. Confirm data rights and retention before connecting a live feed.
 
 * API responses live in memory only: 30 seconds in the agent and the Worker.
-* Reference values (price, reserves, fee) go to the reference board, a rollup-only account that is overwritten on every post and never committed. The one value derived from it that the program stores, the book's reserve, is zeroed when the auction clears, before the book can reach mainnet.
-* Mainnet holds only the product's own outcomes: what the owner agreed, what was sold, for how much, to whom.
-* The decision log keeps market inputs and reasons for 24 hours, then blanks them and keeps the rule, the outcome and the transaction (`agent/src/log.rs`).
+* Each post overwrites a slot on the ephemeral reference board. The board is never committed. Clearing removes the reserve from the book.
+* The base ledger records the mandate, locks and settlement. A private listing's lock depends on the measured price. Confirm permission to record that derived amount before using live data.
+* The decision log expires market inputs, explanations and estimates for unexecuted steps at 24 hours. The seller checks expiry on each tick and before serving decisions or reports. Fills and transaction signatures remain available (`agent/src/log.rs`).
 
 Attribution: "Data by CoinGecko API" (linked to https://www.coingecko.com/en/api) and "On-chain data provided by GeckoTerminal" (linked to https://www.geckoterminal.com) are in the footer of every page and beside every card and chart that shows CoinGecko data, and in every display answer of the Worker. `web/features/attribution.test.ts` fails if a page that uses a CoinGecko data hook lacks them; `scripts/smoke-web.sh` checks the served pages.
 
@@ -253,7 +255,7 @@ One Pinocchio program (`programs/broker`, `no_std`, no allocator) on rollup-kit.
 | `Listing`, `Book` | created on mainnet, delegated for the auction | one block sale and its outcome; the book counts the bids, and outside the private rollup holds the reserve and up to 16 bids |
 | `Bids` | rollup only (ephemeral, private rollup) | the reserve and up to 16 bids, sealed in the instruction that makes it, at `["bids", book, nonce]` (the reserve can still be worked out from the public reference board) |
 | block, proceeds, escrow | token accounts of the listing and the book: program PDAs (local mode), or in the private rollup associated accounts of the custodians `["custody", listing, nonce]` and `["custody", book, nonce]`, backed by ephemeral token accounts | the block on sale, the winner's payment, every bid's lock |
-| `RefBoard` | rollup only (ephemeral), at `["ref", nonce]` | per token: price, pool reserves, fee |
+| `RefBoard` | ephemeral on the rollup, persistent in synthetic single-ledger tests, at `["ref", nonce]` | price, pool reserves and fee for each token |
 
 Mainnet instructions: create, cancel and close a mandate; list and delegate a block; `withdraw_listing`; `slice_swap`. Rollup instructions: the reference board, `open_auction`, `place_bid`, `reveal_bid`, `clear`, `settle`, `claim_refund`, `close_book`. `Config.validator` picks the mode: all zeros is local mode, where no MagicBlock call is made and one ledger runs everything.
 
@@ -304,7 +306,7 @@ What Broker carried in round 4, rollup-kit now has, and Broker uses it (round 5)
 
 * Bids have a second mode, commit and reveal (`reveal_bid`), for a ledger everyone reads. A private listing refuses it: its bidders choose their locks, which the rollup's balances would show.
 * A bid must be for at least a sixteenth of the block, one bid per bidder.
-* The book's reserve is zeroed at clearing and an auction lasts at most 24 hours, so nothing derived from CoinGecko data outlives a day on chain.
+* Each auction lasts at most 24 hours. Clearing removes its reserve. A stalled auction still needs a clearing call.
 * In the private rollup the reserve and the bids are not in the book but in `Bids`, an ephemeral account `open_auction` makes and seals in one instruction at a fresh nonce (`Book.sealed` says it exists); `place_bid` refuses a private listing before that (`NotSealed`). The book itself is not sealed: a delegated account's permission can be blocked by funding its address first.
 * Every account the rollup creates, and the custodians, are at a nonce: the board `["ref", nonce]` (the payer keeps it), `Bids` and the crank (the book keeps the auction's), the custodians (the listing and the book keep `list_block`'s).
 * `delegate_listing`, not `list_block`, deposits the block, in the instruction that delegates the eatas.
@@ -328,4 +330,4 @@ Buyers from a cold start (the house buyer covers a demo). The depth estimate is 
 
 ### Private CI
 
-GitHub Actions checks out [rollup-kit](https://github.com/Ansh-699/rollup-kit) as a sibling directory at `4c217c6103290fd692b6999d3050cae23ed1667e`. The repository secret `ROLLUP_KIT_SSH_KEY` holds a dedicated read-only key. To reproduce locally, clone the kit beside this project, check out the pinned revision and run `pnpm install --frozen-lockfile` in the kit first.
+GitHub Actions checks out [rollup-kit](https://github.com/Ansh-699/rollup-kit) as a sibling directory at `8ee6af97ba10b9f2fcca111fc0630cd52971e1ca`. The repository secret `ROLLUP_KIT_SSH_KEY` holds a dedicated read-only key. To reproduce locally, clone the kit beside this project, check out the pinned revision and run `pnpm install --frozen-lockfile` in the kit first.

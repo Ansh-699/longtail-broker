@@ -106,27 +106,28 @@ const pool = await pda(swap, ["pool"]);
 // One pool of 100,000 tokens against 100,000 dollars at 0.30%, and steady
 // buying of 300 tokens in the last minute. The swap venue pays 0.95.
 const POOL = "MockPool1111111111111111111111111111111111";
+const marketPath = priv ? "/v1/cg" : "/v1/fixtures";
 const requests = { pools: 0, trades: 0, quote: 0, swap: 0, unauthorised: 0 };
 const server = createServer(async (request, response) => {
   const url = new URL(request.url, "http://local");
   const reply = (body, status = 200) => response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
-  if (url.pathname.startsWith("/v1/cg/")) {
+  if (url.pathname.startsWith(`${marketPath}/`)) {
     // What the Worker checks: the agent's CoinGecko client carries the service token as its key.
     if (request.headers["x-cg-pro-api-key"] !== SERVICE_TOKEN) return (requests.unauthorised++, reply({ error: "unauthorised" }, 401));
     // As the real API answers (checked live on 10 Dec 2026): the token's pool
     // list has no composition and no fee, pools/multi has both.
     const relationships = { base_token: { data: { id: `solana_${T}` } }, quote_token: { data: { id: `solana_${U}` } }, dex: { data: { id: "made-up" } } };
     const listed = { address: POOL, name: "TEST / USDC (made up)", base_token_price_usd: "1.0", quote_token_price_usd: "1.0", reserve_in_usd: "200000" };
-    if (url.pathname === `/v1/cg/onchain/networks/solana/tokens/${T}/pools`) {
+    if (url.pathname === `${marketPath}/onchain/networks/solana/tokens/${T}/pools`) {
       requests.pools++;
       return reply({ data: [{ id: `solana_${POOL}`, type: "pool", attributes: listed, relationships }] });
     }
-    if (url.pathname === `/v1/cg/onchain/networks/solana/pools/multi/${POOL}` && url.searchParams.get("include_composition") === "true") {
+    if (url.pathname === `${marketPath}/onchain/networks/solana/pools/multi/${POOL}` && url.searchParams.get("include_composition") === "true") {
       requests.pools++;
       const composition = { base_token_liquidity_usd: "100000", quote_token_liquidity_usd: "100000", base_token_balance: "100000", quote_token_balance: "100000", pool_fee_percentage: "0.3" };
       return reply({ data: [{ id: `solana_${POOL}`, type: "pool", attributes: { ...listed, ...composition }, relationships }] });
     }
-    if (url.pathname === `/v1/cg/onchain/networks/solana/pools/${POOL}/trades`) {
+    if (url.pathname === `${marketPath}/onchain/networks/solana/pools/${POOL}/trades`) {
       requests.trades++;
       const at = (secondsAgo) => new Date(Date.now() - secondsAgo * 1000).toISOString().replace(/\.\d+Z$/, "Z");
       const buy = (secondsAgo, tokens) => ({ type: "trade", attributes: { block_timestamp: at(secondsAgo), kind: "buy", from_token_address: U, from_token_amount: String(tokens), to_token_address: T, to_token_amount: String(tokens), volume_in_usd: String(tokens) } });

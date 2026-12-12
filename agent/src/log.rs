@@ -3,8 +3,8 @@
 //!
 //! `decisions(id, mandate, ts, kind, inputs_json, rule, output_json, tx_sig,
 //! text)` in SQLite. `inputs_json` and `text` can hold figures derived from
-//! CoinGecko data (depth, flow, the dump estimate), so [`Log::purge`] blanks
-//! both on rows older than 24 hours. What stays is the product's own
+//! CoinGecko data (depth, flow, the dump estimate). [`Log::purge`] removes
+//! them and unexecuted estimates after 24 hours. What stays is the product's own
 //! record: which rule fired, what the agent did and the transaction.
 
 use std::{path::Path, sync::Mutex};
@@ -131,8 +131,10 @@ impl Log {
         Ok(())
     }
 
-    /// A mandate's decisions, oldest first.
-    pub fn for_mandate(&self, mandate: &str) -> Result<Vec<Decision>> {
+    /// A mandate's decisions, oldest first. A slow seller tick or restart
+    /// must not expose expired estimates to either API route.
+    pub fn for_mandate(&self, mandate: &str, now: i64) -> Result<Vec<Decision>> {
+        self.purge(now)?;
         let conn = self.conn();
         let mut statement =
             conn.prepare(&format!("SELECT {COLUMNS} FROM decisions WHERE mandate = ?1 ORDER BY id"))?;
@@ -164,12 +166,13 @@ impl Log {
         Ok(count > 0)
     }
 
-    /// Blanks the inputs and the text of every decision older than 24
-    /// hours. Returns how many rows it changed; run it on every loop.
+    /// Waits can include a market impact estimate, failed steps a proposed
+    /// slice. Keep actual fills, transaction signatures and the open marker.
     pub fn purge(&self, now: i64) -> Result<usize> {
         Ok(self.conn().execute(
-            "UPDATE decisions SET inputs_json = ?2, text = rule || '.'
-             WHERE ts <= ?1 AND inputs_json != ?2",
+            "UPDATE decisions SET inputs_json = ?2, text = rule || '.',
+                output_json = CASE WHEN kind IN ('wait', 'failed') THEN ?2 ELSE output_json END
+             WHERE ts <= ?1 AND (inputs_json != ?2 OR (kind IN ('wait', 'failed') AND output_json != ?2))",
             params![now - KEEP_SECONDS, PURGED],
         )?)
     }
@@ -211,7 +214,7 @@ mod tests {
         record(&log, "another", 1_030, "list", &json!({}), &json!({}));
         assert!(second > first);
 
-        let rows = log.for_mandate(M).unwrap();
+        let rows = log.for_mandate(M, 1_060).unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(
             rows[0],
@@ -229,7 +232,7 @@ mod tests {
         );
         assert_eq!(rows[1].id, second);
         assert_eq!(log.last(M).unwrap().unwrap().id, second);
-        assert!(log.for_mandate("nobody").unwrap().is_empty());
+        assert!(log.for_mandate("nobody", 1_060).unwrap().is_empty());
         assert!(log.last("nobody").unwrap().is_none());
     }
 
@@ -271,7 +274,7 @@ mod tests {
         // Another reason is news, and so is the first one coming back.
         assert!(new(1_045, &json!({"action": "wait", "why": "too_soon"})).is_some());
         assert!(new(1_060, &wait).is_some());
-        assert_eq!(log.for_mandate(M).unwrap().len(), 3);
+        assert_eq!(log.for_mandate(M, 1_060).unwrap().len(), 3);
     }
 
     #[test]
@@ -284,7 +287,7 @@ mod tests {
         let fresh = record(&log, M, now - KEEP_SECONDS + 1, "slice", &inputs, &output);
 
         assert_eq!(log.purge(now).unwrap(), 1);
-        let rows = log.for_mandate(M).unwrap();
+        let rows = log.for_mandate(M, now).unwrap();
         assert_eq!(rows[0].id, old);
         assert_eq!(rows[0].inputs, json!({"purged": true}));
         assert_eq!(rows[0].text, "Slice: a tenth of net buying.");
@@ -300,7 +303,22 @@ mod tests {
         // Nothing left to purge, until the second row ages too.
         assert_eq!(log.purge(now).unwrap(), 0);
         assert_eq!(log.purge(now + 1).unwrap(), 1);
-        assert!(log.for_mandate(M).unwrap().iter().all(|d| d.inputs == json!({"purged": true})));
+        assert!(log.for_mandate(M, now + 1).unwrap().iter().all(|d| d.inputs == json!({"purged": true})));
+    }
+
+    #[test]
+    fn reads_expire_unexecuted_estimates_even_between_seller_ticks() {
+        let log = Log::in_memory().unwrap();
+        let input = json!({"dump_px": 321});
+        let open = json!({"action": "open", "listing": "first"});
+        let id = record(&log, M, 0, "open", &input, &open);
+        log.set_signature(id, "sig").unwrap();
+        record(&log, M, 0, "wait", &input, &json!({"why": {"bps": 123}}));
+        record(&log, M, 0, "failed", &input, &json!({"attempted": {"qty": 987}}));
+        let rows = log.for_mandate(M, KEEP_SECONDS).unwrap();
+        assert!(rows.iter().all(|d| d.inputs == json!({"purged": true})));
+        assert!(rows[1..].iter().all(|d| d.output == json!({"purged": true})));
+        assert!(log.landed(M, "open", &open).unwrap());
     }
 
     #[test]

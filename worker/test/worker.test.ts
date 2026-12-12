@@ -211,6 +211,7 @@ describe("the Worker", () => {
     const auth = { "x-cg-pro-api-key": ENV.SERVICE_TOKEN };
     expect((await handle(get("/v1/cg/simple/price?ids=solana", auth), ENV, w.deps)).status).toBe(403);
     expect((await handle(get("/v1/cg/key", auth), ENV, w.deps)).status).toBe(403);
+    expect((await handle(get(`/v1/fixtures/onchain/networks/solana/tokens/${MINT}/pools`, auth), ENV, w.deps)).status).toBe(404);
     expect((await handle(new Request("https://worker.example/v1/cg/onchain/networks/solana/tokens/x/pools", { method: "POST", headers: auth }), ENV, w.deps)).status).toBe(405);
     expect(w.calls).toHaveLength(0);
   });

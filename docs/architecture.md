@@ -26,7 +26,7 @@ Prices are USDC atoms per 1e9 token atoms (`PX_SCALE`). Sizes are asserted at co
 | block, proceeds, escrow (SPL custody) | `"block"` / `"proceeds"` / `"escrow"`, listing | token accounts | with the listing |
 | custodians (ephemeral custody) | `"custody", listing, nonce` and `"custody", book, nonce` (the listing's custody nonce) | never created | never delegated: they own the three accounts below and sign for them |
 | block, proceeds, escrow (ephemeral custody) | associated token accounts of the listing's custodian (block, proceeds) and the book's (escrow) | token accounts backed by eatas of the ephemeral SPL token program | mainnet, delegated through their eata |
-| `RefBoard` | `"ref", nonce` (the payer's) | 1,424 | rollup only (ephemeral) |
+| `RefBoard` | `"ref", nonce` (the payer's) | 1,424 | ephemeral on a rollup, persistent in single-ledger tests |
 
 **Addresses nobody can block.** Anyone who funds an address on Solana before the rollup creates an account there blocks it for good: the rollup shows a system account, and the Magic, Hydra and permission programs refuse to create over it (rollup-kit's spike 4). So every account Broker has the rollup create, and every address whose eatas a stranger could prepare, ends with a nonce picked in the instruction that first makes it public, kept by a parent that instruction writes (rollup-kit's rule): the board (`init_ref`, the payer), the sealed bids, their permission and the clearing crank (`open_auction`, the book: one nonce for the three, made in one instruction), the custodians (`list_block`, the listing and the book). A create at a funded address is refused with `AddressTaken` (0x6B0A) and the client sends again at a fresh nonce. A delegated account's own permission follows from its address, public once it is on Solana, and cannot be protected that way, which is why the book is no longer sealed: the bids moved into `Bids`.
 
@@ -68,7 +68,7 @@ Invariant, tested after every step of the property test: `vault + block out + so
 
 **Build policy.** The placeholder accepts both modes for LiteSVM. A real program ID requires both the `per` feature and a build-time `BROKER_LOCAL_CUSTODY_TESTS=1` for rollup custody. The same check protects initialization, new mandates, listings, delegation and bids after an upgrade. It leaves the existing recovery paths available. A guarded `per` binary can process old private settlements and refunds where the underlying accounts remain accessible. See the [operator guide](runbook.md#private-custody-restrictions).
 
-`Config.validator` all zeros is **local mode**: no MagicBlock call, the reference board is an ordinary account, one ledger runs every instruction. LiteSVM runs it, and a local validator has run whole mandates in it.
+With `Config.validator` all zeros, one ledger runs every instruction and the reference board persists as an ordinary account. The seller requests synthetic prices from `/v1/fixtures` in this mode. The live Worker does not serve that path. On the rollup, the seller verifies its own and the reporter's RPC identities against the validator before using `/v1/cg`.
 
 **Rollup mode** delegates the payer, each listing and its book; the reference board is an ephemeral account; `settle` and `close_book` schedule commits. A delegated payer holding only its rent cannot commit, so it is topped up from mainnet before the first commit (`scripts/init.mjs`) and whenever it runs low (the agent's top-up job).
 

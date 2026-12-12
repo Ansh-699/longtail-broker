@@ -7,8 +7,9 @@
 //! - seller: `PRIVY_APP_ID`, `PRIVY_APP_SECRET`, `PRIVY_WALLET_ID`,
 //!   `PRIVY_WALLET_ADDRESS` (the agent wallet), or `AGENT_KEYPAIR_JSON` for
 //!   a local key; `REPORTER_KEYPAIR_JSON`; `WORKER_URL` and
-//!   `WORKER_SERVICE_TOKEN` (CoinGecko through the Worker, and the token the
-//!   Worker presents to this API); `JUPITER_API_URL`, `JUPITER_API_KEY`;
+//!   `WORKER_SERVICE_TOKEN` (synthetic feeds on one ledger, CoinGecko on
+//!   a rollup, and the token the Worker presents to this API);
+//!   `JUPITER_API_URL`, `JUPITER_API_KEY`;
 //!   `ANTHROPIC_API_KEY` or `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_AI_TOKEN`,
 //!   `BROKER_MODEL`, `PRIVY_AUTHORIZATION_KEY`;
 //!   `BROKER_DB` (default `broker.sqlite`), `BROKER_API_ADDR` (default
@@ -50,6 +51,13 @@ fn env(name: &str) -> Option<String> {
 
 fn need(name: &str) -> Result<String> {
     env(name).ok_or_else(|| anyhow!("{name} is not set"))
+}
+
+// On a single ledger the reference board and instruction history persist.
+// Only the test server implements /v1/fixtures. Never retry via /v1/cg.
+fn market_url(origin: &str, rollup: bool) -> Result<reqwest::Url> {
+    let path = if rollup { "/v1/cg" } else { "/v1/fixtures" };
+    Ok(reqwest::Url::parse(origin)?.join(path)?)
 }
 
 fn role() -> Result<String> {
@@ -122,13 +130,15 @@ async fn main() -> Result<()> {
             // left with only its rent cannot commit at all. The reporter's key
             // tops it up from mainnet whenever it falls under the floor.
             let payer = match chain.validator {
-                Some(_) => {
+                Some(validator) => {
+                    rollup.require_rollup(&validator).await?;
                     let sol = |name: &str, default: f64| -> Result<f64> {
                         Ok(env(name).map(|v| v.parse::<f64>()).transpose().with_context(|| format!("{name} is an amount of SOL"))?.unwrap_or(default))
                     };
                     let (floor, amount) = (sol("PAYER_FLOOR_SOL", 0.02)?, sol("PAYER_TOPUP_SOL", 0.05)?);
                     match &reporter {
                         Some((Wallet::Local(key), rpc)) => {
+                            rpc.require_rollup(&validator).await?;
                             let l1_url = need("L1_RPC_URL")?;
                             let job = TopUp::new(rpc.url(), &l1_url, &l1_url, key.clone(), chain.payer(), "broker fee payer".into(), floor, amount)?;
                             tokio::spawn(Arc::new(job).run(Duration::from_secs(60)));
@@ -141,12 +151,14 @@ async fn main() -> Result<()> {
                         floor: (floor * 1e9) as u64,
                     })
                 }
-                None => None,
+                None => {
+                    tracing::warn!("single-ledger reference data persists: only synthetic prices from /v1/fixtures are supported");
+                    None
+                }
             };
             let token = need("WORKER_SERVICE_TOKEN")?;
-            // CoinGecko through the Worker, which holds the real key: the
-            // service token travels where the key would.
-            let plan = Plan::from_vars(Some("pro"), Some(&token))?.with_base(&format!("{}/v1/cg", need("WORKER_URL")?.trim_end_matches('/')));
+            let url = market_url(&need("WORKER_URL")?, chain.validator.is_some())?;
+            let plan = Plan::from_vars(Some("pro"), Some(&token))?.with_base(url.as_str());
             let budget = Arc::new(Budget::from_env(PlanKind::Pro)?);
             let tokens: u32 = env("BROKER_MAX_TOKENS").and_then(|v| v.parse().ok()).unwrap_or(2);
             // Refuses to start when polling this many tokens would outrun the month's quota.
@@ -229,4 +241,12 @@ async fn main() -> Result<()> {
         }
         other => bail!("unknown role {other}: seller, buyer or house"),
     }
+}
+
+#[test]
+fn single_ledger_never_uses_the_live_proxy() {
+    let origin = "http://127.0.0.1:18791/";
+    assert_eq!(market_url(origin, false).unwrap().path(), "/v1/fixtures");
+    assert_eq!(market_url(origin, true).unwrap().path(), "/v1/cg");
+    assert_eq!(market_url("https://worker.test/v1/cg?x=1", false).unwrap().as_str(), "https://worker.test/v1/fixtures");
 }
