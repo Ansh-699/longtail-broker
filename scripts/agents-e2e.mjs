@@ -75,9 +75,11 @@ const [DATA_PORT, API_PORT] = [18791, 18790];
 
 const o = options({ program: process.env.BROKER_PROGRAM_ID, swap: "", "agent-bin": "", "data-dir": "", authority: "", door: "http://127.0.0.1:6699" });
 const priv = o.has("private");
+const browser = o.has("browser");
+if (browser && (priv || o.l1 !== "http://127.0.0.1:19999")) throw new Error("Use scripts/browser-validator.sh for Chrome");
 o.er = o.get("er") ?? "http://127.0.0.1:7799";
 const VALIDATOR = "mAGicPQYBMvcYveUZA5F5UNNwyHvfYh5xkLS2Fr1mev";
-if (!/127\.0\.0\.1|localhost/.test(o.l1)) throw new Error("this script is for a local validator only: --l1 localnet");
+if (![o.l1, ...(priv ? [o.er, o.door] : [])].every(url => ["127.0.0.1", "localhost", "[::1]"].includes(new URL(url).hostname))) throw new Error("this script is for a local validator only: --l1 localnet");
 if (!o.program || !o.swap || !o["agent-bin"] || !o["data-dir"] || !o.authority) throw new Error("--program, --swap, --authority, --agent-bin and --data-dir are all required");
 o.send = true;
 const [program, swap] = [address(o.program), address(o.swap)];
@@ -98,7 +100,10 @@ async function wallet(seed = crypto.getRandomValues(new Uint8Array(32))) {
 }
 // The upgrade authority's throwaway keypair file: its first 32 bytes are the seed.
 const admin = await wallet(Uint8Array.from(JSON.parse(readFileSync(o.authority, "utf8")).slice(0, 32)));
-const [owner, agent, keen, cautious, tokenMint, usdcMint] = await Promise.all([1, 2, 3, 4, 5, 6].map(() => wallet()));
+const [owner, keen, cautious] = await Promise.all([wallet(), wallet(), wallet()]);
+const [agent, tokenMint, usdcMint] = await Promise.all(["agent", "tokenMint", "usdcMint"].map(role =>
+  browser ? wallet(Uint8Array.from(JSON.parse(readFileSync(`${o["data-dir"]}/${role}.json`, "utf8")).slice(0, 32))) : wallet()
+));
 const [T, U] = [tokenMint.address, usdcMint.address];
 const pool = await pda(swap, ["pool"]);
 
@@ -118,6 +123,13 @@ const server = createServer(async (request, response) => {
     // list has no composition and no fee, pools/multi has both.
     const relationships = { base_token: { data: { id: `solana_${T}` } }, quote_token: { data: { id: `solana_${U}` } }, dex: { data: { id: "made-up" } } };
     const listed = { address: POOL, name: "TEST / USDC (made up)", base_token_price_usd: "1.0", quote_token_price_usd: "1.0", reserve_in_usd: "200000" };
+    if (url.pathname === `${marketPath}/onchain/networks/solana/tokens/${T}`) {
+      return reply({ data: { attributes: { name: "Local test token", symbol: "TEST", decimals: 9, price_usd: "1.0" } } });
+    }
+    if (url.pathname === `${marketPath}/onchain/networks/solana/pools/${POOL}/ohlcv/minute`) {
+      const stamp = Math.floor(Date.now() / 1000);
+      return reply({ data: { attributes: { ohlcv_list: [[stamp,1,1,1,1,200], [stamp - 900,1,1,1,1,100]] } } });
+    }
     if (url.pathname === `${marketPath}/onchain/networks/solana/tokens/${T}/pools`) {
       requests.pools++;
       return reply({ data: [{ id: `solana_${POOL}`, type: "pool", attributes: listed, relationships }] });
@@ -163,6 +175,7 @@ const server = createServer(async (request, response) => {
 });
 await new Promise((resolve) => server.listen(DATA_PORT, "127.0.0.1", resolve));
 
+let ui;
 const children = [];
 function run(role, env) {
   const child = spawn(o["agent-bin"], ["--role", role], { env: { PATH: process.env.PATH, RUST_LOG: "info", BROKER_PROGRAM_ID: program, L1_RPC_URL: o.l1, ...env }, stdio: ["ignore", "pipe", "pipe"] });
@@ -225,18 +238,24 @@ try {
 
   const slot = await rpc.getSlot({ commitment: "confirmed" }).send();
   const now = BigInt(await rpc.getBlockTime(slot).send());
-  const mandate = await broker.mandatePda(program, owner.address, 0);
-  const { listing, book } = await broker.listingAccounts(program, mandate, 0);
+  let mandate = await broker.mandatePda(program, owner.address, 0);
   // Ten minutes: the default 15-minute auction does not fit, so the rules pick the 5-minute one.
-  await step("create_mandate", [await broker.createMandate(program, { owner: owner.address, id: 0, agent: agent.address, mint: T, usdcMint: U, qtyTotal: 1_000n * TOKEN, minPx: 800_000, maxSliceQty: 50n * TOKEN, minGap: 20, expiry: now + 600n })], owner.signer);
+  if (!browser) await step("create_mandate", [await broker.createMandate(program, { owner: owner.address, id: 0, agent: agent.address, mint: T, usdcMint: U, qtyTotal: 1_000n * TOKEN, minPx: 800_000, maxSliceQty: 50n * TOKEN, minGap: 20, expiry: now + 600n })], owner.signer);
 
   // --- the agents ------------------------------------------------------------
-  console.log("starting the seller and two buyers; from here the script only watches");
+  console.log("starting the seller and two buyers");
   const worker = `http://127.0.0.1:${DATA_PORT}`;
   const door = priv ? { TEE_RPC_URL: o.door } : {};
   run("seller", { ...door, AGENT_KEYPAIR_JSON: agent.json, REPORTER_KEYPAIR_JSON: admin.json, WORKER_URL: worker, WORKER_SERVICE_TOKEN: SERVICE_TOKEN, JUPITER_API_URL: `${worker}/jup`, BROKER_DB: `${o["data-dir"]}/decisions.sqlite`, BROKER_API_ADDR: `127.0.0.1:${API_PORT}` });
-  run("buyer", { ...door, BUYER_KEYPAIRS_JSON: `[${keen.json},${cautious.json}]` });
+  run("buyer", { ...door, BROKER_DB: `${o["data-dir"]}/bids.sqlite`, BUYER_KEYPAIRS_JSON: `[${keen.json},${cautious.json}]` });
 
+  if (browser) {
+    const { validatorBrowser } = await import("./validator-browser.mjs");
+    ui = await validatorBrowser({run: o["data-dir"], rpc: o.l1, signer: owner.signer, mint: T, program,
+      market: worker, api: `http://127.0.0.1:${API_PORT}`, service: SERVICE_TOKEN });
+    mandate = ui.mandate;
+  }
+  const { listing, book } = await broker.listingAccounts(program, mandate, 0);
   const read = async (account, decode) => {
     const found = await accountBytes(rpc, account);
     return found ? decode(found.data) : null;
@@ -263,6 +282,10 @@ try {
   // The agent's own account of it, through its API, while it is still running. The pause lets it
   // finish writing the row of the slice that has just landed.
   await wait(2500);
+  if (ui) {
+    const { finish } = await import("./validator-browser.mjs");
+    await finish(ui, { program, agent, owner, T, U, step, rpc, read, balance });
+  }
   const api = (path, token) => fetch(`http://127.0.0.1:${API_PORT}${path}`, { headers: token ? { "x-service-token": token } : {} });
   const refusals = [(await api(`/mandates/${mandate}/decisions`)).status, (await api(`/mandates/${mandate}/report`, "wrong")).status];
   const { decisions } = await (await api(`/mandates/${mandate}/decisions`, SERVICE_TOKEN)).json();
@@ -338,4 +361,5 @@ try {
   }
 } finally {
   stop();
+  await ui?.stop();
 }

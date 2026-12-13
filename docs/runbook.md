@@ -12,6 +12,21 @@ For a previously initialized rollup, keep the `per` feature in any recovery buil
 
 Run `bash scripts/check-custody.sh` for an isolated LiteSVM check. To reproduce the private validator rehearsal with disposable tokens, prefix only its `per` build command with `BROKER_LOCAL_CUSTODY_TESTS=1` as shown in the README. That opt-in is compiled into the binary. It does not check the cluster at runtime. Keep the artifact separate and never deploy it to a public network. The LiteSVM placeholder requires no opt-in.
 
+## Signed checks on a disposable Solana validator
+
+Install the client and web dependencies as in the README, plus Chrome, the Solana CLI with `solana-test-validator`, the SBF toolchain, Rust and libsqlite3. Run from the repository root.
+
+```sh
+bash scripts/browser-validator.sh --recovery
+bash scripts/browser-validator.sh
+```
+
+The first command uses port 19699. It kills the Rust buyer after its bid lands, then starts it again before reveal. It checks premature withdrawal, an altered reveal, authority checks, duplicate refunds, replay, price and size limits and a forbidden route. It also tests a second sale with the house buyer and an overlapping auction. The house restarts after commitment, stays offline through settlement and book closure, then starts again to fund its resale. A final restart verifies that the resale still counts against the inventory cap. The Rust client independently checks all four closed mandates and the final balances, then retries the first withdrawal. Allow three minutes.
+
+The second command uses port 19999 and 18790–18793. Chrome signs with a disposable Wallet Standard account. Next.js serves the UI. The Worker handler proxies the seller's SQLite report. Two Rust buyers and one seller run through a five-minute auction and two slices. The browser cancels, closes, downloads the fills and reconnects. The check verifies confirmed transactions and final SPL balances. Allow ten minutes. Both commands remove their temporary keys and ledger when they exit.
+
+Only test assets, generated wallets and synthetic prices enter these ledgers. The swap program and external market services are fixtures. These checks exercise the single-ledger configuration. They do not exercise Privy, live Jupiter swaps, private custody or a hosted Worker.
+
 ## Keys and secrets
 
 | Key | Held by | Used for |
@@ -25,6 +40,10 @@ Run `bash scripts/check-custody.sh` for an isolated LiteSVM check. To reproduce 
 Keys are passed in the environment, never read from files by the services. `.env.example` names every variable; `pnpm check:secrets` scans the tree for key material before a commit.
 
 ## Agent configuration
+
+* For buyer and house roles on the public ledger, put `BROKER_DB` on a writable persistent volume. The default is `broker.sqlite`. Before submitting a commitment the agent saves its encrypted price, quantity and salt. Keep the same wallet and database across restarts. The buyer recovers the opening against the confirmed book and must be online for the reveal window. It purges expired openings on the next tick. A lost database or missed window cannot be repaired by changing the bid. The losing lock can still be refunded after clearing. Private direct bids skip this store.
+
+* Use one house process per wallet. `HOUSE_INVENTORY_CAP` applies to each token mint in atoms. Before bidding, the house counts its wallet balance, unsold tokens in its mandates and possible purchases from outstanding bids. It skips its own sales. A pending resale record contains the public bidder and listing addresses. It is removed after a loss or after the house opens the resale. The listing determines the resale ID so a retry targets the same mandate. This protection is local to the bidding service. It cannot coordinate simultaneous independent operators with the same key.
 
 * Set `WORKER_URL` to the server origin. In single-ledger mode the seller uses only `/v1/fixtures`, served by the synthetic market in `scripts/agents-e2e.mjs`. The reference board and transaction history persist on that ledger. Never point this route at live data. The regular Worker returns 404, so no new sales proceed there. Clearing and refunds can continue without a quote.
 * In rollup mode the seller and reporter RPC sessions must both return the configured validator from `getIdentity` before the seller starts. This checks the destination. Verify hardware attestation and data rights separately.

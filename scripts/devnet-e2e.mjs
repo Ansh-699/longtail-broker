@@ -16,6 +16,8 @@
 //   node scripts/devnet-e2e.mjs --program <broker id> --swap <swap id> --l1 localnet \
 //     --keypair target/e2e/authority-keypair.json --send
 //
+// Add --restart-buyer <broker-agent binary> to test reveal recovery on a disposable local ledger.
+//
 // Devnet (spends SOL from --keypair, the program's upgrade authority, which
 // becomes the admin; the program must be deployed and not yet initialised):
 //
@@ -24,8 +26,12 @@
 // Without --send it prints the plan and sends nothing. Exit code 1 if a
 // check fails. `--swap` is the test venue in programs/broker/tests/mock_swap;
 // without it the slices are skipped.
-import { address, generateKeyPairSigner, lamports } from "@solana/kit";
-import { ATA_PROGRAM_ID, Data, SYSTEM_PROGRAM_ID, TOKEN_PROGRAM_ID, ZERO_ADDRESS, ataPda, instruction, newNonce, pda, r, rs, w, ws } from "rollup-kit-web";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { address, createKeyPairSignerFromPrivateKeyBytes, generateKeyPairSigner, lamports } from "@solana/kit";
+import { ATA_PROGRAM_ID, addressBytes, Data, SYSTEM_PROGRAM_ID, TOKEN_PROGRAM_ID, ZERO_ADDRESS, ataPda, instruction, newNonce, pda, r, rs, w, ws } from "rollup-kit-web";
 import { accountBytes, banner, devnetOnly, loadSigner, options, rpcFor, send } from "rollup-kit-web/scripts";
 import * as broker from "../clients/broker/src/index.ts";
 
@@ -85,7 +91,11 @@ async function refused(label, instructions, payer, code) {
 // --- wallets -------------------------------------------------------------
 if (o.send && !o.get("keypair")) throw new Error("--keypair <the program's upgrade authority>: only that key may send init_config");
 const admin = o.send ? await loadSigner(o.get("keypair")) : await generateKeyPairSigner();
-const [owner, agent, bob, carol, tokenMint, usdcMint] = await Promise.all([1, 2, 3, 4, 5, 6].map(() => generateKeyPairSigner()));
+const [owner, agent, carol, tokenMint, usdcMint] = await Promise.all([1, 2, 3, 4, 5].map(() => generateKeyPairSigner()));
+const buyerBin = o.get("restart-buyer");
+if (buyerBin && (!local || !o.send)) throw new Error("--restart-buyer needs a disposable local validator and --send");
+const seed = crypto.getRandomValues(new Uint8Array(32));
+const bob = await createKeyPairSignerFromPrivateKeyBytes(seed);
 if (!o.send) console.log("(dry run: instructions are built for placeholder wallets)");
 if (o.send && local) {
   const signature = await rpc.requestAirdrop(admin.address, lamports(20_000_000_000n)).send();
@@ -148,20 +158,53 @@ const bids = [
   { who: bob, px: 1_100_000n, qty: 300n * TOKEN },
   { who: carol, px: 1_200_000n, qty: 400n * TOKEN },
 ].map((bid) => ({ ...bid, salt: crypto.getRandomValues(new Uint8Array(32)), locked: broker.cost(bid.qty, bid.px) }));
+let buyer;
+if (buyerBin) {
+  const dir = mkdtempSync(`${tmpdir()}/broker-buyer-`);
+  process.on("exit", () => { buyer?.kill(); rmSync(dir, {recursive:true, force:true}); });
+  const start = () => spawn(buyerBin, ["--role","buyer"], {stdio: "inherit", env: {
+    PATH: process.env.PATH, L1_RPC_URL:o.l1, RUST_LOG:"info", BROKER_PROGRAM_ID:program,
+    BROKER_DB:`${dir}/bids.sqlite`, BUYER_KEYPAIRS_JSON: JSON.stringify([[...seed,...addressBytes(bob.address)]]),
+  }});
+  buyer = start();
+  const book = await broker.bookPda(program, listing);
+  const entry = async () => broker.decodeBook((await accountBytes(rpc, book)).data).entries.find(e => e.bidder === bob.address);
+  for (let n = 0; n < 80 && !await entry(); n++) await wait(200);
+  if ((await entry())?.px !== 0n) throw Error("buyer did not commit an unrevealed bid");
+  buyer.kill("SIGKILL");
+  await once(buyer,"exit");
+  buyer = start();
+  bids.shift();
+}
 for (const bid of bids) {
   const commitment = await broker.commitment(listing, bid.who.address, bid.px, bid.qty, bid.salt);
   await step(`place_bid (sealed) by ${bid.who.address.slice(0, 8)}`, [await P(broker.placeSealedBid, { bidder: bid.who.address, listing, usdcMint: U, commitment, locked: bid.locked })], bid.who);
 }
+const withdraw = await P(broker.withdrawListing, { mandate, listing, mint: T, usdcMint: U, agent: agent.address });
+await refused("withdraw before settlement", [withdraw], admin, 0x700c);
+await refused("the agent cannot cancel for the owner", [broker.cancelMandate(program, {owner: agent.address, mandate})], agent, 0x7001);
 await refused("clear before the deadline", [await P(broker.clear, { mandate, listing })], admin, 0x7008);
 await waitUntil(deadline, "the bidding deadline");
+await refused("a reveal that changes the price", [await P(broker.revealBid, {listing, bidder: bids[0].who.address, px: bids[0].px + 1n, qty: bids[0].qty, salt: bids[0].salt})], admin, 0x7015);
 for (const bid of bids) {
   await step(`reveal_bid of ${bid.who.address.slice(0, 8)}`, [await P(broker.revealBid, { listing, bidder: bid.who.address, px: bid.px, qty: bid.qty, salt: bid.salt })], admin);
+}
+if (buyer) {
+  const book = await broker.bookPda(program, listing);
+  const opened = async () => broker.decodeBook((await accountBytes(rpc, book)).data).entries.find(e => e.bidder === bob.address && e.px !== 0n);
+  for (let i = 0; i < 50 && !await opened(); i++) await wait(200);
+  const entry = await opened();
+  check("restarted Rust buyer opened its original commitment", entry?.px === 990_000n && entry.qty === 400n * TOKEN);
+  buyer.kill();
+  await once(buyer, "exit");
 }
 await waitUntil(deadline + BigInt(REVEAL_SECONDS), "the end of the reveal window");
 await step("clear", [await P(broker.clear, { mandate, listing })], admin);
 await step("settle", [await tokenAccount(carol.address, T), await P(broker.settle, { mandate, listing, winner: carol.address, mint: T, usdcMint: U })], admin);
 await step("claim_refund for the loser", [await P(broker.claimRefund, { listing, bidder: bob.address, usdcMint: U })], admin);
-await step("withdraw_listing", [await P(broker.withdrawListing, { mandate, listing, mint: T, usdcMint: U, agent: agent.address })], admin);
+await refused("the loser cannot collect twice", [await P(broker.claimRefund, { listing, bidder: bob.address, usdcMint: U })], agent, 0x7012);
+await step("withdraw_listing after the early attempt failed", [withdraw], admin);
+await step("withdraw_listing by another payer preserves the outcome", [withdraw], bob);
 await step("close_book", [await P(broker.closeBook, { mandate, listing, sink: await broker.vaultPda(program, mandate, U), agent: agent.address })], admin);
 
 let sliced = 0n;
@@ -169,8 +212,9 @@ let sliceUsdc = 0n;
 if (swap) {
   const [vaultT, vaultUsdc, poolT, poolUsdc] = await Promise.all([broker.vaultPda(program, mandate, T), broker.vaultPda(program, mandate, U), ataPda(pool, T), ataPda(pool, U)]);
   const route = [r(mandate), w(vaultT), w(vaultUsdc), w(poolT), w(poolUsdc), r(pool), r(TOKEN_PROGRAM_ID), w(poolUsdc)];
-  const slice = (qty, out) => P(broker.sliceSwap, { agent: agent.address, mandate, mint: T, usdcMint: U, qty, swapProgram: swap, route, routeData: new Data().u64(qty).u64(out).u8(0).done() });
+  const slice = (qty, out, swapProgram = swap) => P(broker.sliceSwap, { agent: agent.address, mandate, mint: T, usdcMint: U, qty, swapProgram, route, routeData: new Data().u64(qty).u64(out).u8(0).done() });
   // 50 tokens at a minimum of 0.80 need 40 dollars.
+  await refused("a route outside the configured swap program", [await slice(50n * TOKEN, 45n * USD, SYSTEM_PROGRAM_ID)], agent, 0x700f);
   await refused("a slice that pays under the minimum price", [await slice(50n * TOKEN, 40n * USD - 1n)], agent, 0x7010);
   await refused("a slice larger than the owner allowed", [await slice(51n * TOKEN, 51n * USD)], agent, 0x700d);
   await step("slice_swap: 50 tokens for 45 dollars", [await slice(50n * TOKEN, 45n * USD)], agent);
@@ -197,7 +241,102 @@ if (o.send) {
   const { book, blockT, proceeds, escrow } = await broker.listingAccounts(program, mandate, 0);
   const left = await Promise.all([book, blockT, proceeds, escrow, await broker.vaultPda(program, mandate, T), await broker.vaultPda(program, mandate, U)].map((account) => accountBytes(rpc, account)));
   check("no token account or book of the program is left open", left.every((account) => account === null));
+  if (buyerBin) await houseSale();
   const failed = results.filter((result) => !result.pass);
   console.log(`\n${results.length - failed.length} of ${results.length} checks passed`);
   process.exit(failed.length ? 1 : 0);
+}
+
+// Use the refunded bidder as a house on a second sale. Its inventory cap
+// must apply to both outstanding bids and tokens locked in resale vaults.
+async function houseSale() {
+  const qty = 200n * TOKEN;
+  const cap = 100n * TOKEN;
+  const dump = broker.dumpPx(qty, 10_000n * TOKEN, 10_000n * USD, 30);
+  const px = dump + (dump * 50n + 9999n) / 10_000n;
+  const price = broker.cost(cap, px);
+  const mint = {mint: T, usdcMint: U};
+  const open = async (id, seconds) => {
+    const mandate = await broker.mandatePda(program, owner.address, id);
+    const { listing, book } = await broker.listingAccounts(program, mandate, 0);
+    const sale = { ...mint, mandate, listing, agent: agent.address };
+    const deadline = (await chainTime()) + BigInt(seconds);
+    await step("house scenario: fund mandate " + id, [await P(broker.createMandate, {
+      ...sale, id, owner: owner.address, qtyTotal: qty, minPx: 800_000, maxSliceQty: TOKEN, minGap: 10, expiry: deadline + 3600n
+    })], owner);
+    await step("house scenario: list " + id, [await P(broker.listBlock, {
+      ...sale, n: 0, blockQty: qty, deadline, nonce: newNonce()
+    })], agent);
+    await step("house scenario: refresh price", [await post()], admin);
+    await step("house scenario: open " + id, [await P(broker.openAuction, {...sale, index: 0, refNonce})], agent);
+    const entries = async () => broker.decodeBook((await accountBytes(rpc, book)).data).entries.filter(e => e.bidder === bob.address);
+    return { sale, deadline, entries };
+  };
+  const settle = async sale => {
+    await step("house scenario: clear", [await P(broker.clear, sale)], admin);
+    await step("house scenario: settle", [await P(broker.settle, {...sale, winner: bob.address})], admin);
+    await step("house scenario: withdraw", [await P(broker.withdrawListing, sale)], admin);
+    await step("house scenario: close book", [await P(broker.closeBook, {...sale, sink: await broker.vaultPda(program, sale.mandate, U)})], admin);
+    await close(sale.mandate, owner);
+  };
+  const close = async (mandate, who) => step("house scenario: close mandate", [
+    await P(broker.closeMandate, { ...mint, mandate, owner: who.address, caller: who.address })
+  ], who);
+  const of = async (wallet, mint) => balance(await ataPda(wallet.address, mint));
+  const tokens = await of(owner, T);
+  const dollars = await of(owner, U);
+  const first = await open(1, AUCTION_SECONDS);
+  const dir = mkdtempSync(`${tmpdir()}/broker-house-`);
+  const start = () => spawn(buyerBin, ["--role","house"], {stdio: "inherit", env: {
+    PATH: process.env.PATH, L1_RPC_URL:o.l1, RUST_LOG:"info", BROKER_PROGRAM_ID:program,
+    HOUSE_INVENTORY_CAP:String(cap), HOUSE_AGENT:agent.address, BROKER_DB:`${dir}/bids.sqlite`,
+    HOUSE_KEYPAIR_JSON:JSON.stringify([...seed,...addressBytes(bob.address)]),
+  }});
+  let house = start();
+  const stop = async () => {
+    if (house.exitCode !== null || house.signalCode !== null) throw Error("house stopped unexpectedly");
+    house.kill("SIGKILL");
+    await once(house, "exit");
+  };
+  try {
+    for (let i = 0; i < 60 && !(await first.entries()).length; i++) await wait(200);
+    check("house committed without revealing", (await first.entries())[0]?.px === 0n);
+    await stop();
+    const other = await open(2, 100);
+    house = start();
+    await waitUntil(first.deadline + BigInt(REVEAL_SECONDS), "the house reveal");
+    const entry = (await first.entries())[0];
+    check("house recovered, priced at dump plus 50 bps and capped its bid", entry?.px === px && entry.qty === cap);
+    check("another auction cannot spend reserved inventory", !(await other.entries()).length);
+    await stop();
+    await settle(first.sale);
+    house = start();
+    const resales = async () => rpc.getProgramAccounts(program, { encoding: "base64", commitment: "confirmed",
+      filters: [{ dataSize: BigInt(broker.LAYOUTS.Mandate.size) }, { memcmp: {offset: BigInt(broker.LAYOUTS.Mandate.fields.owner), bytes: bob.address, encoding:"base58"} }]
+    }).send();
+    for (let i = 0; i < 65 && !(await resales()).length; i++) await wait(200);
+    const accounts = await resales();
+    if (accounts.length !== 1) throw Error("expected one funded house resale");
+    const resale = broker.decodeMandate(Buffer.from(accounts[0].account.data[0], "base64"));
+    check("after offline settlement the house listed only what it won, at cost",
+      resale.id === Buffer.from(addressBytes(first.sale.listing)).readBigUInt64LE() &&
+      resale.owner === bob.address && resale.agent === agent.address &&
+      resale.mint === T && resale.qtyTotal === cap && resale.minPx === px && resale.minGap === 60 &&
+      resale.maxSliceQty === cap / 20n && await balance(resale.vaultT) === cap && await of(bob, T) === 0n);
+    await stop();
+    await step("house scenario: refresh before restart", [await post()], admin);
+    house = start();
+    await wait(7000);
+    check("unsold inventory in the resale vault still counts after restart", !(await other.entries()).length && (await chainTime()) < other.deadline);
+    await stop();
+    await step("owner cancels competing sale during bidding", [broker.cancelMandate(program, {owner: owner.address, mandate: other.sale.mandate})], owner);
+    await settle(other.sale);
+    await close(accounts[0].pubkey, bob);
+    check("house and owner reconcile after the cancelled sale and resale close",
+      await of(bob, T) === cap && await of(bob, U) === 1_000n * USD - price &&
+      await of(owner, T) === tokens - cap && await of(owner, U) === dollars + price);
+  } finally {
+    house.kill();
+    rmSync(dir, {recursive:true, force:true});
+  }
 }

@@ -16,6 +16,7 @@
 //!   `127.0.0.1:8790`), `BROKER_MAX_TOKENS` (default 2). In rollup mode the
 //!   reporter key also keeps the program's fee payer funded in the rollup:
 //!   `PAYER_FLOOR_SOL` (default 0.02) and `PAYER_TOPUP_SOL` (default 0.05).
+//! - buyer and house: `BROKER_DB` retains encrypted openings across restarts.
 //! - buyer: `BUYER_KEYPAIRS_JSON`, a JSON array of keypairs.
 //! - house: `HOUSE_KEYPAIR_JSON`, `HOUSE_INVENTORY_CAP` (token atoms),
 //!   `HOUSE_AGENT` (the agent its own mandates name).
@@ -102,6 +103,7 @@ async fn main() -> Result<()> {
     }
     let reveal_secs = if config.bid_mode == bid_mode::COMMIT_REVEAL { config.reveal_secs } else { 0 };
 
+    let db = env("BROKER_DB").unwrap_or_else(|| "broker.sqlite".into());
     match role.as_str() {
         "seller" => {
             let wallet = match (env("PRIVY_APP_ID"), env("PRIVY_APP_SECRET"), env("PRIVY_WALLET_ID"), env("PRIVY_WALLET_ADDRESS")) {
@@ -170,7 +172,7 @@ async fn main() -> Result<()> {
                     None
                 }
             };
-            let log = Arc::new(Log::open(env("BROKER_DB").unwrap_or_else(|| "broker.sqlite".into()))?);
+            let log = Arc::new(Log::open(&db)?);
             let api = Arc::new(Api {
                 log: log.clone(),
                 model: model.clone(),
@@ -222,7 +224,7 @@ async fn main() -> Result<()> {
                 let kind = Kind::Buyer { discount_bps: 100 + 150 * index as u64, want: u64::MAX };
                 let key = Keypair::from_json(&key.to_string())?;
                 let rollup = rollup_for(key.clone()).await?;
-                bidders.push(Bidder::new(chain, l1.clone(), rollup, key, kind));
+                bidders.push(Bidder::new(chain, l1.clone(), rollup, key, kind, &db)?);
             }
             let last = bidders.pop().expect("at least one buyer");
             for bidder in bidders {
@@ -237,7 +239,7 @@ async fn main() -> Result<()> {
             };
             let key = Keypair::from_json(&need("HOUSE_KEYPAIR_JSON")?)?;
             let rollup = rollup_for(key.clone()).await?;
-            Bidder::new(chain, l1, rollup, key, kind).run().await
+            Bidder::new(chain, l1, rollup, key, kind, &db)?.run().await
         }
         other => bail!("unknown role {other}: seller, buyer or house"),
     }

@@ -10,7 +10,11 @@
 
 use std::time::Duration;
 
-use broker::state::{listing_status, mandate_status, Config, Listing, Mandate, CONFIG_SEED};
+use broker::{
+    auction::cost,
+    reference::dump_px,
+    state::{listing_status, mandate_status, Config, Listing, Mandate, CONFIG_SEED},
+};
 use broker_agent::{
     chain::{ata, read, Chain},
     net,
@@ -41,35 +45,129 @@ async fn the_agent_reads_and_writes_a_real_ledger() {
     assert_eq!(chain.validator, None, "the script runs in local mode");
     assert!(net::info(&rpc, &[0xEE; 32]).await.unwrap().is_none());
 
-    // The one mandate the script made, found by type, then by its agent.
-    let mandates = net::scan(&rpc, &program, &Mandate::DISC, Mandate::LEN, None).await.unwrap();
-    assert_eq!(mandates.len(), 1, "one mandate (the config is the same size and is not one)");
-    let (mandate_key, data) = &mandates[0];
+    // The initial mandate. The restart scenario adds two competing sales and a house resale.
+    let mandates = net::scan(&rpc, &program, &Mandate::DISC, Mandate::LEN, None)
+        .await
+        .unwrap();
+    let house = mandates.len() == 4;
+    assert_eq!(mandates.len(), if house { 4 } else { 1 });
+    let (mandate_key, data) = mandates
+        .iter()
+        .find(|(_, data)| read::<Mandate>(data).unwrap().id == 0)
+        .unwrap();
     let m: Mandate = read(data).unwrap();
     assert_eq!(*mandate_key, chain.mandate(&m.owner, m.id));
     assert_eq!((m.status, m.live), (mandate_status::CLOSED, 0));
     assert_eq!((m.qty_sold, m.proceeds), (450 * TOKEN, 525 * USD));
     let offset = core::mem::offset_of!(Mandate, agent);
-    let mine = net::scan(&rpc, &program, &Mandate::DISC, Mandate::LEN, Some((offset, &m.agent))).await.unwrap();
-    assert_eq!(mine.len(), 1);
-    let nobody = net::scan(&rpc, &program, &Mandate::DISC, Mandate::LEN, Some((offset, &[0xEE; 32]))).await.unwrap();
+    let mine = net::scan(
+        &rpc,
+        &program,
+        &Mandate::DISC,
+        Mandate::LEN,
+        Some((offset, &m.agent)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(mine.len(), mandates.len());
+    let nobody = net::scan(
+        &rpc,
+        &program,
+        &Mandate::DISC,
+        Mandate::LEN,
+        Some((offset, &[0xEE; 32])),
+    )
+    .await
+    .unwrap();
     assert!(nobody.is_empty());
 
     // Its listing, where the agent derives it.
-    let listings = net::scan(&rpc, &program, &Listing::DISC, Listing::LEN, None).await.unwrap();
-    assert_eq!(listings.len(), 1);
-    let (listing_key, data) = &listings[0];
+    let listings = net::scan(&rpc, &program, &Listing::DISC, Listing::LEN, None)
+        .await
+        .unwrap();
+    assert_eq!(listings.len(), if house { 3 } else { 1 });
+    let (listing_key, data) = listings
+        .iter()
+        .find(|(_, data)| read::<Listing>(data).unwrap().mandate == *mandate_key)
+        .unwrap();
     assert_eq!(*listing_key, chain.listing(mandate_key, 0));
     let l: Listing = read(data).unwrap();
     assert_eq!((l.status, l.withdrawn), (listing_status::SETTLED, 1));
-    assert_eq!((l.clear_qty, l.clear_px, l.proceeds), (400 * TOKEN, 1_200_000, 480 * USD));
-    assert!(net::info(&rpc, &chain.book(listing_key)).await.unwrap().is_none(), "the book was closed");
+    assert_eq!(
+        (l.clear_qty, l.clear_px, l.proceeds),
+        (400 * TOKEN, 1_200_000, 480 * USD)
+    );
+    assert!(
+        net::info(&rpc, &chain.book(listing_key))
+            .await
+            .unwrap()
+            .is_none(),
+        "the book was closed"
+    );
 
     // Balances at the addresses the agent derives.
-    assert_eq!(net::token_balance(&rpc, &ata(&m.owner, &m.mint)).await.unwrap(), 550 * TOKEN);
-    assert_eq!(net::token_balance(&rpc, &ata(&m.owner, &chain.usdc_mint)).await.unwrap(), 525 * USD);
-    assert_eq!(net::token_balance(&rpc, &ata(&l.winner, &m.mint)).await.unwrap(), 400 * TOKEN);
-    assert_eq!(net::token_balance(&rpc, &chain.vault(mandate_key, &m.mint)).await.unwrap(), 0, "a closed vault reads as empty");
+    let (house_qty, house_cost) = if house {
+        let dump = dump_px(200 * TOKEN, 10_000 * TOKEN, 10_000 * USD, 30).unwrap();
+        let floor = dump + (dump * 50).div_ceil(10_000);
+        let qty = 100 * TOKEN;
+        let payment = cost(qty, floor).unwrap();
+        for (key, data) in &mandates {
+            let other: Mandate = read(data).unwrap();
+            assert_eq!(*key, chain.mandate(&other.owner, other.id));
+            assert_eq!((other.status, other.live), (mandate_status::CLOSED, 0));
+            assert!(net::info(&rpc, &other.vault_t).await.unwrap().is_none());
+            assert!(net::info(&rpc, &other.vault_usdc).await.unwrap().is_none());
+            match other.id {
+                0 => continue,
+                1 => assert_eq!((other.qty_sold, other.proceeds), (qty, payment)),
+                2 => assert_eq!((other.qty_sold, other.proceeds), (0, 0)),
+                _ => {
+                    assert_ne!(other.owner, m.owner);
+                    assert_eq!((other.qty_total, other.min_px), (qty, floor));
+                    assert_eq!(
+                        net::token_balance(&rpc, &ata(&other.owner, &m.mint))
+                            .await
+                            .unwrap(),
+                        qty
+                    );
+                    assert_eq!(
+                        net::token_balance(&rpc, &ata(&other.owner, &chain.usdc_mint))
+                            .await
+                            .unwrap(),
+                        1_000 * USD - payment
+                    );
+                }
+            }
+        }
+        (qty, payment)
+    } else {
+        (0, 0)
+    };
+    assert_eq!(
+        net::token_balance(&rpc, &ata(&m.owner, &m.mint))
+            .await
+            .unwrap(),
+        550 * TOKEN - house_qty
+    );
+    assert_eq!(
+        net::token_balance(&rpc, &ata(&m.owner, &chain.usdc_mint))
+            .await
+            .unwrap(),
+        525 * USD + house_cost
+    );
+    assert_eq!(
+        net::token_balance(&rpc, &ata(&l.winner, &m.mint))
+            .await
+            .unwrap(),
+        400 * TOKEN
+    );
+    assert_eq!(
+        net::token_balance(&rpc, &chain.vault(mandate_key, &m.mint))
+            .await
+            .unwrap(),
+        0,
+        "a closed vault reads as empty"
+    );
 
     // A fresh wallet, funded by the local faucet.
     let mut seed = [0u8; 32];

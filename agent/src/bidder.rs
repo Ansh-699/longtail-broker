@@ -2,25 +2,34 @@
 //! auctions, bid by rule, reveal when the auction is commit-and-reveal, and
 //! claim their refund when they lose. The house then opens its own mandate
 //! for what it won.
-//!
-//! **Unverified**: this loop has never run against a cluster. The bids it
-//! places come from `rules::buyer_bid` and `rules::house_bid`, which are
-//! tested.
 
-use std::{collections::HashMap, io::Read, sync::Mutex};
+use std::{
+    collections::{HashMap, HashSet},
+    io::Read,
+    sync::Mutex,
+};
 
 use anyhow::{anyhow, Result};
 use broker::{
     auction::commitment,
-    state::{bid_mode, custody_kind, listing_status, Listing, Mandate, REF_MAX_AGE},
+    state::{
+        bid_mode, custody_kind, listing_status, mandate_status, Book, Listing, Mandate, REF_MAX_AGE,
+    },
     token::ATA_PROGRAM_ID,
 };
 use feed_kit::{
     now_s,
     rpc::Rpc,
-    solana::{b58, set_compute_unit_limit, sign_transaction, AccountMeta, Instruction, Keypair, Pubkey},
+    solana::{
+        b58, set_compute_unit_limit, sign_transaction, AccountMeta, Instruction, Keypair, Pubkey,
+    },
+};
+use ring::{
+    aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305},
+    digest,
 };
 use rollup_kit::account::Layout;
+use rusqlite::{params, Connection};
 
 use crate::{
     chain::{self, ata, read, Chain, SYSTEM_PROGRAM, TOKEN_PROGRAM},
@@ -37,6 +46,7 @@ pub enum Kind {
 
 #[derive(Clone, Copy)]
 struct Placed {
+    mint: Pubkey,
     px: u64,
     qty: u64,
     salt: [u8; 32],
@@ -51,10 +61,13 @@ pub struct Bidder {
     pub rollup: std::sync::Arc<Rpc>,
     pub key: Keypair,
     pub kind: Kind,
-    // ponytail: bids are remembered in memory. A restart between a sealed
-    // bid and its reveal forfeits that bid (the lock is still refundable by
-    // anyone); persist the salts if the buyers must survive restarts.
+    openings: Mutex<Connection>,
+    cipher: LessSafeKey,
     placed: Mutex<HashMap<Pubkey, Placed>>,
+}
+
+fn bid_nonce(hash: &Pubkey) -> Nonce {
+    Nonce::assume_unique_for_key(hash[..12].try_into().expect("commitment prefix"))
 }
 
 fn random_salt() -> Result<[u8; 32]> {
@@ -82,15 +95,123 @@ fn create_token_account(wallet: &Pubkey, mint: &Pubkey) -> Instruction {
 }
 
 impl Bidder {
-    pub fn new(chain: Chain, l1: std::sync::Arc<Rpc>, rollup: std::sync::Arc<Rpc>, key: Keypair, kind: Kind) -> Self {
-        Self {
+    pub fn new(
+        chain: Chain,
+        l1: std::sync::Arc<Rpc>,
+        rollup: std::sync::Arc<Rpc>,
+        key: Keypair,
+        kind: Kind,
+        db: &str,
+    ) -> Result<Self> {
+        let openings = Connection::open(if chain.validator.is_some() {
+            ":memory:"
+        } else {
+            db
+        })?;
+        openings.execute_batch(
+            "CREATE TABLE IF NOT EXISTS openings (
+            commitment BLOB PRIMARY KEY, ciphertext BLOB NOT NULL, expires INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS resale_queue (
+            bidder BLOB NOT NULL, listing BLOB NOT NULL, PRIMARY KEY (bidder, listing)
+        )",
+        )?;
+        // Only this local bidder signs this fixed domain. No key or plaintext opening goes to SQLite.
+        let secret = digest::digest(
+            &digest::SHA256,
+            &key.sign_message(b"broker/local-bid-recovery/v1"),
+        );
+        let cipher = LessSafeKey::new(
+            UnboundKey::new(&CHACHA20_POLY1305, secret.as_ref())
+                .map_err(|_| anyhow!("invalid bid recovery key"))?,
+        );
+        Ok(Self {
+            cipher,
+            openings: Mutex::new(openings),
             chain,
             l1,
             rollup,
             key,
             kind,
             placed: Mutex::new(HashMap::new()),
+        })
+    }
+
+    // Each commitment contains 256 random salt bits. Its first 96 bits give
+    // a fresh nonce. Store before sending in case the RPC response is lost.
+    fn save(&self, hash: &Pubkey, p: Placed, expires: i64) -> Result<()> {
+        let mut bytes = [p.px.to_le_bytes().as_slice(), &p.qty.to_le_bytes(), &p.salt].concat();
+        self.cipher
+            .seal_in_place_append_tag(bid_nonce(hash), Aad::from(hash), &mut bytes)
+            .map_err(|_| anyhow!("could not protect the bid opening"))?;
+        self.openings.lock().expect("openings").execute(
+            "INSERT INTO openings VALUES (?, ?, ?)",
+            params![hash, bytes, expires],
+        )?;
+        Ok(())
+    }
+
+    async fn recover(&self, listing: &Pubkey, l: &Listing) -> Result<Option<Placed>> {
+        let Some((owner, bytes)) = net::info(&self.rollup, &self.chain.book(listing)).await? else {
+            return Ok(None);
+        };
+        let book = read::<Book>(&bytes)?;
+        if owner != self.chain.program || book.listing != *listing {
+            return Err(anyhow!("unexpected bid book"));
         }
+        let me = self.key.pubkey();
+        let Some(entry) = book.entries.iter().find(|e| e.bidder == me) else {
+            return Ok(None);
+        };
+        let m: Mandate = read(
+            &self
+                .l1
+                .account(&l.mandate)
+                .await?
+                .ok_or_else(|| anyhow!("no mandate"))?,
+        )?;
+        if entry.px != 0 {
+            // Already revealed. The published quantity counts against the
+            // house limit even after the sealed opening has expired.
+            return Ok(Some(Placed {
+                mint: m.mint,
+                px: entry.px,
+                qty: entry.qty,
+                salt: [0; 32],
+                sealed: true,
+                revealed: true,
+                finished: false,
+            }));
+        }
+        if now_s() as i64 >= l.reveal_until {
+            return Ok(None);
+        }
+        let hash = &entry.commitment;
+        let mut bytes: Vec<u8> = self.openings.lock().expect("openings").query_row(
+            "SELECT ciphertext FROM openings WHERE commitment = ?",
+            [hash],
+            |row| row.get(0),
+        )?;
+        let data = self
+            .cipher
+            .open_in_place(bid_nonce(hash), Aad::from(hash), &mut bytes)
+            .map_err(|_| anyhow!("could not authenticate the bid opening"))?;
+        let mut input = rollup_kit::Reader(data);
+        let px = input.u64().map_err(|_| anyhow!("missing bid price"))?;
+        let qty = input.u64().map_err(|_| anyhow!("missing bid quantity"))?;
+        let salt = input.key().map_err(|_| anyhow!("missing bid salt"))?;
+        if commitment(listing, &me, px, qty, &salt) != *hash {
+            return Err(anyhow!("saved opening does not match this listing"));
+        }
+        Ok(Some(Placed {
+            mint: m.mint,
+            px,
+            qty,
+            salt,
+            sealed: true,
+            revealed: false,
+            finished: false,
+        }))
     }
 
     fn placed(&self, listing: &Pubkey) -> Option<Placed> {
@@ -99,6 +220,50 @@ impl Bidder {
 
     fn remember(&self, listing: Pubkey, placed: Placed) {
         self.placed.lock().expect("bids lock").insert(listing, placed);
+    }
+
+    fn pending_resales(&self) -> Result<HashSet<Pubkey>> {
+        let db = self.openings.lock().expect("openings");
+        let mut query = db.prepare("SELECT listing FROM resale_queue WHERE bidder = ?")?;
+        let rows = query.query_map([self.key.pubkey()], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn done(&self, listing: &Pubkey) -> Result<()> {
+        self.openings.lock().expect("openings").execute(
+            "DELETE FROM resale_queue WHERE bidder = ? AND listing = ?",
+            params![self.key.pubkey(), listing],
+        )?;
+        Ok(())
+    }
+
+    async fn inventory(&self, mint: &Pubkey) -> Result<u64> {
+        let me = self.key.pubkey();
+        let mut held = net::token_balance(&self.l1, &ata(&me, mint)).await?;
+        // Listing a resale moves inventory out of the wallet but does not sell it.
+        let owner = core::mem::offset_of!(Mandate, owner);
+        for (_, data) in net::scan(
+            &self.l1,
+            &self.chain.program,
+            &Mandate::DISC,
+            Mandate::LEN,
+            Some((owner, &me)),
+        )
+        .await?
+        {
+            let m = read::<Mandate>(&data)?;
+            if m.mint == *mint && m.status != mandate_status::CLOSED {
+                held = held.saturating_add(m.remaining());
+            }
+        }
+        // A bid can win its entire quantity. Keep room for it until it
+        // loses or the win has been moved to a resale mandate.
+        for p in self.placed.lock().expect("bids lock").values() {
+            if p.mint == *mint && !p.finished {
+                held = held.saturating_add(p.qty);
+            }
+        }
+        Ok(held)
     }
 
     async fn submit(&self, rpc: &Rpc, instruction: Instruction) -> Result<String> {
@@ -117,14 +282,88 @@ impl Bidder {
     }
 
     pub async fn tick(&self) -> Result<()> {
+        self.openings
+            .lock()
+            .expect("openings")
+            .execute("DELETE FROM openings WHERE expires <= ?", [now_s() as i64])?;
         // Listings live in the rollup once delegated; in local mode on mainnet.
-        let listings = net::scan(&self.rollup, &self.chain.program, &Listing::DISC, Listing::LEN, None).await?;
+        let listings = net::scan(
+            &self.rollup,
+            &self.chain.program,
+            &Listing::DISC,
+            Listing::LEN,
+            None,
+        )
+        .await?;
+        // Restore commitments before considering any new bids. A restart
+        // must not let a second auction spend the house's reserved inventory.
+        let mut new_bids = true;
+        let pending = if matches!(self.kind, Kind::House { .. }) {
+            self.pending_resales()?
+        } else {
+            HashSet::new()
+        };
+        for (key, data) in &listings {
+            let l = read::<Listing>(data)?;
+            if pending.contains(key) && l.status != listing_status::OPEN {
+                if l.winner != self.key.pubkey() {
+                    self.done(key)?;
+                } else if self.placed(key).is_none() {
+                    // The book may have been closed during a restart. Only
+                    // a confirmed win on a queued listing can start a resale.
+                    let m = read::<Mandate>(
+                        &self
+                            .l1
+                            .account(&l.mandate)
+                            .await?
+                            .ok_or_else(|| anyhow!("no mandate"))?,
+                    )?;
+                    self.remember(
+                        *key,
+                        Placed {
+                            mint: m.mint,
+                            px: l.clear_px,
+                            qty: l.clear_qty,
+                            salt: [0; 32],
+                            sealed: true,
+                            revealed: true,
+                            finished: false,
+                        },
+                    );
+                }
+            }
+            if l.mode != bid_mode::COMMIT_REVEAL || self.placed(key).is_some() {
+                continue;
+            }
+            if l.status == listing_status::OPEN
+                || (l.status == listing_status::CLEARED && l.winner == self.key.pubkey())
+            {
+                match self.recover(key, &l).await {
+                    Ok(Some(p)) => {
+                        self.remember(*key, p);
+                        tracing::info!("recovered bid for {}", b58(key));
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!("listing {}: {error:#}", b58(key));
+                        new_bids = false;
+                    }
+                }
+            }
+        }
         for (key, data) in listings {
-            let step = async { self.on_listing(&key, &read::<Listing>(&data)?).await };
-            if let Err(error) = step.await {
+            let l = read::<Listing>(&data)?;
+            if !new_bids && self.placed(&key).is_none() {
+                continue;
+            }
+            if let Err(error) = self.on_listing(&key, &l).await {
                 tracing::debug!("listing {}: {error:#}", b58(&key));
             }
         }
+        self.placed
+            .lock()
+            .expect("bids lock")
+            .retain(|_, p| !p.finished);
         Ok(())
     }
 
@@ -151,7 +390,10 @@ impl Bidder {
                 let bid = match &self.kind {
                     Kind::Buyer { discount_bps, want } => rules::buyer_bid(slot.slot.value.max(0) as u64, *discount_bps, *want, l.block_qty, l.min_px, usdc),
                     Kind::House { inventory_cap, .. } => {
-                        let held = net::token_balance(&self.l1, &ata(&me, &m.mint)).await?;
+                        if m.owner == me {
+                            return Ok(());
+                        }
+                        let held = self.inventory(&m.mint).await?;
                         rules::house_bid(l.block_qty, l.min_px, &pool, inventory_cap.saturating_sub(held), usdc)
                     }
                 };
@@ -161,20 +403,51 @@ impl Bidder {
                 }
                 let sealed = l.mode == bid_mode::COMMIT_REVEAL;
                 let salt = if sealed { random_salt()? } else { [0; 32] };
+                let placed = Placed {
+                    mint: m.mint,
+                    px: bid.px,
+                    qty: bid.qty,
+                    salt,
+                    sealed,
+                    revealed: false,
+                    finished: false,
+                };
                 let instruction = if sealed {
-                    c.place_sealed_bid(&me, key, &commitment(key, &me, bid.px, bid.qty, &salt), bid.locked)
+                    let hash = commitment(key, &me, bid.px, bid.qty, &salt);
+                    self.save(&hash, placed, l.reveal_until)?;
+                    c.place_sealed_bid(&me, key, &hash, bid.locked)
                 } else if private {
-                    c.place_bid_private(&me, key, bid.px, bid.qty, &chain::book_nonce(&self.rollup, c, key).await?, &l.custody_nonce)
+                    c.place_bid_private(
+                        &me,
+                        key,
+                        bid.px,
+                        bid.qty,
+                        &chain::book_nonce(&self.rollup, c, key).await?,
+                        &l.custody_nonce,
+                    )
                 } else {
                     c.place_bid(&me, key, bid.px, bid.qty)
                 };
                 // Refused with AuctionClosed until the agent has opened it: tried again next tick.
                 self.submit(&self.rollup, instruction).await?;
-                self.remember(*key, Placed { px: bid.px, qty: bid.qty, salt, sealed, revealed: false, finished: false });
+                self.remember(*key, placed);
             }
             (listing_status::OPEN, Some(p)) if p.sealed && !p.revealed && now >= l.deadline && now < l.reveal_until => {
-                self.submit(&self.rollup, c.reveal_bid(key, &me, p.px, p.qty, &p.salt)).await?;
-                self.remember(*key, Placed { revealed: true, ..p });
+                if matches!(self.kind, Kind::House { .. }) {
+                    self.openings.lock().expect("openings").execute(
+                        "INSERT OR IGNORE INTO resale_queue VALUES (?, ?)",
+                        params![me, key],
+                    )?;
+                }
+                self.submit(&self.rollup, c.reveal_bid(key, &me, p.px, p.qty, &p.salt))
+                    .await?;
+                self.remember(
+                    *key,
+                    Placed {
+                        revealed: true,
+                        ..p
+                    },
+                );
             }
             (status, Some(p)) if status != listing_status::OPEN && !p.finished => {
                 if l.winner != me {
@@ -192,10 +465,33 @@ impl Bidder {
                         self.submit(&self.rollup, refund).await?;
                     }
                 } else if let (Kind::House { agent, .. }, listing_status::SETTLED) = (&self.kind, status) {
-                    // Sell what was won, never below what it cost.
-                    let m: Mandate = read(&self.l1.account(&l.mandate).await?.ok_or_else(|| anyhow!("no mandate"))?)?;
-                    let create = c.create_mandate(&me, now as u64, agent, &m.mint, l.clear_qty, l.clear_px, (l.clear_qty / 20).max(1), 60, now + 7 * 86_400);
-                    self.submit(&self.l1, create).await?;
+                    // Retrying after a lost RPC response targets the same
+                    // mandate, even if the first attempt already landed.
+                    let id = u64::from_le_bytes(key[..8].try_into().expect("listing prefix"));
+                    if let Some(data) = self.l1.account(&c.mandate(&me, id)).await? {
+                        let resale = read::<Mandate>(&data)?;
+                        if resale.owner != me
+                            || resale.mint != p.mint
+                            || resale.qty_total != l.clear_qty
+                            || resale.min_px != l.clear_px
+                        {
+                            return Err(anyhow!("conflicting resale mandate"));
+                        }
+                    } else {
+                        let create = c.create_mandate(
+                            &me,
+                            id,
+                            agent,
+                            &p.mint,
+                            l.clear_qty,
+                            l.clear_px,
+                            (l.clear_qty / 20).max(1),
+                            60,
+                            now + 7 * 86_400,
+                        );
+                        self.submit(&self.l1, create).await?;
+                    }
+                    self.done(key)?;
                 } else if status != listing_status::SETTLED {
                     // The winner waits for `settle`, which anyone may send.
                     return Ok(());
