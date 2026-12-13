@@ -1,4 +1,5 @@
 // Read-only market data. There is no RPC, signing or custody route.
+import { observe } from "../../worker/src/watch.ts";
 import { PRO_BASE, POOLS, isMarketSymbol, marketBatch, QUOTE_LIFETIME } from "./coingecko.ts";
 
 const pages = new Map([
@@ -60,10 +61,29 @@ async function market(request, key) {
   return select(await pending);
 }
 
+const halfHour = 1800;
+async function history(store) {
+  const entries = await store.get("watch-v1", "json") ?? [];
+  return entries.filter(item => item.asOf <= now() && item.asOf > now() - halfHour);
+}
+
 export default {
+  async scheduled(event, env) {
+    const batch = await readMarket(env.COINGECKO_API_KEY, "https://broker.ansht.in/__cache/solana-usdc-v2");
+    const fresh = Object.values(batch.quotes).filter(Boolean).map(observe);
+    const previous = await history(env.WATCH);
+    const rows = [...fresh,...previous.filter(row =>
+      !fresh.some(q => q.symbol === row.symbol && q.asOf === row.asOf))];
+    await env.WATCH.put("watch-v1", JSON.stringify(rows.slice(0,12)), { expirationTtl: halfHour });
+  },
   async fetch(request, env) {
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, "") || "/";
+    if (path === "/v1/watch") {
+      if (request.method !== "GET") return empty(405);
+      if (!env.WATCH) return unavailable();
+      return json({ decisions:await history(env.WATCH), attribution:"Data by CoinGecko API and GeckoTerminal" });
+    }
     if (path === "/v1/market") return request.method === "GET" ? market(request, env.COINGECKO_API_KEY) : empty(405);
     if (request.method !== "GET" && request.method !== "HEAD") return empty(405);
     if (path === "/favicon.ico") return empty(204);

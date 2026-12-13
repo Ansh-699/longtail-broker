@@ -2,7 +2,7 @@
 
 Next.js app router pages on Privy and `clients/broker`. [Run the local sale simulator](../README.md#simulate-a-sale) with no keys.
 
-The [hosted simulator](../deploy/cloudflare/README.md) sets `NEXT_PUBLIC_BROKER_REHEARSAL=1` and `NEXT_PUBLIC_BROKER_SAME_ORIGIN=1`. It polls `GET /v1/market` for JUP/USDC or `GET /v1/market?symbol=PRCL` for PRCL/USDC. Both tokens have six decimals. Switching tokens clears the old draft and floor. Saved runs validate their own mint and pool addresses before replay. The market calculator and sale form reject stale prices. Auction and slice decisions reuse the opening snapshot for a replay of up to four hours. Buyers, transactions and alternate scenarios are simulated. The local offline build retains a separate nine-decimal FIXT example.
+The [hosted simulator](../deploy/cloudflare/README.md) sets `NEXT_PUBLIC_BROKER_REHEARSAL=1` and `NEXT_PUBLIC_BROKER_SAME_ORIGIN=1`. It polls `GET /v1/market` for JUP/USDC or `GET /v1/market?symbol=PRCL` for PRCL/USDC. Both tokens have six decimals. The hosted home page also reads `GET /v1/watch` for the last 30 minutes of scheduled checks. Expand a decision to see the buy flow and price limit. The draft tests the next slice and the shortest possible schedule before opening a simulation. Switching tokens clears the old draft and floor. Saved runs validate their own mint and pool addresses before replay. The market calculator and sale form reject stale prices. Auction and slice decisions reuse the opening snapshot for a replay of up to four hours. Buyers, transactions and alternate scenarios are simulated. The local offline build retains a separate nine-decimal FIXT example.
 
 | Page | File | Shows |
 | --- | --- | --- |
@@ -13,7 +13,7 @@ The [hosted simulator](../deploy/cloudflare/README.md) sets `NEXT_PUBLIC_BROKER_
 
 `features/model.ts` handles prices, forms and balances. `features/rehearsal.ts` runs the auction and slice rules for both market-backed and offline simulations. `features/execution.ts` checks the agent report against the vault totals before display and exports logged fills as CSV. Run `pnpm test` at the repository root to check all three. `features/chain.ts` reads the program and the Worker; `features/use-broker.ts` are the polling hooks. `app/attribution.tsx` is CoinGecko's attribution, in the footer and beside every card and chart with CoinGecko data; `features/attribution.test.ts` checks it is there.
 
-On 12 Dec 2026 the app passed type checking and a production build with `next build --webpack` (Next 16.3.5, Privy 3.42.0 and Solana Kit 8.6.0). Against the fixture server, all seven route and attribution checks in `scripts/smoke-web.sh` passed. A live Privy session and deployed program remain unverified.
+On 12 Dec 2026 the app passed type checking and a production build with `next build --webpack` (Next 16.3.5, Privy 3.42.0 and Solana Kit 8.6.0). Against the fixture server, all seven route and attribution checks in `scripts/smoke-web.sh` passed. The [devnet exercise](../README.md#what-is-verified-and-what-is-not) used test wallets. Live Privy login remains unverified.
 
 One provisioned agent wallet serves the app. Per-user wallet and policy creation remain open. The verified build uses Next.js. The optional vinext commands require additional dependencies.
 

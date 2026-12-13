@@ -1,6 +1,6 @@
 # Broker simulation on Cloudflare
 
-[Broker](https://broker.ansht.in) serves four pages and one read-only market endpoint. It simulates bids and payouts with real JUP/USDC or PRCL/USDC market inputs. No wallet, RPC, signing service or database is connected.
+[Broker](https://broker.ansht.in) serves four pages and two read-only endpoints. It simulates bids and payouts with real JUP/USDC or PRCL/USDC market inputs. No wallet, RPC, signing service or database is connected.
 
 ## Market inputs
 
@@ -12,6 +12,12 @@ The Worker sums signed five-minute net buy volume in dollars across eligible poo
 
 The Worker caches normalized data for up to 90 seconds per location. The planner polls once a minute, and both the Worker and the form refuse observations three minutes old or older. The timestamp describes the upstream HTTP observation, not a swap. A new run freezes that observation in tab storage for deterministic replay for up to four hours. The CSV includes simulated fills only.
 
+## Agent watch
+
+Every five minutes a scheduled event makes one fixed batch request and runs the same [slice checks](../../worker/src/watch.ts) as the mandate form. This adds at most 288 scheduled market reads a day under normal operation. The read-only `/v1/watch` endpoint cannot trigger jobs. It shows the last 30 minutes of checks. A separate Workers KV namespace receives one write per successful tick. Each batch expires in 30 minutes. Rows age out of the public feed by their original timestamps even if a later batch includes them. Allow for KV replication and cron propagation after deploying.
+
+Each market gets an independent example. The proposal is the smallest of remaining quantity, a 50-token ceiling and a tenth of positive net buys. Impact rounds up to the nearest basis point. The fee-adjusted USDC quote must cover a floor at 95% of that observation’s midpoint. There is no custody or signing route. To stop the watch, remove the cron from the Worker triggers.
+
 ## Rebuild locally
 
 Use Node 24.10+, Chrome, pnpm 10 and Wrangler 4.136.3. Install the repository and web dependencies as described in the root README. Put only the server-side `COINGECKO_API_KEY` in a restricted environment file outside the repository. Building needs no key. The build captures HTML and React Server Component responses from Next.js on port 17886 and replaces the generated public directory.
@@ -19,7 +25,7 @@ Use Node 24.10+, Chrome, pnpm 10 and Wrangler 4.136.3. Install the repository an
 ```sh
 cd deploy/cloudflare
 node prepare.mjs
-wrangler dev --local --config wrangler.json --port 8924 --inspector-port 9924 --env-file "$HOME/.config/broker/market.env"
+wrangler dev --test-scheduled --local --config wrangler.json --port 8924 --inspector-port 9924 --env-file "$HOME/.config/broker/market.env"
 ```
 
 Run `node verify.mjs` in a second terminal from this directory. The Playwright check covers both live markets, cross-market rejection, animation controls, reduced motion, auction, floor protection, payout, report persistence, fill inspection, CSV, mobile routes, rejected writes and recovery from a stale quote.

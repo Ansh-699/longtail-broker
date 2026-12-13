@@ -1,3 +1,4 @@
+import { inspectSlice, observe } from "../../worker/src/watch.ts";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { ATTRIBUTION, JUP, JUP_POOLS, PRCL, PRCL_POOLS, QUOTE_LIFETIME, type Snapshot } from "../../worker/src/coingecko.ts";
 import { dumpNow } from "./model.ts";
@@ -68,4 +69,12 @@ describe("market-backed simulations", () => {
     expect(loadPractice(JSON.stringify({ ...plan, started: started + QUOTE_LIFETIME }), started + 900)).toBeNull();
     expect(loadPractice(JSON.stringify(plan), started + REPLAY_LIFETIME)).toBeNull();
   });
+});
+
+it("audits both sides of the scheduled slice decision without advancing the mandate", () => {
+  expect(observe(quote)).toMatchObject({reason:"flow",qty:"0",out:null});
+  expect(observe({...quote,flow:"600000000"})).toMatchObject({qty:"50000000",reason:"eligible",impact:2});
+  expect(inspectSlice(1000n,0n,1000n,quote,1n).reason).toBe("disabled");
+  expect(inspectSlice(1000n,100n,1000n,{...quote,rToken:"5000"},1n).reason).toBe("impact");
+  expect(inspectSlice(1000n,100n,1000n,quote,9999999999n).reason).toBe("floor");
 });

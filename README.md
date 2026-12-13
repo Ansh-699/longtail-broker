@@ -1,18 +1,20 @@
-# Broker
+# Broker · Long Tail AI Agents
 
-[Simulate a sale](https://broker.ansht.in) using current Solana JUP/USDC or PRCL/USDC pool prices, depth and net buying from CoinGecko. Bids and fills are simulated. No wallet is connected and no funds move. [See the stack respond to order size · 6 seconds](docs/preview.mp4?raw=1) · [Cloudflare build and verification](deploy/cloudflare/README.md)
+**A seller sets a minimum price and a deadline. Broker can decline to sell.** A sealed block auction tries to find a buyer for size. The remaining sale can proceed in slices only when net demand, modeled impact and the price floor allow it.
 
-An agent that sells a block of a thinly traded Solana token without dumping it. The owner moves tokens into a vault and states limits: a minimum price, a largest slice, a deadline. The agent offers the whole block in a sealed-bid auction, settles with the winner, relists if nobody met the reserve, then works what is left into the market's own buying in small slices. A report sets the price it achieved against what dumping everything at once was estimated to fetch.
+[Open Broker](https://broker.ansht.in) · [Review a mandate](https://broker.ansht.in/new) · [Read recent decisions](https://broker.ansht.in/v1/watch) · [Review the devnet evidence](#what-is-verified-and-what-is-not)
 
-Long Tail hackathon, AI Agents track. A Pinocchio program, a Rust agent, a MagicBlock rollup, Privy, CoinGecko's onchain data, a Cloudflare Worker and a Next.js app, built on [rollup-kit](../rollup-kit).
+## What the agent does with the browser closed
+
+**Agent watch** runs every five minutes on Cloudflare. A single CoinGecko pool request covers JUP and PRCL. For each available market it evaluates an independent 1,000-token example with a 50-token slice ceiling and a floor 5% below the observed midpoint. Expand a row to see the demand, impact and modeled proceeds. Each observation stands alone. The monitor has no wallet and never executes an order.
+
+**Your own limits** stay in the browser simulator. On the mandate page, edit the floor, slice size and minimum gap. **Next slice** displays the first failing rule and warns if even a full-size slicing schedule after a five-minute auction misses the deadline. A zero slice cap disables swaps. Change tokens to clear the old price floor.
+
+**Signed execution** is a separate Rust seller and buyer workflow. The seller reads a funded mandate, checks the chain, logs the decision and can resume after a restart. Privy server wallets, Jupiter execution and optional model-based language features require separate configuration. The hosted example uses deterministic rules and a narrow sentence parser. No language model can authorize a transfer.
 
 **Use test funds only.** Normal builds with a real program ID refuse private custody because the current ephemeral token program can leave balances frozen. Use single-ledger SPL custody with commit and reveal for rehearsals. The [runbook](docs/runbook.md#private-custody-restrictions) covers the separate local test build and recovery limits. Real-money use also requires independent price validation and live tests of the signing and swap services.
 
 The program enforces the owner's minimum price, maximum slice size, minimum gap and expiry. The owner can cancel a mandate and close it when its listings have settled. Only the owner receives the remaining vault balances. The language model can suggest terms and write explanations. It has no signing key.
-
-[One-minute walkthrough](docs/broker.mp4) · [English captions](docs/broker.srt)
-
-The video shows the earlier interface with synthesized narration. The screenshots below show offline examples.
 
 ## Test a signed sale
 
@@ -46,9 +48,7 @@ These examples use invented market data. The recorded mandate uses account bytes
 | --- | --- |
 | ![Planner](docs/screenshots/home.png) | **Planner**. Move the slider to size the 3D block and see how an immediate sale changes the average price. The preview has a pause control and respects reduced motion. |
 | ![Draft](docs/screenshots/draft.png) | **Example sentence**. Edit the numbers and check the terms before starting. |
-| ![Simulation](docs/screenshots/simulation.png) | **Rehearsal**. The price drop stops the first slice. [Phone view](docs/screenshots/simulation-mobile.png) |
-| ![New mandate: the form and the market panel](docs/screenshots/new-mandate.png) | **New mandate** (fixture data). The owner enters sale limits and sees how much an immediate sale could return at the estimated pool depth. |
-| ![A mandate: progress, the auction result and the agent's decisions](docs/screenshots/mandate.png) | **Mandate** (fixture data). Sold in the auction, sold in slices, what is left; every decision on the timeline with its rule and transaction. |
+| ![Simulation](docs/screenshots/simulation.png) | **Rehearsal**. The price drop stops the first slice. |
 | ![The report: achieved price against the dump estimate, with the market line](docs/screenshots/report.png) | **Report** (fixture data). The +21.69% compares the average per token for 450 FIXT sold with an estimate for selling 1,000 at once. The remaining 550 are unsold. Use the arrows below the chart to inspect each fill against the deepest pool’s 15-minute closes and the estimate. |
 
 ## What is verified and what is not
@@ -105,9 +105,18 @@ Not verified:
 
 ## Built from 1 Dec 2026
 
-Everything in this repository was written in the hackathon window: the first commit is from 9 Dec 2026 and `git log` shows each step. That covers the program and its tests, the TypeScript client, the agent, the Worker, the app and the scripts. It is built on rollup-kit (`../rollup-kit`), written in the same window and, as its README says, extracted from the author's earlier Equinox v2.
+From 9 December we built the Pinocchio mandate, sealed auction, Rust seller and buyers, recovery log, quote checks and web app. On 13 December we added scheduled market checks and the preflight for user-defined limits. The public repository is a reviewed source snapshot.
 
 ## Setup
+
+```sh
+git clone https://github.com/Ansh-699/longtail-rollup-kit.git rollup-kit
+git -C rollup-kit checkout 393ccc8f37169e34152902b6f7e5bac47e758cb0
+git clone https://github.com/Ansh-699/longtail-broker.git broker
+cd broker
+```
+
+See the [environment example](.env.example) for service settings. The [Cloudflare guide](deploy/cloudflare/README.md) includes the command to exercise a scheduled observation locally.
 
 From a clean clone, with rollup-kit beside this repository (the path dependencies point at `../rollup-kit`):
 

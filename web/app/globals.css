@@ -327,3 +327,20 @@ th:nth-child(4), td:nth-child(4) { white-space: nowrap; }
   background: var(--page); font-size: 14px; font-weight: 600;
 }
 .market-picker:hover { border-color: var(--ink); }
+
+.watch,.slice-check { margin:26px 0; padding:clamp(16px,3vw,30px); border:1px solid var(--line); border-radius:18px; background:var(--paper); color:var(--ink); min-width:0 }
+.watch h2,.slice-check h3 { margin:0; line-height:1.2 }
+.watch .row,.slice-check .row { flex-wrap:wrap; gap:12px }
+.watch p,.slice-check p { font-size:14px; color:var(--muted); line-height:1.5; margin:12px 0 }
+.slice-check { padding:16px; margin:16px 0; border-left:3px solid var(--accent) }
+.slice-check .error { color:var(--bad) }
+.watch details { border-top:1px solid var(--line) }
+.watch summary { cursor:pointer; display:grid; grid-template-columns:130px 1fr auto; padding:15px 0; gap:10px; align-items:center; font-weight:600 }
+.watch time,.watch b { font:13px var(--mono); font-variant-numeric:tabular-nums }
+.watch summary:hover,.watch summary:focus-visible { color:var(--auction) }
+.watch b::after { content:" +"; color:var(--auction) }
+.watch details[open] b::after { content:" −" }
+@media (max-width:650px) {
+  .watch summary { grid-template-columns:1fr auto; font-size:14px }
+  .watch summary span { grid-row:2; grid-column:1 / -1 }
+}

@@ -4,6 +4,8 @@
   "compatibility_date": "2026-09-22",
   "workers_dev": false,
   "preview_urls": false,
+  "kv_namespaces": [{ "binding": "WATCH" }],
+  "triggers": { "crons": ["*/5 * * * *"] },
   "assets": {
     "directory": "./public",
     "binding": "ASSETS",

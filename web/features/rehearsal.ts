@@ -1,7 +1,8 @@
 /** Replay the same market observation after a tab refresh. Tests and offline
  * demos can still run against the deterministic nine-decimal fixture. */
+import { inspectSlice } from "../../worker/src/watch.ts";
 import { JUP, POOLS, TOKENS, isMarketSymbol, QUOTE_LIFETIME, type Snapshot } from "../../worker/src/coingecko.ts";
-import { PX_SCALE, cost, meetsMin, minBidQty } from "../../clients/broker/src/index.ts";
+import { PX_SCALE, cost, minBidQty } from "../../clients/broker/src/index.ts";
 import { dumpNow, formatPx, formatUnits, formatUsdc, readForm, type Decision, type Depth, type FormInput, type Report } from "./model.ts";
 
 export const PRACTICE = process.env.NEXT_PUBLIC_BROKER_REHEARSAL === "1" ||
@@ -53,19 +54,16 @@ type Phase = "Auction" | "Slicing" | "Sold" | "Expired" | "Cancelled" | "Closed"
 
 const qtyText = (qty: bigint) => formatUnits(qty, TOKEN.decimals, TOKEN.decimals);
 const price = (px: bigint) => formatPx(px, TOKEN.decimals);
-const min = (a: bigint, b: bigint) => a < b ? a : b;
 
 /** Mirrors agent/src/rules.rs. The program rounds payment up and quote
  * impact up, even when one token atom would cross the limit. */
 export function slicePlan(left: bigint, max: bigint, netBuy: bigint, depth: Depth, minPx: bigint) {
-  const qty = min(left, min(max, netBuy / 10n));
-  if (qty === 0n) return { wait: max === 0n ? "You disabled market sales." : "No net buying in the last five minutes." };
-  const total = BigInt(depth.rToken) + qty;
-  const impact = (qty * 10_000n + total - 1n) / total;
-  if (impact > 50n) return { wait: `A ${qtyText(qty)} token sale would move the price by ${impact} bps. The limit is 50 bps.` };
-  const quote = dumpNow(depth, qty);
-  if (!quote || !meetsMin(qty, quote.usdc, minPx)) return { wait: "The pool quote falls below your floor." };
-  return { qty, usdc: quote.usdc, impact: Number(impact) };
+  const { reason, qty, impact, out } = inspectSlice(left, max, netBuy, depth, minPx);
+  if (reason === "disabled") return { wait: "You disabled market sales." };
+  if (reason === "flow") return { wait: "No net buying in the last five minutes." };
+  if (reason === "impact") return { wait: `A ${qtyText(qty)} token sale would move the price by ${impact} bps. The limit is 50 bps.` };
+  if (reason === "floor" || out === null) return { wait: "The pool quote falls below your floor." };
+  return { qty, usdc: out, impact };
 }
 
 export function clearBlock(qty: bigint, floor: bigint, depth: Depth, demand: boolean, opened = depth) {

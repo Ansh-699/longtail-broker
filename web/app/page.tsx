@@ -5,7 +5,7 @@ import { useState } from "react";
 import type { MandateRow } from "../features/chain.ts";
 import { useMandates, useNow, useReport, useToken } from "../features/use-broker.ts";
 import { TOKENS, type MarketSymbol } from "../../worker/src/coingecko.ts";
-import { MarketPicker, MarketStats, MarketUnavailable } from "./market.tsx";
+import { Watch, MarketPicker, MarketStats, MarketUnavailable } from "./market.tsx";
 import { useMarket, usePractice } from "../features/use-practice.ts";
 import { countdown, formatUsdc, formatUnits, saleProgress, statusChip } from "../features/model.ts";
 import { DEPTH, LIVE, PRACTICE, TOKEN } from "../features/rehearsal.ts";
@@ -92,6 +92,7 @@ function Planner({ loginLabel, login }: { loginLabel: string | null; login: () =
       <MarketStats quote={market.quote} />
       <p className="footnote">Constant-product estimate. Concentrated liquidity could return more. No orders are submitted.</p>
     </> : <p className="footnote">Synthetic pool of 10,000 FIXT and 11,800 USDC with a 0.30% fee. Concentrated liquidity could return more.</p>}
+    {LIVE && <Watch symbol={symbol} />}
     {!PRACTICE && sample && <Link className="action" href={`/m/${sample}`}>View sample mandate</Link>}
   </>;
 }

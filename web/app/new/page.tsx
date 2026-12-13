@@ -9,7 +9,7 @@ import { dumpNow, formatPx, formatUnits, formatUsdc, inputFromParsed, parseUnits
 import { DEFAULT_TERMS, DEPTH, EXAMPLE, LIVE, PRACTICE, TOKEN, exampleSentence, readShorthand, validQuote } from "../../features/rehearsal.ts";
 import { useAction, useDepth, useToken } from "../../features/use-broker.ts";
 import { TOKENS, isMarketSymbol, type MarketSymbol } from "../../../worker/src/coingecko.ts";
-import { MarketPicker, MarketStats, MarketUnavailable } from "../market.tsx";
+import { SliceCheck, MarketPicker, MarketStats, MarketUnavailable } from "../market.tsx";
 import { savePractice, useMarket } from "../../features/use-practice.ts";
 import { Attribution } from "../attribution.tsx";
 import { DepthChart } from "../depth-chart.tsx";
@@ -192,6 +192,7 @@ function MandateForm({ initial }: { initial: MarketSymbol }) {
                 <p>Estimated reserves of {formatUnits(BigInt(depth.rToken), decimals, 0)} tokens against {formatUsdc(BigInt(depth.rUsdc))} in USDC.</p>
               </div>
               {live.quote && <MarketStats quote={live.quote} />}
+              {live.quote && values && nominal !== null && <SliceCheck quote={live.quote} values={values} now={now} />}
               {market.error && <p className="error">Market data is stale. Wait for the next refresh.</p>}
               {quantity && dump && <p className="muted">Dumping {formatUnits(quantity, decimals, decimals)} tokens at once could return about {formatUsdc(dump.usdc)}. Constant-product estimates can understate returns from concentrated liquidity.</p>}
               {!PRACTICE && <Attribution />}

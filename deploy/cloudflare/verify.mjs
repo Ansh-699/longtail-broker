@@ -31,7 +31,27 @@ try {
   assert(Date.now() / 1000 - quote.asOf < QUOTE_LIFETIME);
   await page.locator(".market-stats").waitFor();
   assert.match(await page.locator(".market-stats").innerText(), /JUP\/USDC.*\$/);
+  const watch = page.getByRole("region",{name:"Scheduled market decisions"});
+  await watch.waitFor();
+  const journal = await (await fetch(origin+"/v1/watch")).json();
+  assert.ok(Array.isArray(journal.decisions));
+  for (const row of journal.decisions) {
+    assert.ok(row.asOf > Date.now()/1000-1801 && row.asOf <= Date.now()/1000+30);
+    assert.ok(["PRCL","JUP"].includes(row.symbol));
+    assert.equal(BigInt(row.qty), BigInt(row.flow) >= 500000000n ? 50000000n : BigInt(row.flow)/10n);
+    if(row.reason === "eligible") {
+      assert.ok(row.impact<=50 && BigInt(row.qty)>0n);
+      assert.ok(BigInt(row.out)*1000000000n >= BigInt(row.floor)*BigInt(row.qty));
+    }
+  }
+  if (journal.decisions.some(row=>row.symbol==="JUP")) {
+    await watch.locator("summary").first().click();
+    await watch.getByText(/Buy flow available/).first().waitFor();
+    console.log("PASS scheduled decisions, flow cap, impact and minimum proceeds");
+  } else if (process.env.REQUIRE_WATCH) throw Error("No scheduled observation yet");
+  assert.equal((await fetch(origin+"/v1/watch",{method:"POST"})).status,405);
   const canvas = page.locator(".stack canvas");
+  await canvas.scrollIntoViewIfNeeded();
   const frame = () => canvas.evaluate(async el => {
     // Allow queued draws and resize callbacks to complete before comparing.
     for (let i = 0; i < 3; i++) await new Promise(resolve => requestAnimationFrame(resolve));
@@ -72,6 +92,15 @@ try {
   await page.waitForLoadState("networkidle");
   await page.locator(".market-stats").waitFor();
   assert.equal(await page.locator("#mint").inputValue(), JUP.mint);
+  const audit = page.getByRole("region",{name:"Agent preflight"});
+  await audit.waitFor();
+  await page.locator("#maxSlice").fill("0");
+  await audit.getByText("Auction only").waitFor();
+  await page.locator("#maxSlice").fill("1");
+  await page.locator("#minGapSeconds").fill("3600");
+  await audit.getByText(/cannot finish before expiry/).waitFor();
+  await page.locator("#maxSlice").fill("");
+  await page.locator("#minGapSeconds").fill("");
   await click("Start simulation");
   await page.locator("#market").waitFor();
   assert.equal(await page.locator("#market").inputValue(), "observed");
