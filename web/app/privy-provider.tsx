@@ -8,16 +8,19 @@ import { PrivyProvider, usePrivy } from "@privy-io/react-auth";
 import { useSignTransaction, useWallets } from "@privy-io/react-auth/solana";
 
 function PrivySession({ children }: { children: React.ReactNode }) {
-  const { ready, authenticated, login, logout, getAccessToken } = usePrivy();
-  const { wallets } = useWallets();
+  const { ready, authenticated, user, login, logout, getAccessToken } = usePrivy();
+  const { wallets, ready: walletsReady } = useWallets();
   const { signTransaction } = useSignTransaction();
-  const wallet = wallets[0] ?? null;
+  const wallet = useMemo(
+    () => ownerSigner(ready && authenticated && walletsReady, user?.linkedAccounts, wallets, signTransaction),
+    [ready, authenticated, walletsReady, user?.linkedAccounts, wallets, signTransaction],
+  );
   const session = useMemo<Session>(
     () => ({
       ready,
       authenticated,
-      owner: authenticated && wallet ? address(wallet.address) : null,
-      wallet: ownerSigner(authenticated, signTransaction as never, wallet),
+      owner: wallet.address ? address(wallet.address) : null,
+      wallet,
       loginLabel: "Log in",
       login,
       logout: () => void logout(),
@@ -29,14 +32,14 @@ function PrivySession({ children }: { children: React.ReactNode }) {
         }
       },
     }),
-    [ready, authenticated, wallet, signTransaction, login, logout, getAccessToken],
+    [ready, authenticated, wallet, login, logout, getAccessToken],
   );
   return <SessionContext.Provider value={session}>{children}</SessionContext.Provider>;
 }
 
 export default function PrivyLogin({ children, appId }: { children: React.ReactNode; appId: string }) {
   return (
-    <PrivyProvider appId={appId} config={{ loginMethods: ["email"], appearance: { walletChainType: "solana-only" }, embeddedWallets: { solana: { createOnLogin: "users-without-wallets" } } }}>
+    <PrivyProvider appId={appId} config={{ loginMethods: ["email"], appearance: { walletChainType: "solana-only" }, embeddedWallets: { solana: { createOnLogin: "all-users" } } }}>
       <PrivySession>{children}</PrivySession>
     </PrivyProvider>
   );
