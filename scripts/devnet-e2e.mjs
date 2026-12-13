@@ -101,7 +101,7 @@ if (o.send && local) {
   const signature = await rpc.requestAirdrop(admin.address, lamports(20_000_000_000n)).send();
   for (let i = 0; i < 100 && !(await rpc.getSignatureStatuses([signature]).send()).value[0]?.confirmationStatus; i++) await wait(200);
 }
-const transfer = (to, amount) => instruction(SYSTEM_PROGRAM_ID, new Data().u32(2).u64(amount), [ws(admin.address), w(to)]);
+const transfer = (to, amount, from = admin.address) => instruction(SYSTEM_PROGRAM_ID, new Data().u32(2).u64(amount), [ws(from), w(to)]);
 await step("fund the owner, the agent and two bidders", [owner, agent, bob, carol].map((k) => transfer(k.address, 200_000_000n)), admin);
 
 // --- mints and balances ----------------------------------------------------
@@ -242,6 +242,15 @@ if (o.send) {
   const left = await Promise.all([book, blockT, proceeds, escrow, await broker.vaultPda(program, mandate, T), await broker.vaultPda(program, mandate, U)].map((account) => accountBytes(rpc, account)));
   check("no token account or book of the program is left open", left.every((account) => account === null));
   if (buyerBin) await houseSale();
+  if (!local) {
+    // These four test keys disappear at exit. The admin pays the fee so
+    // each can return its full remaining devnet balance in one transaction.
+    const wallets = [owner, agent, bob, carol];
+    const balances = async () => (await rpc.getMultipleAccounts(wallets.map(k => k.address), { commitment: "confirmed", encoding: "base64" }).send()).value.map(a => a?.lamports ?? 0n);
+    const amounts = await balances();
+    await step("return unused devnet SOL", wallets.map((k, i) => transfer(admin.address, amounts[i], k.address)), admin, wallets);
+    check("disposable wallets returned all unused SOL", (await balances()).every(n => n === 0n));
+  }
   const failed = results.filter((result) => !result.pass);
   console.log(`\n${results.length - failed.length} of ${results.length} checks passed`);
   process.exit(failed.length ? 1 : 0);
