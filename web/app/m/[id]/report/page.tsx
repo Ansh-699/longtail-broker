@@ -113,7 +113,8 @@ function PracticeReport() {
   const { plan, state } = usePractice();
   if (plan === undefined) return <p>Loading your simulation…</p>;
   if (!state) return <p>This tab has no simulation. <Link href="/new">Start one</Link></p>;
-  return <Execution id="practice" report={state.report} decisions={state.decisions} decimals={TOKEN.decimals} symbol={TOKEN.symbol} quote={plan?.quote} line={state.line} />;
+  const token = plan?.quote ?? TOKEN;
+  return <Execution id="practice" report={state.report} decisions={state.decisions} decimals={token.decimals} symbol={token.symbol} quote={plan?.quote} line={state.line} />;
 }
 
 function Execution({ id, report, decisions, decimals, symbol, line, partial, quote }: {
@@ -133,7 +134,7 @@ function Execution({ id, report, decisions, decimals, symbol, line, partial, quo
     const url = URL.createObjectURL(new Blob([content], { type: "text/csv;charset=utf-8" }));
     const link = document.createElement("a");
     link.href = url;
-    link.download = `broker-${PRACTICE ? "demo-" : ""}${id}-fills.csv`;
+    link.download = `broker-${PRACTICE ? "demo-" : ""}${id}${quote ? "-" + quote.symbol : ""}-fills.csv`;
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }

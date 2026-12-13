@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, it, vi } from "vitest";
-import { ATTRIBUTION, JUP, JUP_POOLS, QUOTE_LIFETIME, type Snapshot } from "../../worker/src/coingecko.ts";
+import { ATTRIBUTION, JUP, JUP_POOLS, PRCL, PRCL_POOLS, QUOTE_LIFETIME, type Snapshot } from "../../worker/src/coingecko.ts";
 import { dumpNow } from "./model.ts";
 
 vi.stubEnv("NEXT_PUBLIC_BROKER_REHEARSAL", "1");
@@ -28,6 +28,30 @@ describe("market-backed simulations", () => {
     const replay = loadPractice(JSON.stringify({ ...plan, steps: held.replay }), started + 900);
     expect(rehearse(replay!)).toEqual(held);
     expect(rehearse(replay!, "normal").phase).toBe("Sold");
+  });
+
+  it("keeps a PRCL order in its own market through replay, payout and reporting", () => {
+    const prcl: Snapshot = {
+      ...quote, ...PRCL, midPx: "5000000", rToken: "2000000000000", rUsdc: "10000000000",
+      pools: [{...quote.pools[0], address: PRCL_POOLS[0], priceUsd: 0.005, dollars: 10000, name: "PRCL / USDC"}],
+    };
+    expect(validQuote(prcl, started)).toBe(true);
+    expect(validQuote({ ...prcl, pools: quote.pools }, started)).toBe(false);
+    expect(validQuote({ ...prcl, mint: JUP.mint }, started)).toBe(false);
+    expect(validQuote({ ...quote, pools: [quote.pools[0], quote.pools[0]] }, started)).toBe(false);
+    expect(readShorthand("Sell 1,000 JUP over 48 hours at $0.004 or higher", PRCL.symbol)).toBeNull();
+    const input = readShorthand("Sell 1,000 PRCL over 48 hours at $0.004 or higher", PRCL.symbol)!;
+    const sale = { ...plan, quote: prcl, input };
+    const result = rehearse(sale, "normal");
+    expect(result.phase).toBe("Sold");
+    expect(result.report.dump_px).toBe(String(dumpNow(prcl, result.terms.qtyTotal)?.px));
+    const replay = loadPractice(JSON.stringify({ ...sale, steps: [...result.replay, "close"] }), started + 900);
+    expect(replay?.quote?.mint).toBe(PRCL.mint);
+    const paid = rehearse(replay!);
+    expect(paid.phase).toBe("Closed");
+    expect(paid.decisions.at(-1)?.text).toContain("PRCL");
+    expect(JSON.stringify(paid.decisions)).not.toContain("JUP");
+    expect(paid.report).toEqual(result.report);
   });
 
   it("sells at most ten percent of measured volume in a slice", () => {

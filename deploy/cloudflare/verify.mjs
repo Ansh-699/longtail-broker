@@ -1,6 +1,6 @@
 import { chromium } from "playwright";
 import assert from "node:assert/strict";
-import { JUP, QUOTE_LIFETIME } from "./coingecko.ts";
+import { JUP, PRCL, PRCL_POOLS, QUOTE_LIFETIME } from "./coingecko.ts";
 // Speed Brain can decline speculative requests for pages marked no-store.
 const refusedPrefetch = r => r.status() === 503 && r.headers()["cf-speculation-refused"] !== undefined
     && r.request().headers()["sec-purpose"] === "prefetch";
@@ -124,6 +124,60 @@ try {
   for (const path of ["/rpc", "/v1/market"]) {
     assert.equal((await fetch(origin + path, {method: "POST", body: "{}"})).status, 405);
   }
+  const second = await fetch(origin + "/v1/market?symbol=PRCL");
+  assert.equal(second.status, 200);
+  const parcl = await second.json();
+  assert.equal(parcl.mint, PRCL.mint);
+  assert.equal(parcl.decimals, PRCL.decimals);
+  assert.deepEqual(parcl.pools.map(p => p.address), PRCL_POOLS);
+  assert(Number.isFinite(parcl.netBuyUsd) && Number(parcl.rUsdc) > 0);
+  for (const symbol of ["FIXT", "__proto__", "JUP&symbol=PRCL"]) {
+    assert.equal((await fetch(origin + "/v1/market?symbol=" + symbol)).status, 400);
+  }
+  await page.goto(origin, {waitUntil:"networkidle"});
+  const choose = symbol => page.getByLabel("Sale token").selectOption(symbol);
+  const confirm = symbol => page.locator(".market-stats").filter({hasText: symbol + "/USDC"}).waitFor();
+  await choose("PRCL");
+  await confirm("PRCL");
+  assert.match(await page.locator(".quantity strong").innerText(), /PRCL/);
+  assert.match(await page.locator(".ledger-entry").innerText(), /JUP sold/);
+  await link("Simulate a sale");
+  await page.locator("#mint").waitFor();
+  await confirm("PRCL");
+  assert.equal(await page.locator("#mint").inputValue(), PRCL.mint);
+  await page.locator("#minPrice").fill("9999");
+  await choose("JUP");
+  await confirm("JUP");
+  assert.notEqual(await page.locator("#minPrice").inputValue(), "9999");
+  assert.equal(await page.locator("#mint").inputValue(), JUP.mint);
+  await choose("PRCL");
+  await confirm("PRCL");
+  await page.reload({waitUntil:"networkidle"});
+  await confirm("PRCL");
+  assert.equal(await page.locator("#mint").inputValue(), PRCL.mint);
+  await click("Start simulation");
+  await page.locator("#market").waitFor();
+  await confirm("PRCL");
+  await click("Clear auction");
+  await page.locator("#market").selectOption("normal");
+  await click("Run until sold or paused");
+  await click("Close and pay out");
+  await link("Report");
+  await page.getByRole("heading", {name: "PRCL report"}).waitFor();
+  await confirm("PRCL");
+  await page.reload({waitUntil:"networkidle"});
+  await confirm("PRCL");
+  assert.equal(await page.locator("h1").innerText(), "PRCL report");
+  assert.doesNotMatch(await page.locator("body").innerText(), /JUP|FIXT/);
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  console.log("PASS PRCL pool identity, switching, reset floor, saved token, payout and mobile report");
+  // A valid observation for one mint cannot stand in for another.
+  await page.route("**/v1/market?symbol=PRCL", route => route.fulfill({ json: quote }));
+  await page.goto(origin + "/new?symbol=PRCL", {waitUntil:"networkidle"});
+  await page.getByRole("button", {name: "Retry"}).waitFor();
+  assert(await page.getByRole("button", {name: "Start simulation"}).isDisabled());
+  assert.equal(await page.locator(".depth").count(), 0);
+  await page.unroute("**/v1/market?symbol=PRCL");
   // A stale reply must not leave a tradable-looking quote or fallback sample.
   await page.route("**/v1/market", route => route.fulfill({ json: { ...quote, asOf: quote.asOf - 600 } }));
   await page.goto(origin + "/new", {waitUntil:"networkidle"});

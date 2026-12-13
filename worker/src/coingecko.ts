@@ -160,33 +160,54 @@ export function chart(pool: string, body: Json): Chart {
   return { pool, points, attribution: ATTRIBUTION };
 }
 
-/** One fixed pool basket for the public, read-only sale simulator. */
+/** Fixed, six-decimal Solana mints and direct USDC pools. No user-defined upstream URLs. */
 export const JUP = { name: "Jupiter", symbol: "JUP", decimals: 6, mint: "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN" };
 export const JUP_POOLS = [
   "4Ui9QdDNuUaAGqCPcDSp191QrixLzQiLxJ1Gnqvz3szP",
   "HfgjZDmexhFVD28Vkb1NbQwWeXP3uDcVTLPjSGHmRHhL",
   "Et6HnPjetV8AzmxNAfzKJ6ax5VM82ZB7phY465Ns5iZW",
 ];
+export const PRCL = { name: "Parcl", symbol: "PRCL", decimals: 6, mint: "4LLbsb5ReP3yEtYzmXewyGjcir5uXtKFURtaEUVC2AHs" };
+export const PRCL_POOLS = ["7AhWSjMiXtxgZ6tB39V65sF3Rguv6arkbLWyk2v9MxRV"];
+export const TOKENS = { JUP, PRCL };
+export const POOLS = { JUP: JUP_POOLS, PRCL: PRCL_POOLS };
+export type MarketSymbol = keyof typeof TOKENS;
+export const isMarketSymbol = (key: unknown): key is MarketSymbol => typeof key === "string" && Object.hasOwn(TOKENS, key);
 export const QUOTE_LIFETIME = 180;
 export type Snapshot = Depth & typeof JUP & { asOf: number; netBuyUsd: number; flow: string };
 
-export function jupSnapshot(body: Json, asOf: number): Snapshot | null {
+function snapshot(symbol: MarketSymbol, rows: Json[], asOf: number): Snapshot | null {
+  const token = TOKENS[symbol];
   const pools = new Map<string, Json>();
-  for (const pool of Array.isArray(body?.data) ? body.data : []) {
+  for (const pool of rows) {
     const a = pool?.attributes;
-    if (!JUP_POOLS.includes(a?.address) || pools.has(a.address) ||
-        pool.relationships?.base_token?.data?.id !== "solana_" + JUP.mint ||
+    if (pools.has(a.address) ||
+        pool.relationships?.base_token?.data?.id !== "solana_" + token.mint ||
         pool.relationships?.quote_token?.data?.id !== "solana_EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v") return null;
     if (![a.base_token_price_usd, a.base_token_liquidity_usd, a.quote_token_liquidity_usd, a.net_buy_volume_usd?.m5]
         .every(x => typeof x === "string" && /^-?\d+(\.\d+)?$/.test(x) && Number.isFinite(Number(x)))) return null;
     pools.set(a.address, pool);
   }
-  const estimate = depth(JUP.mint, JUP.decimals, {data: [...pools.values()]});
+  const estimate = depth(token.mint, token.decimals, {data: [...pools.values()]});
   if (!estimate || !Number.isSafeInteger(asOf)) return null;
   const mid = Number(estimate.midPx) / 1e9;
   if (!mid || estimate.pools.some(p => Math.abs(p.priceUsd / mid - 1) > 0.05)) return null;
   const netBuyUsd = estimate.pools.reduce((total, p) => total + Number(pools.get(p.address)!.attributes.net_buy_volume_usd.m5), 0);
   const flow = Math.floor(Math.max(0, netBuyUsd) / mid * 1e6);
   if (!Number.isSafeInteger(flow) || !Number.isFinite(netBuyUsd)) return null;
-  return { ...JUP, ...estimate, asOf, netBuyUsd, flow: String(flow) };
+  return { ...token, ...estimate, asOf, netBuyUsd, flow: String(flow) };
+}
+
+/** One upstream response, separate reserves and flow. A missing or bad market
+ * disables only its own estimates. Unknown pool addresses invalidate the batch. */
+export function marketBatch(body: Json, asOf: number) {
+  const rows: Record<MarketSymbol, Json[]> = { JUP: [], PRCL: [] };
+  for (const row of Array.isArray(body?.data) ? body.data : []) {
+    const address = row?.attributes?.address;
+    if (JUP_POOLS.includes(address)) rows.JUP.push(row);
+    else if (PRCL_POOLS.includes(address)) rows.PRCL.push(row);
+    else return null;
+  }
+  const quotes = { JUP: snapshot("JUP", rows.JUP, asOf), PRCL: snapshot("PRCL", rows.PRCL, asOf) };
+  return quotes.JUP || quotes.PRCL ? { asOf, quotes } : null;
 }

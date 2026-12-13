@@ -1,5 +1,5 @@
 // Read-only market data. There is no RPC, signing or custody route.
-import { PRO_BASE, JUP_POOLS, jupSnapshot, QUOTE_LIFETIME } from "./coingecko.ts";
+import { PRO_BASE, POOLS, isMarketSymbol, marketBatch, QUOTE_LIFETIME } from "./coingecko.ts";
 
 const pages = new Map([
   ["/", "home"], ["/new", "new"], ["/m/practice", "practice"], ["/m/practice/report", "practice-report"],
@@ -14,10 +14,10 @@ const headers = {
 const empty = status => new Response(null, {status, headers});
 const json = (value, status = 200) => Response.json(value, {status, headers});
 
-const endpoint = PRO_BASE + "onchain/networks/solana/pools/multi/" + JUP_POOLS.join(",")
+const endpoint = PRO_BASE + "onchain/networks/solana/pools/multi/" + Object.values(POOLS).flat().join(",")
   + "?include_composition=true&include_volume_breakdown=true";
 const now = () => Math.floor(Date.now() / 1000);
-const unavailable = () => json({error: "JUP market data is unavailable. Please retry."}, 503);
+const unavailable = () => json({error: "Market data is unavailable. Please retry."}, 503);
 let pending;
 let retryAt = 0;
 
@@ -30,22 +30,26 @@ async function readMarket(key, cacheKey) {
   // HTTP observation time, not the time of the last swap.
   const asOf = Math.min(Math.floor(Date.parse(response.headers.get("date")) / 1000),
     now() - Number(response.headers.get("age") || 0));
-  const quote = jupSnapshot(await response.json(), asOf);
-  if (!quote || now() - asOf >= QUOTE_LIFETIME) throw Error("No current pool depth");
+  const batch = marketBatch(await response.json(), asOf);
+  if (!batch || now() - asOf >= QUOTE_LIFETIME) throw Error("No current pool depth");
   const ttl = Math.min(90, asOf + QUOTE_LIFETIME - now());
-  await caches.default.put(cacheKey, Response.json(quote, {
+  await caches.default.put(cacheKey, Response.json(batch, {
     headers: {"cache-control":"public, max-age=" + ttl},
   })).catch(() => {});
-  return quote;
+  return batch;
 }
 
 async function market(request, key) {
+  const params = new URL(request.url).searchParams;
+  const symbol = params.get("symbol") ?? "JUP";
+  if (!isMarketSymbol(symbol) || params.getAll("symbol").length > 1) return empty(400);
   if (!key) return unavailable();
-  const cacheKey = new URL("/__cache/jup-usdc-v1", request.url).href;
+  const select = batch => batch?.quotes[symbol] ? json(batch.quotes[symbol]) : unavailable();
+  const cacheKey = new URL("/__cache/solana-usdc-v2", request.url).href;
   const cached = await caches.default.match(cacheKey);
   if (cached) {
-    const quote = await cached.json();
-    if (now() - quote.asOf < QUOTE_LIFETIME) return json(quote);
+    const batch = await cached.json();
+    if (now() - batch.asOf < QUOTE_LIFETIME) return select(batch);
   }
   if (now() < retryAt) return unavailable();
   // Concurrent requests in one isolate share the parsed numbers, never a response stream.
@@ -53,8 +57,7 @@ async function market(request, key) {
     retryAt = now() + 20;
     return null;
   }).finally(() => { pending = undefined; });
-  const quote = await pending;
-  return quote ? json(quote) : unavailable();
+  return select(await pending);
 }
 
 export default {

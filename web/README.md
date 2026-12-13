@@ -2,7 +2,7 @@
 
 Next.js app router pages on Privy and `clients/broker`. [Run the local sale simulator](../README.md#simulate-a-sale) with no keys.
 
-The [hosted simulator](../deploy/cloudflare/README.md) sets `NEXT_PUBLIC_BROKER_REHEARSAL=1` and `NEXT_PUBLIC_BROKER_SAME_ORIGIN=1`. It polls `GET /v1/market` for real six-decimal JUP/USDC data. The market calculator and sale form reject stale prices. Auction and slice decisions reuse the opening snapshot for a replay of up to four hours. Buyers, transactions and alternate scenarios are simulated. The local offline build retains a separate nine-decimal FIXT example.
+The [hosted simulator](../deploy/cloudflare/README.md) sets `NEXT_PUBLIC_BROKER_REHEARSAL=1` and `NEXT_PUBLIC_BROKER_SAME_ORIGIN=1`. It polls `GET /v1/market` for JUP/USDC or `GET /v1/market?symbol=PRCL` for PRCL/USDC. Both tokens have six decimals. Switching tokens clears the old draft and floor. Saved runs validate their own mint and pool addresses before replay. The market calculator and sale form reject stale prices. Auction and slice decisions reuse the opening snapshot for a replay of up to four hours. Buyers, transactions and alternate scenarios are simulated. The local offline build retains a separate nine-decimal FIXT example.
 
 | Page | File | Shows |
 | --- | --- | --- |

@@ -4,7 +4,8 @@ import Link from "next/link";
 import { useState } from "react";
 import type { MandateRow } from "../features/chain.ts";
 import { useMandates, useNow, useReport, useToken } from "../features/use-broker.ts";
-import { MarketStats, MarketUnavailable } from "./market.tsx";
+import { TOKENS, type MarketSymbol } from "../../worker/src/coingecko.ts";
+import { MarketPicker, MarketStats, MarketUnavailable } from "./market.tsx";
 import { useMarket, usePractice } from "../features/use-practice.ts";
 import { countdown, formatUsdc, formatUnits, saleProgress, statusChip } from "../features/model.ts";
 import { DEPTH, LIVE, PRACTICE, TOKEN } from "../features/rehearsal.ts";
@@ -40,19 +41,22 @@ function Sale({ row: { address, mandate }, now }: { row: MandateRow; now: number
 
 function Planner({ loginLabel, login }: { loginLabel: string | null; login: () => void }) {
   const [size, setSize] = useState(1000);
-  const { state } = usePractice();
+  const [symbol, setSymbol] = useState<MarketSymbol>("JUP");
+  const token = LIVE ? TOKENS[symbol] : TOKEN;
+  const { state, plan } = usePractice();
+  const saved = plan?.quote ?? TOKEN;
   const sample = process.env.NEXT_PUBLIC_SAMPLE_MANDATE;
-  const market = useMarket();
+  const market = useMarket(symbol);
   const depth = LIVE ? market.quote : DEPTH;
-  const label = `${size.toLocaleString("en-US")} ${TOKEN.symbol}`;
+  const label = `${size.toLocaleString("en-US")} ${token.symbol}`;
   return <>
     <div className="planner">
       <section className="intro">
         <div className="eyebrow"><span aria-hidden="true" />Block sales on Solana</div>
         <h1>Sell a block.<br />Set the pace<span>.</span></h1>
-        <p>{LIVE ? "Set a floor for JUP and simulate a sealed auction. See how much you could sell in slices using current Solana pool data." : "Set a price floor and a deadline. Broker runs a sealed auction, then sells the rest in small slices as buyers arrive."}</p>
+        <p>{LIVE ? `Set a floor for ${token.symbol} and simulate a sealed auction. See how much you could sell in slices using current Solana pool data.` : "Set a price floor and a deadline. Broker runs a sealed auction, then sells the rest in small slices as buyers arrive."}</p>
         <div className="row actions">
-          <Link href={PRACTICE ? `/new?quantity=${size}` : "/new"} className="button primary">
+          <Link href={PRACTICE ? `/new?quantity=${size}${LIVE && symbol !== "JUP" ? "&symbol=" + symbol : ""}` : "/new"} className="button primary">
             {PRACTICE ? "Simulate a sale" : "Preview a sale"}
             <svg aria-hidden="true" width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.8">
               <path d="M2 10H18M11 3L18 10L11 17" />
@@ -62,23 +66,26 @@ function Planner({ loginLabel, login }: { loginLabel: string | null; login: () =
           {PRACTICE && sample && <Link className="action" href={`/m/${sample}`}>View sample mandate</Link>}
         </div>
       </section>
-      <BlockStack size={size} />
+      <BlockStack size={size} symbol={token.symbol} />
     </div>
     {state && <Link href="/m/practice" className="row ledger-entry">
       <span className="chip">{state.phase}</span>
-      <div className="grow"><strong>Your simulation</strong><div className="muted">{formatUnits(state.sold, TOKEN.decimals)} of {formatUnits(state.terms.qtyTotal, TOKEN.decimals)} {TOKEN.symbol} sold</div></div>
+      <div className="grow"><strong>Your simulation</strong><div className="muted">{formatUnits(state.sold, saved.decimals)} of {formatUnits(state.terms.qtyTotal, saved.decimals)} {saved.symbol} sold</div></div>
       <span className="action">Resume simulation</span>
     </Link>}
     <section className="simulator" aria-label="Immediate sale calculator">
       <div className="quantity">
-        <label htmlFor="size">Order size</label>
+        <div className="row">
+          <label className="grow" htmlFor="size">Order size</label>
+          {LIVE && <MarketPicker symbol={symbol} onChange={setSymbol} />}
+        </div>
         <strong>{label}</strong>
         <input id="size" type="range" min={50} max={5000} step={50} value={size} aria-valuetext={label}
           style={{ backgroundSize: `${(size - 50) * 100 / 4950}% 3px, 100% 3px` }}
           onChange={e => setSize(Number(e.target.value))} />
-        <div className="range"><span>50</span><span>5,000 {TOKEN.symbol}</span></div>
+        <div className="range"><span>50</span><span>5,000 {token.symbol}</span></div>
       </div>
-      {depth ? <DepthChart depth={depth} qty={BigInt(size) * 10n ** BigInt(TOKEN.decimals)} decimals={TOKEN.decimals} />
+      {depth ? <DepthChart depth={depth} qty={BigInt(size) * 10n ** BigInt(token.decimals)} decimals={token.decimals} />
         : <MarketUnavailable {...market} />}
     </section>
     {LIVE ? market.quote && <>

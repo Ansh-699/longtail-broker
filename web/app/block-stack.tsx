@@ -1,6 +1,5 @@
 "use client";
 
-import { TOKEN } from "../features/rehearsal.ts";
 import { useEffect, useRef, useState } from "react";
 
 type Context = CanvasRenderingContext2D;
@@ -25,7 +24,7 @@ const pi = Math.PI;
 
 // Orthographic camera around Y. The planar faces and their markings share
 // one local coordinate system. A rounded profile joins the two elevations.
-function render(ctx: Context, yaw: number, pitch: number, gap: number, drift: number, size: number) {
+function render(ctx: Context, yaw: number, pitch: number, gap: number, drift: number, size: number, symbol: string) {
   const s = Math.sin(yaw), c = Math.cos(yaw), p = Math.sin(pitch), h = Math.cos(pitch);
   function project(x: number, z: number): Point {
     return [c * x - s * z, (s * x + c * z) * p];
@@ -167,7 +166,7 @@ function render(ctx: Context, yaw: number, pitch: number, gap: number, drift: nu
       ctx.scale(.25, .25);
       ctx.fillStyle = "#cccac5";
       ctx.font = "11px monospace";
-      ctx.fillText(size.toLocaleString("en-US") + "  " + TOKEN.symbol, 68, 160);
+      ctx.fillText(size.toLocaleString("en-US") + "  " + symbol, 68, 160);
     }
     ctx.restore();
     bevel(0, "#fff7", 1.1);
@@ -176,17 +175,18 @@ function render(ctx: Context, yaw: number, pitch: number, gap: number, drift: nu
   });
 }
 
-export function BlockStack({ size }: { size: number }) {
+export function BlockStack({ size, symbol }: { size: number; symbol: string }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const [paused, setPaused] = useState(false);
-  const target = useRef({ size, x: 0, y: 0, paused: false });
+  const target = useRef({ size, symbol, x: 0, y: 0, paused: false });
   const wake = useRef(() => {});
 
   useEffect(() => {
     target.current.size = size;
+    target.current.symbol = symbol;
     target.current.paused = paused;
     wake.current();
-  }, [size, paused]);
+  }, [size, symbol, paused]);
 
   useEffect(() => {
     const el = canvas.current;
@@ -202,14 +202,14 @@ export function BlockStack({ size }: { size: number }) {
       id = 0;
       const step = Math.max(0, Math.min(50, now - last));
       last = now;
-      const { size, x, y, paused } = target.current;
+      const { size, symbol, x, y, paused } = target.current;
       const still = motion.matches || paused;
       if (!still) clock += step / 1000;
       const ease = still ? 1 : 1 - Math.exp(-step / 155);
       yaw += (.66 + Math.sin(clock * .65) * .126 + (still ? 0 : x * .22) - yaw) * ease;
       pitch += (.48 + Math.cos(clock * .55) * .032 + (still ? 0 : y * .088) - pitch) * ease;
       gap += (32 + 18 * Math.sqrt(size / 5000) + Math.sin(clock * 1.12) * 2.8 - gap) * ease;
-      render(ctx!, yaw, pitch, gap, Math.sin(clock * 1.12) * 4 - 10, size);
+      render(ctx!, yaw, pitch, gap, Math.sin(clock * 1.12) * 4 - 10, size, symbol);
       if (!still) queue();
     }
     function resize() {
@@ -218,7 +218,7 @@ export function BlockStack({ size }: { size: number }) {
       el!.height = Math.round(580 * scale);
       ctx!.setTransform(scale, 0, 0, scale, el!.width / 2, el!.height / 2);
       // Resizing the canvas clears it, including while the stack is paused.
-      render(ctx!, yaw, pitch, gap, Math.sin(clock * 1.12) * 4 - 10, target.current.size);
+      render(ctx!, yaw, pitch, gap, Math.sin(clock * 1.12) * 4 - 10, target.current.size, target.current.symbol);
     }
     wake.current = queue;
     const resizeObserver = new ResizeObserver(resize);

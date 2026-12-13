@@ -82,6 +82,7 @@ function PracticeView() {
   if (!plan || !state) return <p>This tab has no simulation. <Link href="/new">Start one</Link></p>;
   const { terms, phase, round, sold, proceeds, decisions, report, now, duration } = state;
   const active = phase === "Auction" || phase === "Slicing";
+  const token = plan.quote ?? TOKEN;
   const markets = scenarios(plan.quote, terms.qtyTotal);
   const capped = plan.steps.length >= MAX_STEPS;
   function next(step: Step | "run") {
@@ -92,7 +93,7 @@ function PracticeView() {
     else setProblem(true);
   }
   return <>
-    <Position id="practice" symbol={TOKEN.symbol} status={phase} total={terms.qtyTotal} soldQty={sold} proceeds={proceeds} decimals={TOKEN.decimals} report={report} />
+    <Position id="practice" symbol={token.symbol} status={phase} total={terms.qtyTotal} soldQty={sold} proceeds={proceeds} decimals={token.decimals} report={report} />
     {plan.quote && <MarketStats quote={plan.quote} frozen />}
     <div className="columns history">
       <aside>
@@ -104,7 +105,7 @@ function PracticeView() {
             <select id="market" value={market} onChange={e => setMarket(e.target.value as Market)}>
               {Object.entries(markets).filter(([key]) => LIVE || key !== "observed").map(([key, { title }]) => <option key={key} value={key}>{title}</option>)}
             </select>
-            <p className="muted">{formatPx(markets[market].mid, TOKEN.decimals)} per {TOKEN.symbol} with {formatUnits(markets[market].flow, TOKEN.decimals)} {TOKEN.symbol} in positive net buying over five minutes.</p>
+            <p className="muted">{formatPx(markets[market].mid, token.decimals)} per {token.symbol} with {formatUnits(markets[market].flow, token.decimals)} {token.symbol} in positive net buying over five minutes.</p>
             {capped ? <p>Simulation limit reached. End the sale to see your payout.</p>
               : <button className="primary wide" onClick={() => next(market)}>{phase === "Auction" ? "Clear auction" : "Check next slice"}</button>}
             {!capped && <button className="wide" onClick={() => next("run")}>Run until sold or paused</button>}
@@ -113,14 +114,14 @@ function PracticeView() {
               <button className="plain" onClick={() => next("expire")}>Skip to expiry</button>
             </div>
           </> : <>
-            <p>{formatUnits(terms.qtyTotal - sold, TOKEN.decimals, TOKEN.decimals)} {TOKEN.symbol} and {formatUsdc(proceeds)} in USDC {phase === "Closed" ? "returned to the simulated owner." : "ready to collect."}</p>
+            <p>{formatUnits(terms.qtyTotal - sold, token.decimals, token.decimals)} {token.symbol} and {formatUsdc(proceeds)} in USDC {phase === "Closed" ? "returned to the simulated owner." : "ready to collect."}</p>
             {phase === "Closed"
-              ? <Link className="button primary wide" href="/new">New simulation</Link>
+              ? <Link className="button primary wide" href={plan.quote ? `/new?symbol=${token.symbol}` : "/new"}>New simulation</Link>
               : <button className="primary wide" onClick={() => next("close")}>Close and pay out</button>}
           </>}
           <dl className="terms">
-            <div><dt>Floor price</dt><dd>{formatPx(terms.minPx, TOKEN.decimals)}</dd></div>
-            <div><dt>Max slice</dt><dd>{formatUnits(terms.maxSliceQty, TOKEN.decimals, TOKEN.decimals)} {TOKEN.symbol}</dd></div>
+            <div><dt>Floor price</dt><dd>{formatPx(terms.minPx, token.decimals)}</dd></div>
+            <div><dt>Max slice</dt><dd>{formatUnits(terms.maxSliceQty, token.decimals, token.decimals)} {token.symbol}</dd></div>
             {active && <div><dt>Time left</dt><dd>{countdown(terms.expiry, now)}</dd></div>}
           </dl>
           {problem && <p role="alert" className="error">Could not save to this tab. Enable session storage to continue.</p>}

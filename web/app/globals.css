@@ -322,3 +322,8 @@ th:nth-child(4), td:nth-child(4) { white-space: nowrap; }
 .market-stats time { font: 12px var(--mono); }
 .market-stats p { margin: 5px 0; font-size: 13px; }
 .simulator .market-state { padding: 20px; }
+.market-picker {
+  width: auto; min-height: 36px; padding: 6px 8px; border-color: var(--line);
+  background: var(--page); font-size: 14px; font-weight: 600;
+}
+.market-picker:hover { border-color: var(--ink); }

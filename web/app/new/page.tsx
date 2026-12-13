@@ -8,7 +8,8 @@ import { CONFIG, createMandateInstructions, parseSentence } from "../../features
 import { dumpNow, formatPx, formatUnits, formatUsdc, inputFromParsed, parseUnits, readForm, type FormInput, type FormProblem } from "../../features/model.ts";
 import { DEFAULT_TERMS, DEPTH, EXAMPLE, LIVE, PRACTICE, TOKEN, exampleSentence, readShorthand, validQuote } from "../../features/rehearsal.ts";
 import { useAction, useDepth, useToken } from "../../features/use-broker.ts";
-import { MarketStats, MarketUnavailable } from "../market.tsx";
+import { TOKENS, isMarketSymbol, type MarketSymbol } from "../../../worker/src/coingecko.ts";
+import { MarketPicker, MarketStats, MarketUnavailable } from "../market.tsx";
 import { savePractice, useMarket } from "../../features/use-practice.ts";
 import { Attribution } from "../attribution.tsx";
 import { DepthChart } from "../depth-chart.tsx";
@@ -24,9 +25,24 @@ const FIELDS: { key: keyof FormInput; problem: FormProblem; label: string; unit:
 ];
 
 export default function NewMandate() {
+  // Static HTML has no query string. Resolve the requested pair before
+  // rendering any mint, seeding a floor or starting the first market read.
+  const [initial, setInitial] = useState<MarketSymbol | null>(LIVE ? null : "JUP");
+  useEffect(() => {
+    if (!LIVE) return;
+    const selected = new URLSearchParams(window.location.search).get("symbol");
+    setInitial(isMarketSymbol(selected) ? selected : "JUP");
+  }, []);
+  return initial ? <MandateForm initial={initial} /> : <p role="status">Opening the sale form…</p>;
+}
+
+function MandateForm({ initial }: { initial: MarketSymbol }) {
   const router = useRouter();
   const { authenticated, owner, wallet, login, loginLabel, accessToken } = useSession();
-  const [mint, setMint] = useState(PRACTICE ? TOKEN.mint : "");
+  const [symbol, setSymbol] = useState(initial);
+  const [customMint, setMint] = useState("");
+  const practiceToken = LIVE ? TOKENS[symbol] : TOKEN;
+  const mint = PRACTICE ? practiceToken.mint : customMint;
   const [sentence, setSentence] = useState(PRACTICE ? EXAMPLE : "");
   const [input, setInput] = useState<FormInput>(PRACTICE ? DEFAULT_TERMS : EMPTY);
   const [reading, setReading] = useState(false);
@@ -45,10 +61,10 @@ export default function NewMandate() {
   }, []);
   const validMint = isAddress(mint) ? mint : null;
   const { data, error: tokenError } = useToken(PRACTICE ? null : validMint);
-  const token = PRACTICE ? TOKEN : data;
+  const token = PRACTICE ? practiceToken : data;
   const decimals = token?.decimals ?? null;
   const market = useDepth(PRACTICE ? null : validMint, decimals);
-  const live = useMarket();
+  const live = useMarket(symbol);
   const depth = LIVE ? live.quote : PRACTICE ? DEPTH : market.data;
   const seeded = useRef(false);
   const floor = live.quote && formatPx(BigInt(live.quote.midPx) * 95n / 100n, TOKEN.decimals).slice(1).replace(/,/g, "");
@@ -69,13 +85,26 @@ export default function NewMandate() {
   const nominal = values && cost(values.qtyTotal, values.minPx);
   const busy = reading || action.busy;
 
+  function switchMarket(next: MarketSymbol) {
+    // Keep the order size and schedule, but never apply one market's floor
+    // or sentence to the other token.
+    seeded.current = false;
+    setInput(previous => ({ ...previous, minPrice: "" }));
+    setSentence("");
+    setNote(null);
+    setSymbol(next);
+    const url = new URL(window.location.href);
+    url.searchParams.set("symbol", next);
+    window.history.replaceState(null, "", url);
+  }
+
   async function readSentence() {
     if (!validMint || decimals === null) return;
     setReading(true);
     setNote(null);
     try {
       if (PRACTICE) {
-        const terms = readShorthand(sentence);
+        const terms = readShorthand(sentence, practiceToken.symbol);
         if (!terms) throw new Error("Use the example format with numeric amounts.");
         setInput(terms);
       } else {
@@ -96,7 +125,7 @@ export default function NewMandate() {
     if (!validMint || !values || decimals === null) return;
     const started = Math.floor(Date.now() / 1000);
     if (PRACTICE) {
-      if (LIVE && !validQuote(live.quote, started)) return live.retry();
+      if (LIVE && (!validQuote(live.quote, started) || live.quote.mint !== mint)) return live.retry();
       if (!savePractice({ input, started, steps: [], quote: live.quote ?? undefined })) return setStorageError(true);
       return router.push("/m/practice");
     }
@@ -116,7 +145,8 @@ export default function NewMandate() {
         : <p className="risk">Use test tokens only. Private rollup withdrawals can freeze indefinitely.</p>}
       <div className="columns">
         <section className="ticket">
-          <div className="row"><h2 className="grow">Token</h2>{token && <span className="ticker">{token.name ?? "Unknown"} ({token.symbol ?? "?"})</span>}</div>
+          <div className="row"><h2 className="grow">Token</h2>{token && <span className="ticker">{token.name ?? "Unknown"} ({token.symbol ?? "?"})</span>}
+            {LIVE && <MarketPicker symbol={symbol} onChange={switchMarket} />}</div>
           <label htmlFor="mint">Solana mint address</label>
           <input id="mint" className="mono" readOnly={PRACTICE} disabled={busy} value={mint} onChange={(e) => { setMint(e.target.value.trim()); setInput(EMPTY); setNote(null); }} aria-invalid={mint !== "" && !validMint} />
           {mint && !validMint && <p className="error">Enter a valid Solana mint address.</p>}
@@ -141,7 +171,7 @@ export default function NewMandate() {
                 <div className="field">
                   <input id={key} inputMode={key === "minGapSeconds" ? "numeric" : "decimal"} disabled={busy} value={input[key]} placeholder={placeholder} maxLength={80}
                     onChange={(e) => setInput({ ...input, [key]: e.target.value })} aria-invalid={invalid} aria-describedby={invalid ? `${key}Error` : undefined} />
-                  <span>{unit}</span>
+                  <span>{LIVE && unit === "tokens" ? symbol : unit}</span>
                 </div>
                 {invalid && <div className="error" id={`${key}Error`}>{error}</div>}
               </div>;

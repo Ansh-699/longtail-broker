@@ -1,12 +1,14 @@
 # Broker simulation on Cloudflare
 
-[Broker](https://broker.ansht.in) serves four pages and one read-only market endpoint. It simulates bids and payouts with real JUP/USDC market inputs. No wallet, RPC, signing service or database is connected.
+[Broker](https://broker.ansht.in) serves four pages and one read-only market endpoint. It simulates bids and payouts with real JUP/USDC or PRCL/USDC market inputs. No wallet, RPC, signing service or database is connected.
 
 ## Market inputs
 
-The Worker calls CoinGecko Pro's onchain multi-pool endpoint for three allowlisted Solana JUP/USDC addresses, with composition and volume breakdown enabled. It uses the pools' USDC-side dollar values to weight JUP prices and model reserves. The model treats a dollar as one USDC. If a pool omits its fee, the estimate uses 30 bps. Concentrated liquidity can give a better execution price.
+`GET /v1/market` defaults to Jupiter (JUP). Use `GET /v1/market?symbol=PRCL` for Parcl. The order-size selector and the new mandate form both switch markets. Each form change clears the prior token's floor and draft. The original ticker stays attached to the saved simulation, report and CSV filename.
 
-The Worker sums signed five-minute net buy volume in dollars across eligible pools, then converts positive demand to JUP atoms. Zero or negative aggregate demand pauses slicing in the default scenario. Simulated auction bids are priced separately using the pool estimate. Other scenarios are explicit stress tests.
+The Worker calls CoinGecko Pro's onchain multi-pool endpoint once for three allowlisted JUP/USDC addresses and one thinner Orca PRCL/USDC pool, with composition and volume breakdown enabled. The [Parcl mint](https://solscan.io/token/4LLbsb5ReP3yEtYzmXewyGjcir5uXtKFURtaEUVC2AHs) and the [Orca pair](https://www.geckoterminal.com/solana/pools/7AhWSjMiXtxgZ6tB39V65sF3Rguv6arkbLWyk2v9MxRV) were checked against CoinGecko metadata and pool composition. Both base mints have six decimals. Each market has its own reserves and net flow. A missing market disables its own estimates. The Worker checks each pool address and both mint addresses, then uses the pools' USDC-side dollar values to weight prices and model reserves. The model treats a dollar as one USDC. If a pool omits its fee, the estimate uses 30 bps. Concentrated liquidity can give a better execution price.
+
+The Worker sums signed five-minute net buy volume in dollars across eligible pools, then converts positive demand to the selected token’s atoms. Zero or negative aggregate demand pauses slicing in the default scenario. Simulated auction bids are priced separately using the pool estimate. Other scenarios are explicit stress tests.
 
 The Worker caches normalized data for up to 90 seconds per location. The planner polls once a minute, and both the Worker and the form refuse observations three minutes old or older. The timestamp describes the upstream HTTP observation, not a swap. A new run freezes that observation in tab storage for deterministic replay for up to four hours. The CSV includes simulated fills only.
 
@@ -20,7 +22,7 @@ node prepare.mjs
 wrangler dev --local --config wrangler.json --port 8924 --inspector-port 9924 --env-file "$HOME/.config/broker/market.env"
 ```
 
-Run `node verify.mjs` in a second terminal from this directory. The Playwright check covers live data, animation controls, reduced motion, auction, floor protection, payout, report persistence, fill inspection, CSV, mobile routes, rejected writes and recovery from a stale quote.
+Run `node verify.mjs` in a second terminal from this directory. The Playwright check covers both live markets, cross-market rejection, animation controls, reduced motion, auction, floor protection, payout, report persistence, fill inspection, CSV, mobile routes, rejected writes and recovery from a stale quote.
 
 ## Packaging
 

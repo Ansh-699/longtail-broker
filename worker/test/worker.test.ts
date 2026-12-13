@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { sameSecret, verifyPrivyToken } from "../src/auth.ts";
-import { ATTRIBUTION, CANDIDATES, JUP, JUP_POOLS, jupSnapshot, candidates, chart, depth, isMint, proxyPath, tokenDisplay } from "../src/coingecko.ts";
+import { ATTRIBUTION, CANDIDATES, JUP, JUP_POOLS, PRCL, PRCL_POOLS, marketBatch, candidates, chart, depth, isMint, proxyPath, tokenDisplay } from "../src/coingecko.ts";
 import { handle, type Deps, type Env } from "../src/index.ts";
 
 const MINT = "So11111111111111111111111111111111111111112";
@@ -374,7 +374,8 @@ describe("the Worker", () => {
   });
 });
 
-describe("public JUP market", () => {
+describe("public JUP and PRCL markets", () => {
+  const jupSnapshot = (body: object, at: number) => marketBatch(body, at)?.quotes.JUP ?? null;
   const observed = NOW_MS / 1_000;
   const make = (poolIndex: number, netUsd: string, price = 0.25) => pool(JUP.mint, USDC, 1_000, price, 250, {
     address: JUP_POOLS[poolIndex], net_buy_volume_usd: { m5: netUsd },
@@ -387,6 +388,23 @@ describe("public JUP market", () => {
       netBuyUsd: 10, flow: "40000000", feeBps: 30, attribution: ATTRIBUTION,
     });
     expect(jupSnapshot({ data: [make(0, "-40")] }, observed)).toMatchObject({ netBuyUsd: -40, flow: "0" });
+  });
+
+  it("splits the batch by pool, checks both mints and never shares liquidity or flow", () => {
+    const jup = make(0, "-40");
+    const prcl = pool(PRCL.mint, USDC, 20_000, 0.005, 100, {
+      address: PRCL_POOLS[0], net_buy_volume_usd: { m5: "20" },
+    });
+    const both = marketBatch({data: [prcl, jup]}, observed)?.quotes;
+    expect(both?.JUP).toMatchObject({ ...JUP, netBuyUsd: -40, flow: "0", rUsdc: "250000000" });
+    expect(both?.PRCL).toMatchObject({ ...PRCL, netBuyUsd: 20, flow: "4000000000", rUsdc: "100000000" });
+    expect(marketBatch({data: [prcl]}, observed)?.quotes.JUP).toBeNull();
+    expect(marketBatch({data: [jup]}, observed)?.quotes.PRCL).toBeNull();
+    expect(marketBatch({data: [prcl, prcl, jup]}, observed)?.quotes.PRCL).toBeNull();
+    prcl.relationships.base_token.data.id = "solana_" + JUP.mint;
+    expect(marketBatch({data: [prcl, jup]}, observed)?.quotes).toEqual({JUP: both?.JUP, PRCL: null});
+    prcl.attributes.address = "unverified";
+    expect(marketBatch({data: [prcl, jup]}, observed)).toBeNull();
   });
 
   it("refuses unrelated, malformed, duplicated, empty or materially inconsistent inputs", () => {
