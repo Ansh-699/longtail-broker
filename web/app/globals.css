@@ -116,7 +116,7 @@ select { cursor: pointer; }
   background: radial-gradient(#a2a39e75 .8px, transparent .9px) center / 18px 18px;
   mask-image: radial-gradient(ellipse, black 40%, transparent 72%);
 }
-.stack canvas { width: 100%; height: auto; display: block; }
+.stack canvas { width: 100%; height: auto; aspect-ratio: 640 / 580; display: block; }
 .motion {
   position: absolute; right: 0; bottom: 12%; border-radius: 50%; border-color: var(--line);
   background: transparent; width: 42px; min-height: 42px; padding: 0;
