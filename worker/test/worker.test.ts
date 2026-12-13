@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { sameSecret, verifyPrivyToken } from "../src/auth.ts";
-import { ATTRIBUTION, CANDIDATES, candidates, chart, depth, isMint, proxyPath, tokenDisplay } from "../src/coingecko.ts";
+import { ATTRIBUTION, CANDIDATES, JUP, JUP_POOLS, jupSnapshot, candidates, chart, depth, isMint, proxyPath, tokenDisplay } from "../src/coingecko.ts";
 import { handle, type Deps, type Env } from "../src/index.ts";
 
 const MINT = "So11111111111111111111111111111111111111112";
@@ -371,5 +371,30 @@ describe("the Worker", () => {
     const closed = await handle(get("/v1/nothing"), { ...ENV, APP_ORIGIN: undefined }, w.deps);
     expect(closed.headers.get("access-control-allow-origin")).toBeNull();
     expect(w.calls).toHaveLength(0);
+  });
+});
+
+describe("public JUP market", () => {
+  const observed = NOW_MS / 1_000;
+  const make = (poolIndex: number, netUsd: string, price = 0.25) => pool(JUP.mint, USDC, 1_000, price, 250, {
+    address: JUP_POOLS[poolIndex], net_buy_volume_usd: { m5: netUsd },
+  });
+
+  it("nets the signed five-minute USD volumes before converting to six-decimal JUP", () => {
+    const pair = { data: [make(0, "-40"), make(1, "50")] };
+    expect(jupSnapshot(pair, observed)).toMatchObject({
+      ...JUP, asOf: observed, midPx: "250000000", rToken: "2000000000", rUsdc: "500000000",
+      netBuyUsd: 10, flow: "40000000", feeBps: 30, attribution: ATTRIBUTION,
+    });
+    expect(jupSnapshot({ data: [make(0, "-40")] }, observed)).toMatchObject({ netBuyUsd: -40, flow: "0" });
+  });
+
+  it("refuses unrelated, malformed, duplicated, empty or materially inconsistent inputs", () => {
+    const one = make(0, "10");
+    const wrongPair = make(1, "10");
+    wrongPair.relationships.quote_token.data.id = "solana_" + MINT;
+    for (const data of [[], [one, one], [wrongPair], [make(10, "1")], [make(0, "")], [make(0, "n/a")],
+      [make(0, "0", 0)], [one, make(1, "2", 1)]]) expect(jupSnapshot({ data }, observed)).toBeNull();
+    expect(jupSnapshot({data: [one]}, NaN)).toBeNull();
   });
 });

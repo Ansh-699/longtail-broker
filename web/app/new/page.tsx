@@ -1,14 +1,15 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { address, isAddress } from "@solana/kit";
 import { cost, mandatePda } from "../../../clients/broker/src/index.ts";
 import { CONFIG, createMandateInstructions, parseSentence } from "../../features/chain.ts";
 import { dumpNow, formatPx, formatUnits, formatUsdc, inputFromParsed, parseUnits, readForm, type FormInput, type FormProblem } from "../../features/model.ts";
-import { DEFAULT_TERMS, DEPTH, EXAMPLE, PRACTICE, TOKEN, readShorthand } from "../../features/rehearsal.ts";
+import { DEFAULT_TERMS, DEPTH, EXAMPLE, LIVE, PRACTICE, TOKEN, exampleSentence, readShorthand, validQuote } from "../../features/rehearsal.ts";
 import { useAction, useDepth, useToken } from "../../features/use-broker.ts";
-import { savePractice } from "../../features/use-practice.ts";
+import { MarketStats, MarketUnavailable } from "../market.tsx";
+import { savePractice, useMarket } from "../../features/use-practice.ts";
 import { Attribution } from "../attribution.tsx";
 import { DepthChart } from "../depth-chart.tsx";
 import { useSession } from "../providers.tsx";
@@ -16,7 +17,7 @@ import { useSession } from "../providers.tsx";
 const EMPTY: FormInput = { quantity: "", minPrice: "", deadlineHours: "", maxSlice: "", minGapSeconds: "" };
 const FIELDS: { key: keyof FormInput; problem: FormProblem; label: string; unit: string; placeholder: string; error: string }[] = [
   { key: "quantity", problem: "quantity", label: "Quantity to sell", unit: "tokens", placeholder: "1,000", error: "Enter a positive quantity within the mint’s precision." },
-  { key: "minPrice", problem: "minPrice", label: "Minimum price", unit: "USDC", placeholder: "0.90", error: "Enter a positive price per token with up to 12 decimals." },
+  { key: "minPrice", problem: "minPrice", label: "Minimum price", unit: "USDC", placeholder: LIVE ? "Price floor" : "0.90", error: "Enter a positive price per token with up to 12 decimals." },
   { key: "deadlineHours", problem: "deadline", label: "Deadline", unit: "hours", placeholder: "48", error: "Choose over five minutes and up to 720 hours." },
   { key: "maxSlice", problem: "maxSlice", label: "Largest slice", unit: "tokens", placeholder: "5% of quantity", error: "Enter a number from zero to the sale quantity." },
   { key: "minGapSeconds", problem: "minGap", label: "Minimum gap", unit: "seconds", placeholder: "60", error: "Use a whole number of seconds, zero or more." },
@@ -37,7 +38,7 @@ export default function NewMandate() {
     const given = params.get("mint");
     const qty = params.get("quantity");
     if (!PRACTICE && given && isAddress(given)) setMint(given);
-    if (PRACTICE && qty && parseUnits(qty, 9)) {
+    if (PRACTICE && qty && parseUnits(qty, TOKEN.decimals)) {
       setInput({ ...DEFAULT_TERMS, quantity: qty });
       setSentence(EXAMPLE.replace("1,000", qty));
     }
@@ -47,7 +48,17 @@ export default function NewMandate() {
   const token = PRACTICE ? TOKEN : data;
   const decimals = token?.decimals ?? null;
   const market = useDepth(PRACTICE ? null : validMint, decimals);
-  const depth = PRACTICE ? DEPTH : market.data;
+  const live = useMarket();
+  const depth = LIVE ? live.quote : PRACTICE ? DEPTH : market.data;
+  const seeded = useRef(false);
+  const floor = live.quote && formatPx(BigInt(live.quote.midPx) * 95n / 100n, TOKEN.decimals).slice(1).replace(/,/g, "");
+  const example = floor ? exampleSentence(input.quantity, floor) : EXAMPLE;
+  useEffect(() => {
+    if (seeded.current || !floor) return;
+    seeded.current = true;
+    setInput(previous => ({ ...previous, minPrice: previous.minPrice || floor }));
+    setSentence(previous => previous || example);
+  }, [example, floor]);
   const now = Math.floor(Date.now() / 1000);
   const read = decimals === null ? null : readForm(input, decimals, now);
   const values = read && "values" in read ? read.values : null;
@@ -85,7 +96,8 @@ export default function NewMandate() {
     if (!validMint || !values || decimals === null) return;
     const started = Math.floor(Date.now() / 1000);
     if (PRACTICE) {
-      if (!savePractice({ input, started, steps: [] })) return setStorageError(true);
+      if (LIVE && !validQuote(live.quote, started)) return live.retry();
+      if (!savePractice({ input, started, steps: [], quote: live.quote ?? undefined })) return setStorageError(true);
       return router.push("/m/practice");
     }
     if (!owner) return;
@@ -113,10 +125,10 @@ export default function NewMandate() {
             <details className="draft">
               <summary>{PRACTICE ? "Draft from a sample sentence" : "Describe your sale"}</summary>
               <label htmlFor="sentence">{PRACTICE ? "Edit the numbers in this example. The offline parser uses a fixed format." : "The model drafts a form. Only you can sign."}</label>
-              <textarea id="sentence" rows={3} disabled={busy} value={sentence} onChange={(e) => setSentence(e.target.value)} placeholder={EXAMPLE} />
+              <textarea id="sentence" rows={3} disabled={busy} value={sentence} onChange={(e) => setSentence(e.target.value)} placeholder={example} />
               <div className="row">
                 <button onClick={readSentence} disabled={(!authenticated && !PRACTICE) || !validMint || decimals === null || !sentence.trim() || busy}>{reading ? "Reading…" : "Apply draft"}</button>
-                {PRACTICE && <button className="plain" onClick={() => setSentence(EXAMPLE)}>Restore example</button>}
+                {PRACTICE && <button className="plain" onClick={() => setSentence(example)}>Restore example</button>}
               </div>
               {note && <p role="status" className="muted">{note}</p>}
             </details>}
@@ -135,6 +147,7 @@ export default function NewMandate() {
               </div>;
             })}
           </div>
+          {LIVE && <p className="muted">The suggested floor starts 5% below the first observed mid price. You can change it.</p>}
           <p className="muted">Leave the slice blank for 5% of the quantity or use zero for auction only. The default gap is 60 seconds.</p>
           {!PRACTICE && <p className="muted">Agent wallet <span className="mono">{CONFIG.agent}</span></p>}
         </section>
@@ -146,8 +159,9 @@ export default function NewMandate() {
                 {dump && quantity
                   ? <DepthChart depth={depth} qty={quantity} decimals={decimals} />
                   : <h2>Enter a quantity to estimate a sale</h2>}
-                <p>Pool reserves of {formatUnits(BigInt(depth.rToken), decimals, 0)} tokens against {formatUsdc(BigInt(depth.rUsdc))} in USDC.</p>
+                <p>Estimated reserves of {formatUnits(BigInt(depth.rToken), decimals, 0)} tokens against {formatUsdc(BigInt(depth.rUsdc))} in USDC.</p>
               </div>
+              {live.quote && <MarketStats quote={live.quote} />}
               {market.error && <p className="error">Market data is stale. Wait for the next refresh.</p>}
               {quantity && dump && <p className="muted">Dumping {formatUnits(quantity, decimals, decimals)} tokens at once could return about {formatUsdc(dump.usdc)}. Constant-product estimates can understate returns from concentrated liquidity.</p>}
               {!PRACTICE && <Attribution />}
@@ -159,13 +173,13 @@ export default function NewMandate() {
               </dl>}
               {values && values.minPx > BigInt(depth.midPx) && <p className="risk">Your minimum is above the current market price. Some or all tokens may remain unsold.</p>}
             </>
-          ) : <div className="ink"><h2>Market depth</h2><p>{!validMint ? "Enter a token to estimate proceeds." : market.error ?? (market.loading ? "Reading pool reserves…" : "No eligible pool found.")}</p></div>}
+          ) : LIVE ? <MarketUnavailable {...live} /> : <div className="ink"><h2>Market depth</h2><p>{!validMint ? "Enter a token to estimate proceeds." : market.error ?? (market.loading ? "Reading pool reserves…" : "No eligible pool found.")}</p></div>}
           {PRACTICE || authenticated ? (
-            <button className="primary wide" onClick={start} disabled={!values || !nominal || !validMint || busy || !!tokenError || (!PRACTICE && (!owner || !dump || !!market.error))}>
+            <button className="primary wide" onClick={start} disabled={(LIVE && (!live.quote || !dump)) || !values || !nominal || !validMint || busy || !!tokenError || (!PRACTICE && (!owner || !dump || !!market.error))}>
               {PRACTICE ? "Start simulation" : action.busy ? "Signing…" : "Sign and fund the mandate"}
             </button>
           ) : loginLabel ? <button className="primary wide" onClick={login}>{loginLabel}</button> : <p>Signing is unavailable in this preview.</p>}
-          {PRACTICE && <p className="muted">Starting a new simulation replaces this tab’s previous run.</p>}
+          {PRACTICE && <p className="muted">Starting a new simulation replaces this tab’s previous run.{LIVE && " It freezes the current market snapshot for up to four hours."}</p>}
           {storageError && <p className="error">Enable tab storage to run the simulation.</p>}
           {action.error && <p role="alert" className="error">{action.error}</p>}
         </aside>

@@ -159,3 +159,34 @@ export function chart(pool: string, body: Json): Chart {
   points.sort((x, y) => x[0] - y[0]);
   return { pool, points, attribution: ATTRIBUTION };
 }
+
+/** One fixed pool basket for the public, read-only sale simulator. */
+export const JUP = { name: "Jupiter", symbol: "JUP", decimals: 6, mint: "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN" };
+export const JUP_POOLS = [
+  "4Ui9QdDNuUaAGqCPcDSp191QrixLzQiLxJ1Gnqvz3szP",
+  "HfgjZDmexhFVD28Vkb1NbQwWeXP3uDcVTLPjSGHmRHhL",
+  "Et6HnPjetV8AzmxNAfzKJ6ax5VM82ZB7phY465Ns5iZW",
+];
+export const QUOTE_LIFETIME = 180;
+export type Snapshot = Depth & typeof JUP & { asOf: number; netBuyUsd: number; flow: string };
+
+export function jupSnapshot(body: Json, asOf: number): Snapshot | null {
+  const pools = new Map<string, Json>();
+  for (const pool of Array.isArray(body?.data) ? body.data : []) {
+    const a = pool?.attributes;
+    if (!JUP_POOLS.includes(a?.address) || pools.has(a.address) ||
+        pool.relationships?.base_token?.data?.id !== "solana_" + JUP.mint ||
+        pool.relationships?.quote_token?.data?.id !== "solana_EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v") return null;
+    if (![a.base_token_price_usd, a.base_token_liquidity_usd, a.quote_token_liquidity_usd, a.net_buy_volume_usd?.m5]
+        .every(x => typeof x === "string" && /^-?\d+(\.\d+)?$/.test(x) && Number.isFinite(Number(x)))) return null;
+    pools.set(a.address, pool);
+  }
+  const estimate = depth(JUP.mint, JUP.decimals, {data: [...pools.values()]});
+  if (!estimate || !Number.isSafeInteger(asOf)) return null;
+  const mid = Number(estimate.midPx) / 1e9;
+  if (!mid || estimate.pools.some(p => Math.abs(p.priceUsd / mid - 1) > 0.05)) return null;
+  const netBuyUsd = estimate.pools.reduce((total, p) => total + Number(pools.get(p.address)!.attributes.net_buy_volume_usd.m5), 0);
+  const flow = Math.floor(Math.max(0, netBuyUsd) / mid * 1e6);
+  if (!Number.isSafeInteger(flow) || !Number.isFinite(netBuyUsd)) return null;
+  return { ...JUP, ...estimate, asOf, netBuyUsd, flow: String(flow) };
+}

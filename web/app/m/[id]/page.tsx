@@ -7,7 +7,8 @@ import { address, isAddress } from "@solana/kit";
 import { ListingStatus, MandateStatus } from "../../../../clients/broker/src/index.ts";
 import { CONFIG, cancelInstructions, closeInstructions } from "../../../features/chain.ts";
 import { biddingNote, countdown, decisionTitle, explorerTx, formatPx, formatUnits, formatUsdc, saleProgress, statusChip, type Decision, type Report } from "../../../features/model.ts";
-import { MARKETS, MAX_STEPS, PRACTICE, TOKEN, rehearse, type Market, type Step } from "../../../features/rehearsal.ts";
+import { MarketStats } from "../../market.tsx";
+import { LIVE, MAX_STEPS, PRACTICE, TOKEN, rehearse, scenarios, type Market, type Step } from "../../../features/rehearsal.ts";
 import { useAction, useDecisions, useMandate, useNow, useReport, useToken } from "../../../features/use-broker.ts";
 import { savePractice, usePractice } from "../../../features/use-practice.ts";
 import { Attribution } from "../../attribution.tsx";
@@ -75,12 +76,13 @@ function History({ decisions, error }: { decisions: Decision[] | null; error?: s
 
 function PracticeView() {
   const { plan, setPlan, state } = usePractice();
-  const [market, setMarket] = useState<Market>("normal");
+  const [market, setMarket] = useState<Market>(LIVE ? "observed" : "normal");
   const [problem, setProblem] = useState(false);
   if (plan === undefined) return <p>Loading your simulation…</p>;
   if (!plan || !state) return <p>This tab has no simulation. <Link href="/new">Start one</Link></p>;
   const { terms, phase, round, sold, proceeds, decisions, report, now, duration } = state;
   const active = phase === "Auction" || phase === "Slicing";
+  const markets = scenarios(plan.quote, terms.qtyTotal);
   const capped = plan.steps.length >= MAX_STEPS;
   function next(step: Step | "run") {
     if (!plan) return;
@@ -90,7 +92,8 @@ function PracticeView() {
     else setProblem(true);
   }
   return <>
-    <Position id="practice" symbol={TOKEN.symbol} status={phase} total={terms.qtyTotal} soldQty={sold} proceeds={proceeds} decimals={9} report={report} />
+    <Position id="practice" symbol={TOKEN.symbol} status={phase} total={terms.qtyTotal} soldQty={sold} proceeds={proceeds} decimals={TOKEN.decimals} report={report} />
+    {plan.quote && <MarketStats quote={plan.quote} frozen />}
     <div className="columns history">
       <aside>
         <div className="ticket">
@@ -99,9 +102,9 @@ function PracticeView() {
             <p>{phase === "Auction" ? `Bids stay hidden until the simulation advances ${duration / 60} minutes to clearing.` : "Each step advances to the next check after your minimum gap."}</p>
             <label htmlFor="market">Simulated market at the next step</label>
             <select id="market" value={market} onChange={e => setMarket(e.target.value as Market)}>
-              {Object.entries(MARKETS).map(([key, { title }]) => <option key={key} value={key}>{title}</option>)}
+              {Object.entries(markets).filter(([key]) => LIVE || key !== "observed").map(([key, { title }]) => <option key={key} value={key}>{title}</option>)}
             </select>
-            <p className="muted">{formatPx(MARKETS[market].mid, 9)} per FIXT with {formatUnits(MARKETS[market].flow, 9)} net buys over five minutes.</p>
+            <p className="muted">{formatPx(markets[market].mid, TOKEN.decimals)} per {TOKEN.symbol} with {formatUnits(markets[market].flow, TOKEN.decimals)} {TOKEN.symbol} in positive net buying over five minutes.</p>
             {capped ? <p>Simulation limit reached. End the sale to see your payout.</p>
               : <button className="primary wide" onClick={() => next(market)}>{phase === "Auction" ? "Clear auction" : "Check next slice"}</button>}
             {!capped && <button className="wide" onClick={() => next("run")}>Run until sold or paused</button>}
@@ -110,20 +113,20 @@ function PracticeView() {
               <button className="plain" onClick={() => next("expire")}>Skip to expiry</button>
             </div>
           </> : <>
-            <p>{formatUnits(terms.qtyTotal - sold, 9, 9)} FIXT and {formatUsdc(proceeds)} in USDC {phase === "Closed" ? "returned to the simulated owner." : "ready to collect."}</p>
+            <p>{formatUnits(terms.qtyTotal - sold, TOKEN.decimals, TOKEN.decimals)} {TOKEN.symbol} and {formatUsdc(proceeds)} in USDC {phase === "Closed" ? "returned to the simulated owner." : "ready to collect."}</p>
             {phase === "Closed"
               ? <Link className="button primary wide" href="/new">New simulation</Link>
               : <button className="primary wide" onClick={() => next("close")}>Close and pay out</button>}
           </>}
           <dl className="terms">
-            <div><dt>Floor price</dt><dd>{formatPx(terms.minPx, 9)}</dd></div>
-            <div><dt>Max slice</dt><dd>{formatUnits(terms.maxSliceQty, 9, 9)} FIXT</dd></div>
+            <div><dt>Floor price</dt><dd>{formatPx(terms.minPx, TOKEN.decimals)}</dd></div>
+            <div><dt>Max slice</dt><dd>{formatUnits(terms.maxSliceQty, TOKEN.decimals, TOKEN.decimals)} {TOKEN.symbol}</dd></div>
             {active && <div><dt>Time left</dt><dd>{countdown(terms.expiry, now)}</dd></div>}
           </dl>
           {problem && <p role="alert" className="error">Could not save to this tab. Enable session storage to continue.</p>}
           <p className="muted" role="status">{decisions.at(-1)?.text}</p>
         </div>
-        <p className="muted">A local simulation with invented prices and buyers. No tokens move.</p>
+        <p className="muted">{LIVE ? "Bids and fills are simulated. Each check reuses the opening reserves unless you change the scenario." : "A local simulation with invented prices and buyers."} No tokens move.</p>
       </aside>
       <History decisions={decisions} />
     </div>

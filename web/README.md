@@ -2,6 +2,8 @@
 
 Next.js app router pages on Privy and `clients/broker`. [Run the local sale simulator](../README.md#simulate-a-sale) with no keys.
 
+The [hosted simulator](../deploy/cloudflare/README.md) sets `NEXT_PUBLIC_BROKER_REHEARSAL=1` and `NEXT_PUBLIC_BROKER_SAME_ORIGIN=1`. It polls `GET /v1/market` for real six-decimal JUP/USDC data. The market calculator and sale form reject stale prices. Auction and slice decisions reuse the opening snapshot for a replay of up to four hours. Buyers, transactions and alternate scenarios are simulated. The local offline build retains a separate nine-decimal FIXT example.
+
 | Page | File | Shows |
 | --- | --- | --- |
 | Home | `app/page.tsx` | the wallet’s mandates, showing auction sales, slice sales and remaining amounts |
@@ -9,7 +11,7 @@ Next.js app router pages on Privy and `clients/broker`. [Run the local sale simu
 | Mandate | `app/m/[id]/page.tsx` | totals, the live auction as a countdown (what its bid mode hides, and what it does not), the agent's decisions as cards, Cancel and Close |
 | Report | `app/m/[id]/report/page.tsx` | achieved price, dump estimate, difference; each sale against the market line and the estimate; every decision in a table |
 
-`features/model.ts` handles prices, forms and balances. `features/rehearsal.ts` runs the offline auction and slice rules. `features/execution.ts` checks the agent report against the vault totals before display and exports logged fills as CSV. Run `pnpm test` at the repository root to check all three. `features/chain.ts` reads the program and the Worker; `features/use-broker.ts` are the polling hooks. `app/attribution.tsx` is CoinGecko's attribution, in the footer and beside every card and chart with CoinGecko data; `features/attribution.test.ts` checks it is there.
+`features/model.ts` handles prices, forms and balances. `features/rehearsal.ts` runs the auction and slice rules for both market-backed and offline simulations. `features/execution.ts` checks the agent report against the vault totals before display and exports logged fills as CSV. Run `pnpm test` at the repository root to check all three. `features/chain.ts` reads the program and the Worker; `features/use-broker.ts` are the polling hooks. `app/attribution.tsx` is CoinGecko's attribution, in the footer and beside every card and chart with CoinGecko data; `features/attribution.test.ts` checks it is there.
 
 On 12 Dec 2026 the app passed type checking and a production build with `next build --webpack` (Next 16.3.5, Privy 3.42.0 and Solana Kit 8.6.0). Against the fixture server, all seven route and attribution checks in `scripts/smoke-web.sh` passed. A live Privy session and deployed program remain unverified.
 

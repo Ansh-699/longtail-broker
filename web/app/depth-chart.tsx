@@ -5,15 +5,19 @@ export function DepthChart({ depth, qty, decimals }: { depth: Depth; qty: bigint
   const sale = dumpNow(depth, qty);
   if (!sale) return <p>Enter a quantity to see the effect on price.</p>;
   const mid = BigInt(depth.midPx);
-  // Use a fixed horizontal scale until the sale exceeds half the pool.
-  const extent = [qty * 5n / 4n, BigInt(depth.rToken) / 2n, 1n].reduce((a, b) => a > b ? a : b);
+  // Keep the marker visible even when the order is tiny relative to the pool.
+  const half = BigInt(depth.rToken) / 2n;
+  const range = 5_000n * 10n ** BigInt(decimals);
+  const extent = [qty * 5n / 4n, half < range ? half : range, 1n].reduce((a, b) => a > b ? a : b);
+  const low = Number(dumpNow(depth, extent)?.px ?? 0n);
+  const spread = Math.max(1, Number(mid) - low);
   const width = 430;
   // Each point is the average execution price, including fees, for the
   // entire quantity at x. Zero marks the pre-trade mid.
   const coord = (q: bigint) => {
     const px = q ? dumpNow(depth, q)?.px ?? 0n : mid;
     const x = 8 + Number(q) * width / Number(extent);
-    const y = 15 + Math.min(1, Math.max(0, 1 - Number(px) / Number(mid))) * 104;
+    const y = 15 + Math.min(1, Math.max(0, (Number(mid) - Number(px)) / spread)) * 104;
     return { x, y, point: `${x.toFixed(2)},${y.toFixed(2)}` };
   };
   const { x, y } = coord(qty);

@@ -1,25 +1,30 @@
-/** Synthetic market only. Replaying the inputs and steps gives the same
- * result after a refresh, without persisting a quote, a wallet or a bid. */
+/** Replay the same market observation after a tab refresh. Tests and offline
+ * demos can still run against the deterministic nine-decimal fixture. */
+import { JUP, JUP_POOLS, QUOTE_LIFETIME, type Snapshot } from "../../worker/src/coingecko.ts";
 import { PX_SCALE, cost, meetsMin, minBidQty } from "../../clients/broker/src/index.ts";
 import { dumpNow, formatPx, formatUnits, formatUsdc, readForm, type Decision, type Depth, type FormInput, type Report } from "./model.ts";
 
 export const PRACTICE = process.env.NEXT_PUBLIC_BROKER_REHEARSAL === "1" ||
   !process.env.NEXT_PUBLIC_BROKER_PROGRAM_ID || !process.env.NEXT_PUBLIC_WORKER_URL ||
   !process.env.NEXT_PUBLIC_USDC_MINT || !process.env.NEXT_PUBLIC_AGENT_ADDRESS;
-export const TOKEN = {
+export const LIVE = PRACTICE && process.env.NEXT_PUBLIC_BROKER_SAME_ORIGIN === "1";
+export const TOKEN = LIVE ? JUP : {
   name: "Fixture Token", symbol: "FIXT", decimals: 9,
   mint: "8qbHbw2BbbTHBW1sbeqakYXVKRQM8Ne7pLK7m6CVfeR",
 };
 const UNIT = 1_000_000_000n;
 export const DEPTH: Depth = { rToken: "10000000000000", rUsdc: "11800000000", feeBps: 30, midPx: "1180000" };
-export const DEFAULT_TERMS: FormInput = { quantity: "1,000", minPrice: "0.90", deadlineHours: "48", maxSlice: "", minGapSeconds: "" };
-export const EXAMPLE = "Sell 1,000 over 48 hours at $0.90 or higher, up to 50 every 60 seconds";
+export const DEFAULT_TERMS: FormInput = { quantity: "1,000", minPrice: LIVE ? "" : "0.90", deadlineHours: "48", maxSlice: "", minGapSeconds: "" };
+export function exampleSentence(quantity: string, floor: string) {
+  return `Sell ${quantity} over 48 hours at $${floor} or higher, up to 50 every 60 seconds`;
+}
+export const EXAMPLE = LIVE ? "" : exampleSentence("1,000", "0.90");
 
 /** Offline shorthand is deliberately narrow. Never silently drop a clause. */
 export function readShorthand(sentence: string): FormInput | null {
-  const match = /^sell ([\d,.]+)(?: fixt)? over ([\d.]+) hours? at \$?([\d.]+) or higher(?:, up to ([\d,.]+) every (\d+) seconds?)?\.?$/i.exec(sentence.trim().replace(/\s+/g, " "));
-  if (!match) return null;
-  const [, quantity, deadlineHours, minPrice, maxSlice = "", minGapSeconds = ""] = match;
+  const match = /^sell ([\d,.]+)(?: (fixt|jup))? over ([\d.]+) hours? at \$?([\d.]+) or higher(?:, up to ([\d,.]+) every (\d+) seconds?)?\.?$/i.exec(sentence.trim().replace(/\s+/g, " "));
+  if (!match || (match[2] && match[2].toUpperCase() !== TOKEN.symbol)) return null;
+  const [, quantity, , deadlineHours, minPrice, maxSlice = "", minGapSeconds = ""] = match;
   const input = { quantity, deadlineHours, minPrice, maxSlice, minGapSeconds };
   return "values" in readForm(input, TOKEN.decimals, 0) ? input : null;
 }
@@ -30,9 +35,20 @@ export const MARKETS = {
   strong: { title: "Strong demand", mid: 1_220_000n, flow: 2_000n * UNIT },
   drop: { title: "Price drop", mid: 780_000n, flow: 300n * UNIT },
 };
-export type Market = keyof typeof MARKETS;
+export type Market = keyof typeof MARKETS | "observed";
+export function scenarios(quote: Snapshot | undefined, quantity: bigint) {
+  if (!quote) return { ...MARKETS, observed: MARKETS.normal };
+  const mid = BigInt(quote.midPx);
+  return {
+    observed: { title: "Observed pool demand", mid, flow: BigInt(quote.flow) },
+    normal: { title: "What if demand is steady?", mid, flow: quantity / 2n },
+    quiet: { title: "What if there are no buyers?", mid, flow: 0n },
+    strong: { title: "What if price rises 5%?", mid: mid * 105n / 100n, flow: quantity * 2n },
+    drop: { title: "What if price falls 20%?", mid: mid * 80n / 100n, flow: quantity / 2n },
+  };
+}
 export type Step = Market | "cancel" | "close" | "expire";
-export interface Practice { input: FormInput; started: number; steps: Step[] }
+export interface Practice { input: FormInput; started: number; steps: Step[]; quote?: Snapshot }
 type Phase = "Auction" | "Slicing" | "Sold" | "Expired" | "Cancelled" | "Closed";
 
 const qtyText = (qty: bigint) => formatUnits(qty, TOKEN.decimals, TOKEN.decimals);
@@ -76,8 +92,10 @@ export function clearBlock(qty: bigint, floor: bigint, depth: Depth, demand: boo
 
 // One step advances a synthetic clock to the next decision. A stable market
 // means the same pool depth is available at each step, not a price forecast.
-export function rehearse({ input, started, steps }: Practice, auto?: Market) {
-  let opened = DEPTH;
+export function rehearse({ input, started, steps, quote }: Practice, auto?: Market) {
+  if (LIVE && !quote) throw new Error("Missing JUP observation.");
+  const initial = quote ?? DEPTH;
+  let opened: Depth = initial;
   const replay = [...steps];
   const parsed = readForm(input, TOKEN.decimals, started);
   if (!("values" in parsed)) throw new Error("Check the sale limits.");
@@ -89,13 +107,15 @@ export function rehearse({ input, started, steps }: Practice, auto?: Market) {
   let sold = 0n, proceeds = 0n, auction = 0n;
   const decisions: Decision[] = [];
   const fills: Report["fills"] = [];
-  const line: [number, number][] = [[started, 1.18]];
+  const markets = scenarios(quote, qtyTotal);
+  const dollars = (mid: bigint) => Number(mid) / 10 ** (15 - TOKEN.decimals);
+  const line: [number, number][] = [[started, dollars(BigInt(initial.midPx))]];
   function log(kind: string, rule: string, text: string, inputs: unknown = {}, output: unknown = {}) {
     decisions.push({ id: decisions.length + 1, ts: now, kind, inputs, rule, output, text, tx_sig: null });
   }
   const duration = () => now + 900 < Number(expiry) ? 900 : 300;
   function open() {
-    log("open", "Offer the full balance before selling any slice.", `Auction ${round} accepts bids for ${qtyText(qtyTotal)} FIXT for ${duration() / 60} minutes.`,
+    log("open", "Offer the full balance before selling any slice.", `Auction ${round} accepts bids for ${qtyText(qtyTotal)} ${TOKEN.symbol} for ${duration() / 60} minutes.`,
       { floor: String(minPx), expiry: String(expiry) }, { deadline: now + duration() });
   }
   open();
@@ -110,7 +130,7 @@ export function rehearse({ input, started, steps }: Practice, auto?: Market) {
     const remaining = qtyTotal - sold;
     if (step === "close" && phase !== "Auction") {
       phase = "Closed";
-      log("Closed", "Return the entire balance to the owner.", `Simulated payout of ${qtyText(remaining)} FIXT and ${formatUsdc(proceeds)} in USDC.`,
+      log("Closed", "Return the entire balance to the owner.", `Simulated payout of ${qtyText(remaining)} ${TOKEN.symbol} and ${formatUsdc(proceeds)} in USDC.`,
         {}, { tokens: String(remaining), usdc: String(proceeds) });
       continue;
     }
@@ -128,14 +148,14 @@ export function rehearse({ input, started, steps }: Practice, auto?: Market) {
       continue;
     }
     if (step === "expire" || step === "close") continue;
-    const { mid, flow } = MARKETS[step];
-    const depth = { ...DEPTH, midPx: String(mid), rUsdc: String(mid * 10_000n) };
-    line.push([now, Number(mid) / 1e6]);
-    const inputs = { mid: String(mid), floor: String(minPx), net_buy_5m: String(flow) };
+    const { mid, flow } = markets[step];
+    const depth = { ...initial, midPx: String(mid), rUsdc: String(mid * BigInt(initial.rUsdc) / BigInt(initial.midPx)) };
+    line.push([now, dollars(mid)]);
+    const inputs = { scenario: step, as_of: quote?.asOf, mid: String(mid), floor: String(minPx), net_buy_5m: String(flow) };
     if (phase === "Auction") {
-      const cleared = clearBlock(remaining, minPx, depth, flow > 0n, opened);
+      const cleared = clearBlock(remaining, minPx, depth, step !== "quiet", opened);
       log("clear", "Highest eligible price wins. The earlier bid wins a tie.",
-        cleared.qty ? `Sold ${qtyText(cleared.qty)} FIXT at ${price(cleared.px)} each.` : "No bid met the reserve.",
+        cleared.qty ? `Sold ${qtyText(cleared.qty)} ${TOKEN.symbol} at ${price(cleared.px)} each.` : "No bid met the reserve.",
         { ...inputs, reserve: String(cleared.reserve) }, { qty: String(cleared.qty), usdc: String(cleared.usdc) });
       if (cleared.qty) {
         auction += cleared.qty;
@@ -161,34 +181,50 @@ export function rehearse({ input, started, steps }: Practice, auto?: Market) {
       lastSlice = now;
       fills.push({ ts: now, kind: "slice", qty: String(plan.qty), usdc: String(plan.usdc), tx_sig: null });
       log("slice", "Take up to 10% of five-minute net buying inside the slice cap and 50 bps impact limit.",
-        `Sold ${qtyText(plan.qty)} FIXT for ${formatUsdc(plan.usdc)} at ${plan.impact} bps impact.`,
+        `Sold ${qtyText(plan.qty)} ${TOKEN.symbol} for ${formatUsdc(plan.usdc)} at ${plan.impact} bps impact.`,
         { ...inputs, cap: String(maxSliceQty), min_gap: minGap }, { qty: String(plan.qty), usdc: String(plan.usdc) });
     }
     if (sold === qtyTotal) phase = "Sold";
   }
   const achieved = sold ? proceeds * PX_SCALE / sold : null;
-  const dump = dumpNow(DEPTH, qtyTotal)?.px;
+  const dump = dumpNow(initial, qtyTotal)?.px;
   const report: Report = {
     qty_total: String(qtyTotal), qty_sold: String(sold), proceeds: String(proceeds),
     sold_in_auction: String(auction), sold_in_slices: String(sold - auction),
     achieved_px: achieved === null ? null : String(achieved), dump_px: dump ? String(dump) : null,
     dump_qty: dump ? String(qtyTotal) : null,
     difference_bps: achieved !== null && dump ? Number((achieved - dump) * 10_000n / dump) : null,
-    fills, note: "Synthetic market. Each step starts with fresh reserves. Concentrated liquidity can pay more than the constant-product estimate.",
+    fills, note: quote
+      ? "Simulated sales use the opening pool snapshot and your selected scenarios. Reserves reset each step. Concentrated liquidity can pay more than the estimate."
+      : "Synthetic market. Each step starts with fresh reserves. Concentrated liquidity can pay more than the constant-product estimate.",
   };
   return { replay, terms, phase: phase as Phase, round, now, sold, proceeds, line, decisions, report, duration: duration() };
 }
 
 export const MAX_STEPS = 120;
-export function loadPractice(raw: string | null): Practice | null {
+export const REPLAY_LIFETIME = 4 * 3600;
+const integer = (v: unknown) => typeof v === "string" && /^[1-9]\d{0,18}$/.test(v);
+export function validQuote(value: unknown, now: number, lifetime = QUOTE_LIFETIME): value is Snapshot {
+  const q = value as Snapshot | undefined;
+  return !!q && q.mint === JUP.mint && q.symbol === JUP.symbol && q.decimals === JUP.decimals &&
+    Number.isSafeInteger(q.asOf) && now >= q.asOf && now - q.asOf < lifetime &&
+    [q.midPx, q.rUsdc, q.rToken].every(integer) && (q.flow === "0" || integer(q.flow)) &&
+    BigInt(q.midPx) === BigInt(q.rUsdc) * PX_SCALE / BigInt(q.rToken) &&
+    Number.isInteger(q.feeBps) && q.feeBps >= 0 && q.feeBps < 10_000 && Number.isFinite(q.netBuyUsd) &&
+    Array.isArray(q.pools) && q.pools.length > 0 && q.pools.length <= JUP_POOLS.length &&
+    q.pools.every(p => JUP_POOLS.includes(p?.address) && (p.dex === null || typeof p.dex === "string"));
+}
+export function loadPractice(raw: string | null, now = Math.floor(Date.now() / 1000)): Practice | null {
   if (!raw || raw.length > 8_192) return null;
   try {
-    const { input, started, steps } = JSON.parse(raw);
+    const { input, started, steps, quote } = JSON.parse(raw);
     if (!Number.isSafeInteger(started) || started < 1 || started > 1e11) return null;
+    if (LIVE && (!validQuote(quote, now, REPLAY_LIFETIME) || !validQuote(quote, started) || started > now)) return null;
+    if (!LIVE && quote) return null;
     if (!Object.keys(DEFAULT_TERMS).every(k => typeof input[k] === "string")) return null;
     if (!Array.isArray(steps) || steps.length > MAX_STEPS + 2 ||
-        !steps.every(s => typeof s === "string" && (Object.hasOwn(MARKETS, s) || ["cancel", "close", "expire"].includes(s)))) return null;
+        !steps.every(s => typeof s === "string" && (Object.hasOwn(MARKETS, s) || (LIVE && s === "observed") || ["cancel", "close", "expire"].includes(s)))) return null;
     if (!("values" in readForm(input, TOKEN.decimals, started))) return null;
-    return { input, started, steps };
+    return { input, started, steps, quote };
   } catch { return null; }
 }

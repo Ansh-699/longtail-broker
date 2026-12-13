@@ -314,3 +314,11 @@ th:nth-child(4), td:nth-child(4) { white-space: nowrap; }
   .ledger-entry .action { flex-basis: 100%; }
   .bar { mask: repeating-linear-gradient(90deg, black 0 calc(2% - 2px), transparent calc(2% - 2px) 2%); }
 }
+
+.market-stats, .market-state { margin: 18px 0; color: var(--muted); font-size: 14px; }
+.market-stats strong { color: var(--ink); }
+.market-stats .row { gap: 4px 16px; }
+.market-stats .grow { flex: 1 1 240px; }
+.market-stats time { font: 12px var(--mono); }
+.market-stats p { margin: 5px 0; font-size: 13px; }
+.simulator .market-state { padding: 20px; }

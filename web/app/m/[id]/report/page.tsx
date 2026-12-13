@@ -6,7 +6,9 @@ import { useParams } from "next/navigation";
 import { address, isAddress } from "@solana/kit";
 import { PX_SCALE } from "../../../../../clients/broker/src/index.ts";
 import { usePractice } from "../../../../features/use-practice.ts";
-import { PRACTICE } from "../../../../features/rehearsal.ts";
+import type { Snapshot } from "../../../../../worker/src/coingecko.ts";
+import { MarketStats } from "../../../market.tsx";
+import { PRACTICE, TOKEN } from "../../../../features/rehearsal.ts";
 import { comparisonSize, fillsCsv, reconcile } from "../../../../features/execution.ts";
 import { CONFIG } from "../../../../features/chain.ts";
 import { decisionTitle, explorerTx, formatPx, formatUnits, formatUsdc, marketLine, reportFigures, type Decision, type Report } from "../../../../features/model.ts";
@@ -111,12 +113,12 @@ function PracticeReport() {
   const { plan, state } = usePractice();
   if (plan === undefined) return <p>Loading your simulation…</p>;
   if (!state) return <p>This tab has no simulation. <Link href="/new">Start one</Link></p>;
-  return <Execution id="practice" report={state.report} decisions={state.decisions} decimals={9} symbol="FIXT" line={state.line} />;
+  return <Execution id="practice" report={state.report} decisions={state.decisions} decimals={TOKEN.decimals} symbol={TOKEN.symbol} quote={plan?.quote} line={state.line} />;
 }
 
-function Execution({ id, report, decisions, decimals, symbol, line, partial }: {
+function Execution({ id, report, decisions, decimals, symbol, line, partial, quote }: {
   id: string; report: Report; decisions: Decision[]; decimals: number; symbol?: string | null;
-  line: [number, number][]; partial?: boolean;
+  line: [number, number][]; partial?: boolean; quote?: Snapshot;
 }) {
   const [filter, setFilter] = useState("all");
   const shown = decisions.filter(d => filter === "all" || d.kind === filter);
@@ -163,6 +165,7 @@ function Execution({ id, report, decisions, decimals, symbol, line, partial }: {
         </p>}
         {missingSize && <p className="comparison-note" role="note">The estimate has no verified sale size. A price comparison is unavailable.</p>}
       </div>
+      {quote && <MarketStats quote={quote} frozen />}
       <div className="columns report">
         <section>
           <h2>Execution prices</h2>

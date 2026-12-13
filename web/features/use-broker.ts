@@ -6,7 +6,7 @@ import type { SigningWallet } from "rollup-kit-web";
 import { fetchChart, fetchDecisions, fetchDepth, fetchMandate, fetchMandates, fetchReport, fetchToken, send } from "./chain.ts";
 
 /** Calls `read` now and every `intervalMs`; a change of `key` drops the old value. */
-function usePolled<T>(read: () => Promise<T>, intervalMs: number, key: string) {
+export function usePolled<T>(read: () => Promise<T>, intervalMs: number, key: string) {
   const [state, setState] = useState<{ key: string; value: T | null; error: string | null }>({ key, value: null, error: null });
   const [restart, setRestart] = useState(0);
   const readRef = useRef(read);

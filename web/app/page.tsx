@@ -4,9 +4,10 @@ import Link from "next/link";
 import { useState } from "react";
 import type { MandateRow } from "../features/chain.ts";
 import { useMandates, useNow, useReport, useToken } from "../features/use-broker.ts";
-import { usePractice } from "../features/use-practice.ts";
+import { MarketStats, MarketUnavailable } from "./market.tsx";
+import { useMarket, usePractice } from "../features/use-practice.ts";
 import { countdown, formatUsdc, formatUnits, saleProgress, statusChip } from "../features/model.ts";
-import { DEPTH, PRACTICE } from "../features/rehearsal.ts";
+import { DEPTH, LIVE, PRACTICE, TOKEN } from "../features/rehearsal.ts";
 import { Attribution } from "./attribution.tsx";
 import { BlockStack } from "./block-stack.tsx";
 import { DepthChart } from "./depth-chart.tsx";
@@ -41,13 +42,15 @@ function Planner({ loginLabel, login }: { loginLabel: string | null; login: () =
   const [size, setSize] = useState(1000);
   const { state } = usePractice();
   const sample = process.env.NEXT_PUBLIC_SAMPLE_MANDATE;
-  const label = `${size.toLocaleString("en-US")} FIXT`;
+  const market = useMarket();
+  const depth = LIVE ? market.quote : DEPTH;
+  const label = `${size.toLocaleString("en-US")} ${TOKEN.symbol}`;
   return <>
     <div className="planner">
       <section className="intro">
         <div className="eyebrow"><span aria-hidden="true" />Block sales on Solana</div>
         <h1>Sell a block.<br />Set the pace<span>.</span></h1>
-        <p>Set a price floor and a deadline. Broker runs a sealed auction, then sells the rest in small slices as buyers arrive.</p>
+        <p>{LIVE ? "Set a floor for JUP and simulate a sealed auction. See how much you could sell in slices using current Solana pool data." : "Set a price floor and a deadline. Broker runs a sealed auction, then sells the rest in small slices as buyers arrive."}</p>
         <div className="row actions">
           <Link href={PRACTICE ? `/new?quantity=${size}` : "/new"} className="button primary">
             {PRACTICE ? "Simulate a sale" : "Preview a sale"}
@@ -63,21 +66,25 @@ function Planner({ loginLabel, login }: { loginLabel: string | null; login: () =
     </div>
     {state && <Link href="/m/practice" className="row ledger-entry">
       <span className="chip">{state.phase}</span>
-      <div className="grow"><strong>Your simulation</strong><div className="muted">{formatUnits(state.sold, 9)} of {formatUnits(state.terms.qtyTotal, 9)} FIXT sold</div></div>
+      <div className="grow"><strong>Your simulation</strong><div className="muted">{formatUnits(state.sold, TOKEN.decimals)} of {formatUnits(state.terms.qtyTotal, TOKEN.decimals)} {TOKEN.symbol} sold</div></div>
       <span className="action">Resume simulation</span>
     </Link>}
     <section className="simulator" aria-label="Immediate sale calculator">
       <div className="quantity">
-        <label htmlFor="size">Sample order size</label>
+        <label htmlFor="size">Order size</label>
         <strong>{label}</strong>
         <input id="size" type="range" min={50} max={5000} step={50} value={size} aria-valuetext={label}
           style={{ backgroundSize: `${(size - 50) * 100 / 4950}% 3px, 100% 3px` }}
           onChange={e => setSize(Number(e.target.value))} />
-        <div className="range"><span>50</span><span>5,000 FIXT</span></div>
+        <div className="range"><span>50</span><span>5,000 {TOKEN.symbol}</span></div>
       </div>
-      <DepthChart depth={DEPTH} qty={BigInt(size) * 1_000_000_000n} decimals={9} />
+      {depth ? <DepthChart depth={depth} qty={BigInt(size) * 10n ** BigInt(TOKEN.decimals)} decimals={TOKEN.decimals} />
+        : <MarketUnavailable {...market} />}
     </section>
-    <p className="footnote">Synthetic pool of 10,000 FIXT and 11,800 USDC with a 0.30% fee. Concentrated liquidity could return more.</p>
+    {LIVE ? market.quote && <>
+      <MarketStats quote={market.quote} />
+      <p className="footnote">Constant-product estimate. Concentrated liquidity could return more. No orders are submitted.</p>
+    </> : <p className="footnote">Synthetic pool of 10,000 FIXT and 11,800 USDC with a 0.30% fee. Concentrated liquidity could return more.</p>}
     {!PRACTICE && sample && <Link className="action" href={`/m/${sample}`}>View sample mandate</Link>}
   </>;
 }

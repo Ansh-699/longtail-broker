@@ -1,6 +1,6 @@
 import { chromium } from "playwright";
 import assert from "node:assert/strict";
-import { fixture } from "./sample.mjs";
+import { JUP, QUOTE_LIFETIME } from "./coingecko.ts";
 // Speed Brain can decline speculative requests for pages marked no-store.
 const refusedPrefetch = r => r.status() === 503 && r.headers()["cf-speculation-refused"] !== undefined
     && r.request().headers()["sec-purpose"] === "prefetch";
@@ -22,6 +22,15 @@ try {
   const click = name => page.getByRole("button", {name, exact:true}).click();
   const link = name => page.getByRole("link", {name, exact:true}).click();
   await page.goto(origin, {waitUntil:"networkidle"});
+  const live = await fetch(origin + "/v1/market");
+  assert.equal(live.status, 200);
+  const quote = await live.json();
+  assert.equal(quote.mint, JUP.mint);
+  assert.equal(quote.decimals, JUP.decimals);
+  assert(quote.pools.length && Number.isFinite(quote.netBuyUsd) && Number(quote.rUsdc) > 0);
+  assert(Date.now() / 1000 - quote.asOf < QUOTE_LIFETIME);
+  await page.locator(".market-stats").waitFor();
+  assert.match(await page.locator(".market-stats").innerText(), /JUP\/USDC.*\$/);
   const canvas = page.locator(".stack canvas");
   const frame = () => canvas.evaluate(async el => {
     // Allow queued draws and resize callbacks to complete before comparing.
@@ -49,7 +58,7 @@ try {
   await page.setViewportSize({width:1280,height:720});
   const frozen = await frame();
   await page.getByRole("slider").press("End");
-  await page.getByText("5,000 FIXT", {exact:true}).first().waitFor();
+  await page.getByText("5,000 JUP", {exact:true}).first().waitFor();
   await different(frozen, "A paused stack should still update when the order changes");
   await click("Play animation");
   await different(await frame(), "Play should resume the stack");
@@ -61,7 +70,12 @@ try {
   console.log("PASS animation, pause and resume, order updates, reduced motion");
   await link("Simulate a sale");
   await page.waitForLoadState("networkidle");
+  await page.locator(".market-stats").waitFor();
+  assert.equal(await page.locator("#mint").inputValue(), JUP.mint);
   await click("Start simulation");
+  await page.locator("#market").waitFor();
+  assert.equal(await page.locator("#market").inputValue(), "observed");
+  const snapshotTime = await page.locator(".market-stats time").getAttribute("datetime");
   await click("Clear auction");
   await page.locator("#market").selectOption("drop");
   await click("Check next slice");
@@ -70,29 +84,32 @@ try {
   await click("Run until sold or paused");
   await click("Close and pay out");
   await link("Report");
-  const report = page.getByRole("button",{name:"Download 13 logged fills (CSV)"});
+  const report = page.getByRole("button",{name:/Download \d+ logged fills \(CSV\)/});
   await report.waitFor();
   await page.reload({waitUntil:"networkidle"});
   await report.waitFor();
+  assert.equal(await page.locator(".market-stats time").getAttribute("datetime"), snapshotTime);
+  const count = Number((await report.innerText()).match(/\d+/)[0]);
+  assert(count > 1);
   await click("Previous fill");
-  await page.getByText(/Fill 12 of 13/).waitFor();
+  await page.getByText(`Fill ${count-1} of ${count}`).waitFor();
   await click("Next fill");
-  await page.getByText(/Fill 13 of 13/).waitFor();
+  await page.getByText(`Fill ${count} of ${count}`).waitFor();
   const [download] = await Promise.all([page.waitForEvent("download"), report.click()]);
   const raw = await (await download.createReadStream()).toArray();
-  assert.equal(Buffer.concat(raw).toString().trim().split("\n").length, 14);
+  assert.equal(Buffer.concat(raw).toString().trim().split("\n").length, count + 1);
   await page.getByLabel("Filter decisions").selectOption("wait");
   assert.equal(await page.locator("tbody tr").count(), 1);
   console.log("PASS sale, floor wait, slice, payout, persistence, report CSV");
   await page.setViewportSize({width:390,height:850});
-  for (const path of ["/", "/new", "/m/practice", "/m/practice/report", "/m/"+fixture.pdas.mandate, "/m/"+fixture.pdas.mandate+"/report"]) {
+  for (const path of ["/", "/new", "/m/practice", "/m/practice/report"]) {
     const res = await page.goto(origin+path);
     assert.equal(res.status(), 200);
     await page.waitForLoadState("networkidle");
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     const txt = await page.locator("body").innerText();
-    console.log(path, txt.slice(0, 260).replaceAll("\n"," "));
-    if (path.includes(fixture.pdas.mandate)) assert.match(txt, /525/);
+    assert.match(txt, /JUP\/USDC/);
+    assert.doesNotMatch(txt, /FIXT|View sample mandate/);
     if (path.endsWith("/report")) {
       const chart = page.locator(".chart");
       assert(await chart.evaluate(el => el.scrollWidth <= el.clientWidth), "Chart should fit the mobile viewport");
@@ -104,13 +121,20 @@ try {
   for (const path of ["/worker.mjs", "/.env", "/pages/home.html", "/v1/unknown"]) {
     assert.equal((await fetch(origin+path)).status, 404);
   }
-  const rpc = body => fetch(origin+"/rpc", {method:"POST",body});
-  const denied = await rpc(JSON.stringify({jsonrpc:"2.0", method:"sendTransaction", id:1, params:[]}));
-  assert.equal((await denied.json()).error.code, -32601);
-  assert.equal((await rpc("!")).status, 400);
-  assert.equal((await rpc("a".repeat(8193))).status, 413);
+  for (const path of ["/rpc", "/v1/market"]) {
+    assert.equal((await fetch(origin + path, {method: "POST", body: "{}"})).status, 405);
+  }
+  // A stale reply must not leave a tradable-looking quote or fallback sample.
+  await page.route("**/v1/market", route => route.fulfill({ json: { ...quote, asOf: quote.asOf - 600 } }));
+  await page.goto(origin + "/new", {waitUntil:"networkidle"});
+  await page.getByRole("button", {name: "Retry"}).waitFor();
+  assert(await page.getByRole("button", {name: "Start simulation"}).isDisabled());
+  assert.equal(await page.locator(".depth").count(), 0);
+  await page.unroute("**/v1/market");
+  await click("Retry");
+  await page.locator(".market-stats").waitFor();
   assert.deepEqual(errors, []);
-  console.log("PASS mobile, page + RSC, no external requests, invalid RPC and write refusals");
+  console.log("PASS mobile, page + RSC, same-origin JUP data, rejected writes, stale quote and recovery");
 } finally {
   if (errors.length) console.error(errors.slice(0, 10));
   await browser.close();

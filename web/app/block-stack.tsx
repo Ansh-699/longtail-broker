@@ -1,5 +1,6 @@
 "use client";
 
+import { TOKEN } from "../features/rehearsal.ts";
 import { useEffect, useRef, useState } from "react";
 
 type Context = CanvasRenderingContext2D;
@@ -166,7 +167,7 @@ function render(ctx: Context, yaw: number, pitch: number, gap: number, drift: nu
       ctx.scale(.25, .25);
       ctx.fillStyle = "#cccac5";
       ctx.font = "11px monospace";
-      ctx.fillText(size.toLocaleString("en-US") + "  FIXT", 68, 160);
+      ctx.fillText(size.toLocaleString("en-US") + "  " + TOKEN.symbol, 68, 160);
     }
     ctx.restore();
     bevel(0, "#fff7", 1.1);

@@ -1,0 +1,47 @@
+import { afterAll, describe, expect, it, vi } from "vitest";
+import { ATTRIBUTION, JUP, JUP_POOLS, QUOTE_LIFETIME, type Snapshot } from "../../worker/src/coingecko.ts";
+import { dumpNow } from "./model.ts";
+
+vi.stubEnv("NEXT_PUBLIC_BROKER_REHEARSAL", "1");
+vi.stubEnv("NEXT_PUBLIC_BROKER_SAME_ORIGIN", "1");
+afterAll(() => vi.unstubAllEnvs());
+const { DEFAULT_TERMS, REPLAY_LIFETIME, loadPractice, readShorthand, rehearse, validQuote } = await import("./rehearsal.ts");
+
+const started = 1_800_000_000;
+const quote: Snapshot = {
+  ...JUP, attribution: ATTRIBUTION, asOf: started, midPx: "250000000", feeBps: 30,
+  rToken: "400000000000", rUsdc: "100000000000", netBuyUsd: -10, flow: "0",
+  pools: [{address: JUP_POOLS[0], dex: "dex", priceUsd: 0.25, dollars: 100000, feeBps: 30, name: "JUP / USDC"}],
+};
+const plan = { quote, started, input: { ...DEFAULT_TERMS, minPrice: "0.2375" }, steps: [] };
+
+describe("market-backed simulations", () => {
+  it("prices JUP with the opening reserves and pauses slicing when five-minute net demand is negative", () => {
+    expect(readShorthand("Sell 1,000 FIXT over 48 hours at $0.20 or higher")).toBeNull();
+    expect(readShorthand("Sell 1,000 JUP over 48 hours at $0.20 or higher")).toBeTruthy();
+    const held = rehearse(plan, "observed");
+    expect(held.line[0]).toEqual([started, 0.25]);
+    expect(held.terms.qtyTotal).toBe(1_000_000_000n);
+    expect(held.report.dump_px).toBe(String(dumpNow(quote, held.terms.qtyTotal)?.px));
+    expect(held.report.sold_in_slices).toBe("0");
+    expect(held.decisions.at(-1)?.text).toContain("No net buying");
+    const replay = loadPractice(JSON.stringify({ ...plan, steps: held.replay }), started + 900);
+    expect(rehearse(replay!)).toEqual(held);
+    expect(rehearse(replay!, "normal").phase).toBe("Sold");
+  });
+
+  it("sells at most ten percent of measured volume in a slice", () => {
+    const result = rehearse({ ...plan, quote: { ...quote, netBuyUsd: 10, flow: "40000000" }, steps: ["observed", "observed"] });
+    expect(result.report.sold_in_slices).toBe("4000000");
+  });
+
+  it("requires a current quote when opening, then expires the saved snapshot", () => {
+    expect(validQuote(quote, started + QUOTE_LIFETIME)).toBe(false);
+    expect(validQuote({ ...quote, mint: "FIXT" }, started)).toBe(false);
+    expect(validQuote({ ...quote, pools: [{ address: "unrelated" }] }, started)).toBe(false);
+    expect(validQuote({ ...quote, rToken: "0" }, started)).toBe(false);
+    expect(loadPractice(JSON.stringify({ ...plan, quote: null }), started)).toBeNull();
+    expect(loadPractice(JSON.stringify({ ...plan, started: started + QUOTE_LIFETIME }), started + 900)).toBeNull();
+    expect(loadPractice(JSON.stringify(plan), started + REPLAY_LIFETIME)).toBeNull();
+  });
+});

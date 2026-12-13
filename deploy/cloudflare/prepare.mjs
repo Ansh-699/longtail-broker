@@ -1,11 +1,11 @@
-// Build the checked-out web app and record the six public pages for the
+// Build the checked-out web app and record the four public pages for the
 // read-only Worker. No RPC, credentials or prebuilt archives are needed.
 import { spawn, execFileSync } from "node:child_process";
 import { cpSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { once } from "node:events";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
-import source from "../../clients/broker/fixtures/broker.json" with { type: "json" };
+
 
 process.chdir(fileURLToPath(new URL(".", import.meta.url)));
 const web = "../../web";
@@ -14,41 +14,15 @@ const env = {
   PATH: process.env.PATH, HOME: process.env.HOME,
   NODE_OPTIONS: "--max-old-space-size=2400", NEXT_TELEMETRY_DISABLED: "1",
   NEXT_PUBLIC_BROKER_REHEARSAL: "1", NEXT_PUBLIC_BROKER_SAME_ORIGIN: "1",
-  NEXT_PUBLIC_WORKER_URL: "https://sample.invalid",
-  NEXT_PUBLIC_L1_RPC_URL: "https://sample.invalid/rpc",
-  NEXT_PUBLIC_BROKER_PROGRAM_ID: source.programId,
-  NEXT_PUBLIC_USDC_MINT: source.inputs.usdcMint,
-  NEXT_PUBLIC_AGENT_ADDRESS: "8SFqwqnq4whPhs8icwHA2hQg3hUoN1qrCLK1SBx3WKwe",
-  NEXT_PUBLIC_SAMPLE_MANDATE: source.pdas.mandate,
+  NEXT_PUBLIC_BROKER_PROGRAM_ID: "", NEXT_PUBLIC_WORKER_URL: "", NEXT_PUBLIC_L1_RPC_URL: "",
+  NEXT_PUBLIC_USDC_MINT: "", NEXT_PUBLIC_AGENT_ADDRESS: "", NEXT_PUBLIC_SAMPLE_MANDATE: "",
   NEXT_PUBLIC_PRIVY_APP_ID: "", NEXT_PUBLIC_CLUSTER: "localnet",
 };
 execFileSync(process.execPath, [next, "build", "--webpack"], { env, cwd: web, stdio: "inherit" });
 
-const fixture = {
-  programId: source.programId,
-  pdas: { mandate: source.pdas.mandate, listing: source.pdas.listing },
-  mint: source.inputs.mint,
-  samples: { mandate: source.samples.mandate.hex, listingSettled: source.samples.listingSettled.hex },
-  offsets: { Mandate: source.layouts.Mandate.fields, Listing: source.layouts.Listing.fields }
-};
-const original = readFileSync("../../scripts/fixture-server.mjs", "utf8");
-const data = original.slice(original.indexOf("// Invented market"), original.indexOf("createServer(async"));
-if (!data.includes("const routes =")) throw Error("Check the new fixture format");
-writeFileSync("sample.mjs", [
-  "// Generated from Broker’s LiteSVM fixture by prepare.mjs. All market data is synthetic.",
-  "export const fixture = " + JSON.stringify(fixture, null, 2) + ";",
-  "export function routesFor(now) {",
-  "  const MINT = fixture.mint, mandate = fixture.pdas.mandate;",
-  "  const ATTRIBUTION = 'Simulated market data for practice only.';",
-  data.trim().split("\n").map(line => line ? "  " + line : "").join("\n"),
-  "  return routes;",
-  "}", ""
-].join("\n"));
-
-const sample = "/m/" + fixture.pdas.mandate;
+cpSync("../../worker/src/coingecko.ts", "coingecko.ts");
 const pages = new Map([
-  ["/", "home"], ["/new", "new"], ["/m/practice", "practice"],
-  ["/m/practice/report", "practice-report"], [sample, "mandate"], [sample + "/report", "report"],
+  ["/", "home"], ["/new", "new"], ["/m/practice", "practice"], ["/m/practice/report", "practice-report"],
 ]);
 const host = "127.0.0.1";
 const port = "17886";
@@ -89,11 +63,11 @@ try {
   }
   for (const path of readdirSync("public", {recursive:true})) {
     if (!/\.(js|html|rsc|css)$/.test(path)) continue;
-    if (/127\.0\.0\.1:|BEGIN [A-Z ]*PRIVATE KEY-----|CG-[a-zA-Z0-9]{20,}|PRIVY_APP_SECRET/.test(readFileSync("public/" + path, "utf8"))) {
+    if (/127\.0\.0\.1:|BEGIN [A-Z ]*PRIVATE KEY-----|CG-[a-zA-Z0-9]{20,}|PRIVY_APP_SECRET|COINGECKO_API_KEY|pro-api\.coingecko\.com/.test(readFileSync("public/" + path, "utf8"))) {
       throw Error("Unexpected local configuration in " + path);
     }
   }
-  console.log("Packaged six simulation routes from the current web build.");
+  console.log("Packaged four simulation routes from the current web build.");
 } finally {
   server.kill();
   await exit;

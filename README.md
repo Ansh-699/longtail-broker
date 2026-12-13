@@ -1,6 +1,6 @@
 # Broker
 
-[Simulate a sale](https://broker.ansht.in) with sample buyers and download the resulting fills. No wallet or live trades. [See the stack respond to order size · 6 seconds](docs/preview.mp4?raw=1) · [Cloudflare build and verification](deploy/cloudflare/README.md)
+[Simulate a sale](https://broker.ansht.in) using current Solana JUP/USDC pool prices, depth and net buying from CoinGecko. Bids and fills are simulated. No wallet is connected and no funds move. [See the stack respond to order size · 6 seconds](docs/preview.mp4?raw=1) · [Cloudflare build and verification](deploy/cloudflare/README.md)
 
 An agent that sells a block of a thinly traded Solana token without dumping it. The owner moves tokens into a vault and states limits: a minimum price, a largest slice, a deadline. The agent offers the whole block in a sealed-bid auction, settles with the winner, relists if nobody met the reserve, then works what is left into the market's own buying in small slices. A report sets the price it achieved against what dumping everything at once was estimated to fetch.
 
@@ -12,9 +12,13 @@ The program enforces the owner's minimum price, maximum slice size, minimum gap 
 
 [One-minute walkthrough](docs/broker.mp4) · [English captions](docs/broker.srt)
 
-The video shows the earlier interface with synthesized narration. The screenshots below show the current app.
+The video shows the earlier interface with synthesized narration. The screenshots below show offline examples.
 
 ## Simulate a sale
+
+The [hosted calculator](https://broker.ansht.in) reads the JUP/USDC market. Choose **Simulate a sale**, review your price floor and start the run. A snapshot fixes the opening reserves and the observed five-minute demand so you can replay the result. Negative net demand pauses slices. Use the scenario menu to test a price drop or stronger buying. The report compares simulated fills with an immediate sale at the opening depth.
+
+### Offline example
 
 With Node 24.10+, pnpm 10 and a sibling `rollup-kit` checkout, run these commands from the Broker folder.
 
@@ -217,7 +221,7 @@ The agent's rules (`agent/src/rules.rs`): a slice is the smallest of the owner's
 
 ## How CoinGecko API is used
 
-CoinGecko's onchain GeckoTerminal endpoints supply the connected app and the rollup seller. The browser simulation and local rehearsals use invented figures.
+CoinGecko's onchain GeckoTerminal endpoints supply the hosted simulator, connected app and rollup seller. The public Worker serves `GET /v1/market` from three allowlisted JUP/USDC pools. It weights JUP prices by USDC-side liquidity and nets the pools’ signed five-minute USD buying before converting it to JUP. The model assumes a dollar equals one USDC and uses a 30 bps fee when a pool omits its fee. A missing or stale observation disables new simulations. [Build, cache and replay details](deploy/cloudflare/README.md) cover how the public version works. The offline build and local on-chain rehearsals use synthetic prices.
 
 | Endpoint | Used for | Every |
 | --- | --- | --- |
