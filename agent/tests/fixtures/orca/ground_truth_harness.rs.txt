@@ -14,8 +14,8 @@ use std::path::PathBuf;
 
 const WHIRLPOOL: Address = Address::from_str_const("whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc");
 const POOL: Address = Address::from_str_const("EgxU92G34jw6QDG9RuTX9StFg1PmHuDqkRKAE5kVEiZ4");
-const FXROOT: &str = "/home/anshtyagi/Documents/longtail/broker/programs/broker/tests/fixtures/orca";
-const FX: &str = "/home/anshtyagi/Documents/longtail/broker/programs/broker/tests/fixtures/orca/accounts";
+const FXROOT: &str = "<repository>/programs/broker/tests/fixtures/orca";
+const FX: &str = "<repository>/programs/broker/tests/fixtures/orca/accounts";
 const UP: &str = "<this folder>";
 
 fn read(dir: &str, a: &Address) -> Vec<u8> {

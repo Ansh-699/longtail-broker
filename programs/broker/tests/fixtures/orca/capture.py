@@ -6,6 +6,13 @@ the devSAMO/devUSDC pool when devSAMO is sold.
     python3 programs/broker/tests/fixtures/orca/capture.py            # both
     python3 programs/broker/tests/fixtures/orca/capture.py program    # the ELF
     python3 programs/broker/tests/fixtures/orca/capture.py accounts   # the pool
+    python3 programs/broker/tests/fixtures/orca/capture.py fetch      # the ELF, only if absent
+
+`fetch` is for a copy of this repository that does not carry `whirlpool.so`
+(Orca's program is under the Orca License and is not redistributed in the
+public copy). It downloads the ELF when the file is absent and, either way,
+checks it against the SHA-256 in `program.json`, which it never rewrites: the
+captured accounts and `slice.json` belong to that build of the program.
 
 Read-only JSON-RPC, no key, no dependency beyond Python 3. `ORCA_RPC` names
 the endpoint (default `https://api.devnet.solana.com`); the public one answers
@@ -123,6 +130,35 @@ def program():
     print(f"{out}: {len(elf)} bytes, sha256 {note['sha256']}, deployed at slot {deployed_slot}")
 
 
+def fetch():
+    """`whirlpool.so` in place and equal to the build `program.json` records, or exit 1."""
+    out = os.path.join(HERE, "whirlpool.so")
+    with open(os.path.join(HERE, "program.json")) as file:
+        note = json.load(file)
+    if os.path.exists(out):
+        with open(out, "rb") as file:
+            elf = file.read()
+        source = "already here"
+    else:
+        head = account(WHIRLPOOL)
+        assert head[:4] == bytes([2, 0, 0, 0]), "not an upgradeable program"
+        data = account(b58encode(head[4:36]))
+        assert data[:4] == bytes([3, 0, 0, 0]), "not a ProgramData account"
+        elf = data[45:]
+        source = f"read from {RPC}"
+    found = hashlib.sha256(elf).hexdigest()
+    if found != note["sha256"]:
+        sys.exit(
+            f"whirlpool.so ({source}) has SHA-256 {found}, not the {note['sha256']} these fixtures were captured with "
+            f"(deployed at slot {note['deployed_slot']}). Orca has upgraded the program on devnet: capture both again "
+            "(`capture.py`) and rewrite slice.json, as the header of this file says."
+        )
+    if source != "already here":
+        with open(out, "wb") as file:
+            file.write(elf)
+    print(f"{out}: {len(elf)} bytes, sha256 {found}, {source}, equal to program.json")
+
+
 def wanted(pool):
     """Every address the swap names, derived from the pool's own bytes."""
     spacing = int.from_bytes(pool[41:43], "little")
@@ -193,6 +229,8 @@ def accounts():
 
 if __name__ == "__main__":
     what = sys.argv[1:] or ["program", "accounts"]
+    if "fetch" in what:
+        fetch()
     if "program" in what:
         program()
     if "accounts" in what:

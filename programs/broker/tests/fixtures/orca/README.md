@@ -12,6 +12,13 @@ read from devnet with read-only JSON-RPC; no key was involved.
 | `capture.json` | The slot and block time of that call, the RPC, and each account's role, owner, lamports, length and SHA-256. The oracle address `["oracle", pool]` is listed with `"exists": false`: it is not an account on devnet | |
 | `slice.json` | Written by the test, not by hand: the pool as decoded, the virtual reserves measured from it, and the route, data and result of the slice the test sold | |
 
+`whirlpool.so` is Orca's work, under the Orca License (non-commercial use; see
+`LICENSE` in `orca-so/whirlpools`). It is used here only to test against, and
+the public copy of this repository does not include it:
+`python3 programs/broker/tests/fixtures/orca/capture.py fetch` downloads it
+from devnet with read-only JSON-RPC and checks it against `program.json`. The
+two workflows run that step before the proof.
+
 Captured on 14 December 2026 from `https://api.devnet.solana.com`: the
 accounts at slot 532,937,029 (block time 1,797,240,547), the program as
 deployed at slot 439,560,432. `capture.json` and `program.json` are the

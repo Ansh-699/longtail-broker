@@ -43,6 +43,10 @@ jobs:
       - name: MagicBlock's validator package (for the real delegation program)
         run: npm install --global @magicblock-labs/ephemeral-validator@2.0.3
 
+      - name: Orca's Whirlpool program for the swap proof (downloaded if absent, checked against program.json)
+        working-directory: broker
+        run: python3 programs/broker/tests/fixtures/orca/capture.py fetch
+
       - name: Unit and LiteSVM tests; the client fixture must be current
         working-directory: broker
         run: REQUIRE_REAL_DLP=1 cargo test -p broker --features runtime-tests

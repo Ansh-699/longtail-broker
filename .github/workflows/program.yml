@@ -72,6 +72,10 @@ jobs:
           cargo build-sbf --manifest-path programs/broker/Cargo.toml --features bpf-entrypoint --sbf-out-dir target/deploy
           cargo build-sbf --manifest-path programs/broker/tests/mock_swap/Cargo.toml --sbf-out-dir target/deploy
 
+      - name: Orca's Whirlpool program for the swap proof (downloaded if absent, checked against program.json)
+        working-directory: broker
+        run: python3 programs/broker/tests/fixtures/orca/capture.py fetch
+
       - name: Unit tests and the single-ledger LiteSVM suites, against this binary at this address
         working-directory: broker
         run: cargo test -p broker --features runtime-tests --lib --test runtime_auction --test runtime_mandate --test runtime_orca --test runtime_property --test runtime_slice

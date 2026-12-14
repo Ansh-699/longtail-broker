@@ -186,9 +186,14 @@ impl Orca {
     fn new() -> Self {
         let mut world = World::new();
         (world.mint, world.usdc, world.swap) = (DEV_SAMO, DEV_USDC, WHIRLPOOL);
-        world
-            .env
-            .add_program(WHIRLPOOL, fixtures().join("whirlpool.so"));
+        let elf = fixtures().join("whirlpool.so");
+        assert!(
+            elf.exists(),
+            "{} is absent. It is Orca's program, which the public copy of this repository does not redistribute: \
+             fetch it with `python3 programs/broker/tests/fixtures/orca/capture.py fetch` (read-only RPC, no key)",
+            elf.display()
+        );
+        world.env.add_program(WHIRLPOOL, elf);
         let pool = decode(&captured(&POOL));
         assert_eq!(
             (pool.mint_a, pool.mint_b),
