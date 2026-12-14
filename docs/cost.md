@@ -97,7 +97,7 @@ An idle instance sends nothing: with no mandate to work, the seller agent's, the
 
 ## The Worker and the VM
 
-The Worker's cron runs 288 times a day. Each run reads both agents' `/status` and writes one KV value. `GET /v1/market` makes at most one CoinGecko call per 90 seconds per Cloudflare location, and only while someone asks for it. Each of the two services on the VM is limited to 512 MB of memory and half a core by its unit.
+The Worker's cron runs 288 times a day. Each run reads both agents' `/status` and writes one KV value. `GET /v1/market` makes about one CoinGecko call every 90 seconds per Cloudflare location, and only while someone asks for it: about 960 calls a day per location if visitors never stop. It can be a little more: an answer that arrives already aged is kept for less than 90 seconds, a failed call is tried again after 20 seconds, and two isolates that miss the cache in the same moment each make one call (`worker/CONTRACT.md`). The planner page added no call of its own. Each of the two services on the VM is limited to 512 MB of memory and half a core by its unit.
 
 ## The private path on the local rollup (local only)
 

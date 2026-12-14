@@ -4,13 +4,13 @@ One Worker, `longtail-broker`, on [broker.ansht.in](https://broker.ansht.in). It
 
 | What | How |
 | --- | --- |
-| The pages (`/`, `/new`, `/m`, `/m/report`) and their assets | Static files from the web app's export. Cloudflare serves them without running the Worker, with the headers in `public/_headers` |
+| The five pages (`/`, `/new`, `/plan`, `/m`, `/m/report`) and their assets | Static files from the web app's export. Cloudflare serves them without running the Worker, with the headers in `public/_headers` |
 | `POST /rpc` | A JSON-RPC proxy to Solana devnet: a short list of read methods, and transactions only when they call the Broker program |
-| `/v1/*` | A proxy to the two agents on the VM (status, activity, markets, mandate decisions, report, trail, faucet), the agents' heartbeat, and a mainnet price reference from CoinGecko |
+| `/v1/*` | A proxy to the two agents on the VM (status, activity, markets, mandate decisions, report, trail, faucet), the agents' heartbeat, and `/v1/market`, the mainnet reading from CoinGecko that the planner page works from |
 
 The Worker runs only for `/rpc` and `/v1/*` (`run_worker_first` in `wrangler.json`). It holds no key that can sign, decodes no chain data and calls no model. Every route, limit, cache time and answer shape is in [`worker/CONTRACT.md`](../../worker/CONTRACT.md). The code is `worker.mjs` here (entry, cron, `/v1/market`) and [`worker/src`](../../worker/src) (everything else, with tests in `worker/test`).
 
-Everything on the hosted site is devnet. The tokens are test tokens; devUSDC is Orca's devnet test dollar, not Circle USDC. `/v1/market` is mainnet data shown for reference and is not used for pricing or execution.
+Every sale on the hosted site is on devnet. The tokens are test tokens; devUSDC is Orca's devnet test dollar, not Circle USDC. `/v1/market` is mainnet data for the planner page, `/plan`, and its panel on the overview. The planner shows a plan and signs nothing, and no sale is priced or executed from that data.
 
 The Worker has served the devnet site since about 15:00 UTC on 14 Dec 2026. The version, the checks that passed and what is still not verified are in the root [README](../../README.md#deployed-state), "Deployed state", and nowhere else.
 
@@ -57,9 +57,11 @@ node deploy/cloudflare/prepare.mjs
 default-src 'none'; script-src 'self' 'unsafe-inline' https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' https://cloudflareinsights.com; frame-ancestors 'none'; base-uri 'none'; form-action 'none'
 ```
 
-Everything is the site's own origin except two sources, both for Cloudflare Web Analytics. It is switched on for the zone, so Cloudflare adds its beacon script (`https://static.cloudflareinsights.com/beacon.min.js/...`) to every page it serves. Up to the version deployed on 14 Dec 2026 the policy blocked that script, and every page logged a policy error in the browser's console. The policy now allows that one script origin and the beacon's reporting endpoint, `https://cloudflareinsights.com`, and nothing wider: no other script host, no frame, no outside font or image, and none of Privy's hosts. `'unsafe-inline'` is there for the inline scripts and styles of Next's static export.
+Everything is the site's own origin except two sources, both for Cloudflare Web Analytics. It is switched on for the zone, so Cloudflare adds its beacon script (`https://static.cloudflareinsights.com/beacon.min.js/...`) to every page it serves. Up to the first version deployed on 14 Dec 2026, which was live until about 16:35 UTC, the policy blocked that script, and every page logged a policy error in the browser's console. The policy now allows that one script origin and the beacon's reporting endpoint, `https://cloudflareinsights.com`, and nothing wider: no other script host, no frame, no outside font or image, and none of Privy's hosts. `'unsafe-inline'` is there for the inline scripts and styles of Next's static export.
 
-Not yet seen on the deployed site: this policy was written and packaged locally, and no deployment has carried it. Cloudflare's documentation says a beacon that Cloudflare injects itself reports to the site's own `/cdn-cgi/rum`, which `'self'` covers, and that `cloudflareinsights.com` is the endpoint of a beacon embedded by hand. Both are allowed so the beacon cannot fail either way. After the next deployment, open a page with the console and the network tab: the console should show no policy error, and if the beacon posts only to `/cdn-cgi/rum`, remove `https://cloudflareinsights.com` from `connect-src`.
+Seen on the deployed site: the two versions live since about 16:35 UTC on 14 Dec 2026 carry this policy (root README, "Deployed state"). At 18:37 UTC that day each of the five pages answered with exactly the policy above in its `content-security-policy` header. In headless Chrome at 18:30 UTC the overview and the planner logged no console error or warning, and the beacon posted to the site's own `/cdn-cgi/rum`, which `'self'` covers. Nothing was posted to `https://cloudflareinsights.com`, then or in the load of 16:43 UTC (`docs/runbook.md`, "The Worker and the site").
+
+Cloudflare's documentation says a beacon that Cloudflare injects itself reports to the site's own `/cdn-cgi/rum`, and that `cloudflareinsights.com` is the endpoint of a beacon embedded by hand. Both were allowed so the beacon could not fail either way. The loads above agree with the documentation, so `https://cloudflareinsights.com` can be removed from `connect-src`. It is still in the policy.
 
 The other way to a clean console is to switch Web Analytics off for the zone in the Cloudflare dashboard. Then remove both sources.
 
