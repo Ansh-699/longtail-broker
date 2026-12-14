@@ -54,8 +54,9 @@
 // object: the signatures, the preflight results and the balances of the
 // signer, the reporter, every recipient and --balances.
 //
-// The public RPC limits calls (HTTP 429): every read is spaced and moves to
-// --fallback (https://rpc.magicblock.app/devnet) when it is refused.
+// The public Solana RPC limits calls (HTTP 429), so the default --l1 is
+// MagicBlock's devnet endpoint; every read is spaced and moves to --fallback
+// (https://api.devnet.solana.com) when it is refused.
 import { address, generateKeyPairSigner, getBase58Decoder } from "@solana/kit";
 import { SYSTEM_PROGRAM_ID, TOKEN_PROGRAM_ID, UPGRADEABLE_LOADER_ID, ZERO_ADDRESS, ataPda, createAtaInstruction, newNonce, programDataPda, transferInstruction, withFreshNonce } from "rollup-kit-web";
 import { loadSigner, options } from "rollup-kit-web/scripts";

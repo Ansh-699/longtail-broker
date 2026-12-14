@@ -27,7 +27,7 @@ describe("the journey's command line", () => {
     expect([o.site, o.program, o.agent, o.house, o.funder, o.out]).toEqual([null, null, null, null, null, null]);
     expect(o.market.symbol).toBe("devSAMO");
     expect([o.qty, o.expiryMin]).toEqual([5_000_000_000n, 16]);
-    expect([o.l1, o.fallback]).toEqual(["https://api.devnet.solana.com/", "https://rpc.magicblock.app/devnet"]);
+    expect([o.l1, o.fallback]).toEqual(["https://rpc.magicblock.app/devnet", "https://api.devnet.solana.com/"]);
     expect(parse(["--fallback", "none"]).fallback).toBeNull();
     expect(parse([...ALL, "--send"]).send).toBe(true);
     // Only the origin of the site is kept.

@@ -54,7 +54,7 @@ mkdir -p /opt/longtail /etc/longtail /var/lib/longtail
 [ -d "$home" ] || install -d -o root -g longtail -m 0750 "$home"
 # Root's alone: systemd reads the key files and hands each unit its own
 # (LoadCredential). The operator puts the key files in it; this script does not.
-[ -d "$keys" ] || install -d -o root -g root -m 0700 "$keys"
+install -d -o root -g root -m 0700 "$keys"   # also when it exists: an earlier setup may have left it to another owner
 # Both units mount this directory writable, so it must exist before they
 # start. It holds the two SQLite files and nothing else.
 [ -d "$state" ] || install -d -o longtail -g longtail -m 0750 "$state"

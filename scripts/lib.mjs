@@ -21,8 +21,9 @@ export const MARKETS = [
   { symbol: "devSAMO", name: "Orca devnet SAMO", mint: "Jd4M8bfJG3sAkd82RsGWyEXoaBXQP7njFzBwEaCTuDa", pool: "EgxU92G34jw6QDG9RuTX9StFg1PmHuDqkRKAE5kVEiZ4", decimals: 9 },
   { symbol: "devTMAC", name: "Orca devnet TMAC", mint: "Afn8YB1p4NsoZeS5XJBZ18LTfEy5NFPwN46wapZcBQr6", pool: "H3xhLrSEyDFm6jjG42QezbvhSxF5YHW75VdGUnqeEg5y", decimals: 6 },
 ];
-export const DEVNET_RPC = "https://api.devnet.solana.com";
-export const DEVNET_RPC_FALLBACK = "https://rpc.magicblock.app/devnet";
+// MagicBlock's devnet endpoint first: the public Solana node answers 429 to several reads these scripts make.
+export const DEVNET_RPC = "https://rpc.magicblock.app/devnet";
+export const DEVNET_RPC_FALLBACK = "https://api.devnet.solana.com";
 
 export const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 /** JSON with bigints as decimal strings. */

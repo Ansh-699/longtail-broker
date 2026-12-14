@@ -12,7 +12,7 @@
     { "name": "RPC_LIMIT", "namespace_id": "2103", "simple": { "limit": 300, "period": 60 } }
   ],
   "vars": {
-    "BROKER_PROGRAM_ID": "",
+    "BROKER_PROGRAM_ID": "7GCzW4qVR6PHfD5h7SeNJN7qcseaVPBnc12ER7FPM55D",
     "BROKER_API_URL": "https://api.ansht.in/broker",
     "BROKER_HOUSE_API_URL": "https://api.ansht.in/broker/house",
     "SOLANA_RPC_URL": "https://rpc.magicblock.app/devnet",
