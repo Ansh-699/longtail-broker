@@ -62,6 +62,14 @@ describe("the CoinGecko side", () => {
     expect(Math.abs(Number(two!.rToken) - 14_998_684_383_000)).toBeLessThan(1_000_000);
   });
 
+  it("gives back the fee a single pool states", () => {
+    // PRCL's one pool as /v1/market answered at 21:00 UTC on 14 Dec 2026: 30 bps beside 12,571.248074071498 on the USDC side.
+    // In floating point 30 * 12571.248074071498 / 12571.248074071498 is 29.999999999999996, which a bare floor shows as 29.
+    const one = depth(MINT, 6, { data: [pool(MINT, USDC, 50_000, 0.25, 12571.248074071498, { pool_fee_percentage: "0.3" })] });
+    expect(one?.pools).toMatchObject([{ dollars: 12571.248074071498, feeBps: 30 }]);
+    expect(one?.feeBps).toBe(30);
+  });
+
   it("prices a lopsided pool at its own price, with its dollars as the depth", () => {
     // 8,000 dollars of the token against 2,000 of USDC at 1.00: summing the token side would say 0.25.
     const lopsided = pool(MINT, USDC, 8_000, 1, 2_000);

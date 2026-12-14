@@ -179,7 +179,7 @@ export default function Home() {
             </svg>
           </Link>
           <a className="action" href="#markets">See the markets</a>
-          <Link className="action" href="/plan">Plan on mainnet data</Link>
+          <Link className="action" href="/plan">Plan on CoinGecko mainnet data</Link>
         </div>
       </section>
       <BlockStack size={1000} symbol={markets.data?.[0]?.symbol ?? "BLOCK"} />

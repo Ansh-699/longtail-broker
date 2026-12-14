@@ -79,7 +79,7 @@ export function depth(mint: string, decimals: number, body: Json): Depth | null 
   return {
     rToken: token.toString(),
     rUsdc: usdc.toString(),
-    feeBps: Math.floor(pools.reduce((sum, p) => sum + p.feeBps * p.dollars, 0) / dollars),
+    feeBps: Math.floor(pools.reduce((sum, p) => sum + p.feeBps * p.dollars, 0) / dollars + 1e-9), // 1e-9: floating point gives 30 * d / d as 29.999999999999996 for some d
     midPx: ((usdc * PX_SCALE) / token).toString(),
     pools,
     attribution: ATTRIBUTION,
