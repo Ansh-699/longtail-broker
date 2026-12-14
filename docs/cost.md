@@ -34,6 +34,8 @@ A transaction costs 5,000 lamports per signature. The agent sets no priority fee
 
 Bounds from the caps in `deploy/vm/broker.env.example`: at most 20 listings a day keep 18,952,000 lamports (0.019 SOL) of listing rent, and at most 6 listings out at once hold 47,323,350 lamports (0.047 SOL) of the agent's SOL. At most 8 kits a day cost the faucet 44,111,600 lamports (0.044 SOL), 40 devSAMO and 0.64 devUSDC. The house pays fees and locks devUSDC, which comes back unless it wins. The seller keeps 0.05 SOL in reserve for winding down (`BROKER_MIN_SOL_LAMPORTS`).
 
+Two rows of this table have since been measured, on the two mandates a recording script made on the site on 14 Dec 2026 (README, "The second mandate" and "The third mandate"). The faucet sent two kits, at 15:48:31 and 16:48:07 UTC, and each cost it exactly 5,513,950 lamports, 5 devSAMO and 0.08 devUSDC ([first](https://explorer.solana.com/tx/2PkR4djT1eCo4kXKu3ecctK4RNGAHGs9xX634XbiTzhYCv3K92BGzGxLix31di3KYDnvvkSckzkAJCMtGnkT2fnT?cluster=devnet), [second](https://explorer.solana.com/tx/4ixZwkSC21FDAfpVPzGJeSnRJYqkgnYzk3j8xmXqVjAmTUWbmw3RQb3yvwY8Jx7k3BF52bJt2e33MCKRQUg5T48R?cluster=devnet)). Each owner's wallet fell by 2,502,750 lamports at `create_mandate`, the 2,497,750 of the first row plus the fee of 5,000. It rose by 1,503,950 at `close_mandate`, the two vaults' 1,508,950 less the fee. The transactions were read from devnet RPC at 16:37 and 16:59 UTC.
+
 ## One sale on devnet, measured
 
 The journey of 14 Dec 2026, 15:09 to 15:21 UTC (README, "The journey on devnet"): one mandate of 5 devSAMO, one auction with three bids, one slice. Every transaction paid 5,000 lamports a signature and no priority fee.
