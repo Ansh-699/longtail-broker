@@ -55,11 +55,16 @@ jobs:
           path: rollup-kit
       - uses: actions-rust-lang/setup-rust-toolchain@v1
 
-      - name: Install the pinned Agave toolchain
+      # Not the toolchain ci.yml tests with. The pinned Agave 4.2.1 (cargo-build-sbf
+      # 4.1.0, platform-tools v1.54) writes an ELF that Solana devnet refused on
+      # 14 Dec 2026 ("sbpf_version required by the executable which are not
+      # enabled"). The program on devnet was built with the release named here
+      # (DEPLOY_AGAVE_VERSION in toolchain/runtime.env), which writes SBPF v3.
+      - name: Install the Agave release whose build devnet accepts
         working-directory: broker
         run: |
           source toolchain/runtime.env
-          sh -c "$(curl --fail --location --proto '=https' --tlsv1.2 "https://release.anza.xyz/v${AGAVE_VERSION}/install")"
+          sh -c "$(curl --fail --location --proto '=https' --tlsv1.2 "https://release.anza.xyz/v${DEPLOY_AGAVE_VERSION}/install")"
           echo "$HOME/.local/share/solana/install/active_release/bin" >> "$GITHUB_PATH"
 
       - name: Build the program for the address, and the mock swap venue the tests load
@@ -71,6 +76,18 @@ jobs:
           fi
           cargo build-sbf --manifest-path programs/broker/Cargo.toml --features bpf-entrypoint --sbf-out-dir target/deploy
           cargo build-sbf --manifest-path programs/broker/tests/mock_swap/Cargo.toml --sbf-out-dir target/deploy
+
+      # e_machine 247 (EM_BPF) and e_flags 3 (SBPF v3): what the devnet loader took.
+      - name: The ELF is the kind devnet accepts
+        working-directory: broker
+        run: |
+          python3 - <<'PY'
+          import struct, sys
+          elf = open("target/deploy/broker.so", "rb").read(64)
+          machine, flags, osabi = struct.unpack_from("<H", elf, 18)[0], struct.unpack_from("<I", elf, 48)[0], elf[7]
+          print(f"e_machine {machine}, e_flags {flags}, EI_OSABI {osabi}")
+          sys.exit(0 if (machine, flags, osabi) == (247, 3, 0) else "not an SBPF v3 ELF: devnet would refuse it")
+          PY
 
       - name: Orca's Whirlpool program for the swap proof (downloaded if absent, checked against program.json)
         working-directory: broker
