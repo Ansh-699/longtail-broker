@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Checks the four pages of the static site: each answers 200 and carries
+# Checks the five pages of the static site: each answers 200 and carries
 # CoinGecko's two attribution links in its HTML, and an unknown page is 404.
 #
 #   bash scripts/smoke-web.sh                          # the export on disk, web/out
@@ -13,7 +13,7 @@ base=${1:-web/out}
 page=$(mktemp)
 trap 'rm -f "$page"' EXIT
 failed=0
-for want in "200 /" "200 /new" "200 /m" "200 /m/report" "404 /no-such-page"; do
+for want in "200 /" "200 /new" "200 /plan" "200 /m" "200 /m/report" "404 /no-such-page"; do
   status=${want%% *} path=${want#* }
   if [[ $base == http* ]]; then
     code=$(curl -s -o "$page" -w '%{http_code}' "$base$path")

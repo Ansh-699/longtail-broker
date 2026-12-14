@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { Address, Instruction } from "@solana/kit";
 import type { SigningWallet } from "rollup-kit-web";
 import type { MarketSymbol } from "../../worker/src/coingecko.ts";
+import { PLAN_REFRESH_SECONDS } from "./plan.ts";
 import { fetchActivity, fetchAgentStatus, fetchDecisions, fetchHeartbeat, fetchHoldings, fetchHouseStatus, fetchMandate, fetchMandates, fetchMarkets, fetchOpenAuctions, fetchReference, fetchReport, fetchTrail, send } from "./chain.ts";
 
 /** Calls `read` now and every `intervalMs`; a change of `key` drops the old value. */
@@ -69,7 +70,8 @@ export const useAgentStatus = () => usePolled(fetchAgentStatus, 15_000, "agent")
 export const useHouseStatus = () => usePolled(fetchHouseStatus, 30_000, "house");
 export const useHeartbeat = () => usePolled(fetchHeartbeat, 60_000, "heartbeat");
 export const useActivity = () => usePolled(() => fetchActivity(50), 20_000, "activity");
-export const useReference = (symbol: MarketSymbol) => usePolled(() => fetchReference(symbol), 60_000, symbol);
+/** The mainnet reading behind the planner. The Worker reuses one CoinGecko answer for up to 90 seconds, so asking sooner brings nothing new. */
+export const useReference = (symbol: MarketSymbol) => usePolled(() => fetchReference(symbol), PLAN_REFRESH_SECONDS * 1000, symbol);
 
 export interface ActionState {
   busy: boolean;

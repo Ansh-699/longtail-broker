@@ -4,7 +4,9 @@ import {
 } from "@solana/kit";
 import { describe, expect, it } from "vitest";
 
-import { ATTRIBUTION, JUP, JUP_POOLS, PRCL, PRCL_POOLS, marketBatch, depth, isMint } from "../src/coingecko.ts";
+import { readFileSync } from "node:fs";
+
+import { ATTRIBUTION, JUP, JUP_POOLS, MARKET_CACHE_SECONDS, PRCL, PRCL_POOLS, QUOTE_LIFETIME, marketBatch, depth, isMint } from "../src/coingecko.ts";
 import { HEARTBEAT_KEY, downSince, handle, heartbeat, type Deps, type Env, type HeartbeatRow } from "../src/index.ts";
 import { MAX_BODY, MAX_TX_BODY, callsProgram } from "../src/rpc.ts";
 
@@ -589,5 +591,14 @@ describe("public JUP and PRCL markets", () => {
     for (const data of [[], [one, one], [wrongPair], [make(10, "1")], [make(0, "")], [make(0, "n/a")],
       [make(0, "0", 0)], [one, make(1, "2", 1)]]) expect(jupSnapshot({ data }, observed)).toBeNull();
     expect(jupSnapshot({data: [one]}, NaN)).toBeNull();
+  });
+
+  it("is cached by the entry for the seconds the planner page tells its visitor", () => {
+    // `/v1/market` lives in the entry because it uses the Cache API. The page prints these two numbers
+    // (`web/features/plan.ts`), so the entry must use the same ones.
+    const entry = readFileSync(new URL("../../deploy/cloudflare/worker.mjs", import.meta.url), "utf8");
+    expect(entry).toContain(`Math.min(${MARKET_CACHE_SECONDS}, asOf + QUOTE_LIFETIME - now())`);
+    expect(entry).toContain("now() - asOf >= QUOTE_LIFETIME");
+    expect([MARKET_CACHE_SECONDS, QUOTE_LIFETIME]).toEqual([90, 180]);
   });
 });

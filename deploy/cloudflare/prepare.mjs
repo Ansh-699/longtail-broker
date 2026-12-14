@@ -57,7 +57,7 @@ writeFileSync("public/_headers", `/*
 
 let files = 0;
 try {
-  const PAGES = ["index", "new", "m", "m/report"];
+  const PAGES = ["index", "new", "plan", "m", "m/report"];
   for (const page of PAGES) {
     if (!existsSync(`public/${page}.html`) && !existsSync(`public/${page}/index.html`)) throw Error("The export has no page " + page);
   }

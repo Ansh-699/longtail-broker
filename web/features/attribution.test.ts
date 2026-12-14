@@ -7,8 +7,9 @@ import { ATTRIBUTION } from "../../worker/src/coingecko.ts";
 // The hackathon's rule, checked on the source: wherever CoinGecko data is
 // shown, "Data by CoinGecko API" links to CoinGecko's API page and, since it
 // comes from the onchain endpoints, "On-chain data provided by GeckoTerminal"
-// links to GeckoTerminal. Only the mainnet reference panel shows CoinGecko
-// data: every devnet figure is the seller agent's own measurement of a pool.
+// links to GeckoTerminal. The planner page and its panel on the overview show
+// CoinGecko data: every devnet figure is the seller agent's own measurement
+// of a pool.
 const APP = new URL("../app/", import.meta.url).pathname;
 const read = (path: string) => readFileSync(join(APP, path), "utf8");
 /** Every `.tsx` under `app/`, relative to it. */
@@ -34,12 +35,24 @@ describe("CoinGecko attribution", () => {
   });
 
   it("is beside the data in every component that shows CoinGecko data, and that data is marked as not used", () => {
-    const shown = sources().filter((file) => COINGECKO_DATA.test(read(file)));
-    expect(shown).toEqual(["market.tsx"]);
+    const shown = sources().filter((file) => COINGECKO_DATA.test(read(file))).sort();
+    expect(shown).toEqual(["market.tsx", "plan/page.tsx"]);
     for (const file of shown) expect(read(file), file).toContain("<Attribution />");
     expect(read("market.tsx")).toContain("Mainnet data from CoinGecko. Not used for execution.");
+    // The planner shows it twice: beside the reading, and under the plan worked out from it.
+    expect(read("plan/page.tsx").match(/<Attribution \/>/g)).toHaveLength(2);
     // The panel is on the overview and nowhere it could be taken for a devnet price.
     expect(sources().filter((file) => read(file).includes("<Reference />"))).toEqual(["page.tsx"]);
+  });
+
+  it("leaves the planner unable to sign: its fixed first line, no wallet control, nothing that builds or sends a transaction", () => {
+    const page = read("plan/page.tsx");
+    expect(page).toContain('<p className="risk" role="note">{PLAN_ONLY}</p>');
+    expect(page).not.toMatch(/WalletMenu|useSession|useAction|providers\.tsx|chain\.ts|Instructions|<button[^>]*primary/);
+    // The header's wallet control is left out on that page, and only there.
+    expect(read("layout.tsx")).toContain("<HeaderWallet />");
+    expect(read("layout.tsx")).not.toContain("<WalletMenu");
+    expect(read("navigation.tsx")).toContain('return planning(usePathname()) ? null : <WalletMenu />;');
   });
 
   it("travels with every display answer of the Worker", () => {

@@ -28,6 +28,9 @@ describe("amounts", () => {
     expect(formatUnits(1_999_999n, 6, 2)).toBe("1.99");
     expect(formatUsdc(480n * USD)).toBe("$480");
     expect(formatUsdc(1_234_567_890n)).toBe("$1,234.56");
+    // Never one cents digit: 1,954.9 dollars are written with both.
+    expect(formatUsdc(1_954_901_960n)).toBe("$1,954.90");
+    expect(formatUsdc(1_954_009_999n)).toBe("$1,954");
   });
 
   it("writes devnet amounts in devUSDC, never with a dollar sign, and never rounds a real amount to nothing", () => {

@@ -1,4 +1,4 @@
-/** CoinGecko's attribution. Only the mainnet reference panel shows CoinGecko data (its onchain, GeckoTerminal endpoints), so both lines sit beside that panel and in the footer. Devnet figures are the seller agent's own pool measurements. `features/attribution.test.ts` fails when the panel lacks it. */
+/** CoinGecko's attribution. The planner page and its panel on the overview show CoinGecko data (its onchain, GeckoTerminal endpoints), so both lines sit beside the data there and in the footer. Devnet figures are the seller agent's own pool measurements. `features/attribution.test.ts` fails when either lacks it. */
 export const COINGECKO_API_URL = "https://www.coingecko.com/en/api";
 export const GECKOTERMINAL_URL = "https://www.geckoterminal.com";
 

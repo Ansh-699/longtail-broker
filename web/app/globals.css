@@ -162,6 +162,8 @@ input[type="range"]::-moz-range-thumb { width: 16px; height: 16px; border-radius
 .mandate { display: block; }
 .columns { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: clamp(24px, 4vw, 62px); }
 .columns aside { align-self: start; }
+/* The signing button, or the wallet button in its place, never sits flush against the panel above it. */
+.columns aside > button { margin-top: 16px; }
 .ticket h2:not(:first-child) { margin-top: 30px; border-top: 1px solid var(--line); padding-top: 27px; }
 .ticket .muted:last-child { margin-bottom: 0; }
 .ticker { color: var(--muted); font-size: 14px; }
@@ -334,6 +336,16 @@ th:nth-child(4), td:nth-child(4) { white-space: nowrap; }
 .slice-check .row { flex-wrap:wrap; gap:12px }
 .slice-check p { font-size:14px; color:var(--muted); line-height:1.5; margin:12px 0 }
 .slice-check .error { color:var(--bad) }
+
+/* The planner: the plan gets the wider column, and the limits do not stretch to its height. */
+@media (min-width: 801px) { .columns.plan { grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); } }
+.plan .ticket { align-self: start; }
+.plan .ticket .market-stats { margin: 14px 0 0; }
+.plan .slice-check h3 { flex: 1 0 auto; overflow-wrap: normal; }
+.plan .terms { margin-block: 8px 12px; }
+.plan .terms .tag { white-space: nowrap; margin: 0 0 0 6px; }
+.plan .terms dd { flex: none; max-width: 60%; }
+.plan aside > .attribution { margin-top: 4px; }
 
 /* The overview: one rhythm between its bands. */
 .band { margin-top: clamp(40px, 5vw, 64px); }

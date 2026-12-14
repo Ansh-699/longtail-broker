@@ -18,7 +18,9 @@
 // and a failed step's cause; a report with its trail in three states: it
 // agrees with the mandate account, it is behind an open mandate (and stays
 // behind past a few polls, on a fake clock), its fills do not add up on a
-// closed one.
+// closed one; the mainnet planner on a canned CoinGecko reading: allowed,
+// too slow for the deadline, waiting, and no reading, with no wallet control
+// on the page even while a wallet is connected.
 // What it cannot cover: a real wallet extension, and Solana devnet itself.
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
@@ -59,7 +61,7 @@ const DAY = 86_400;
 const L = fixture.layouts;
 
 /** What the canned services answer, changed between scenes. */
-const world = { seller: "live", auction: "settled", report: "agrees", funded: false, kits: 1, own: null, sent: [] };
+const world = { seller: "live", auction: "settled", report: "agrees", funded: false, kits: 1, own: null, sent: [], buying: true };
 
 /** A sample's bytes with some fields set (offsets from the fixture's own layouts). */
 function sample(name, layout, { times = {}, bytes = {}, amounts = {}, counts = {} } = {}) {
@@ -249,7 +251,8 @@ const reference = () => ({
   name: "Jupiter", symbol: "JUP", decimals: 6, mint: "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
   rToken: "400000000000", rUsdc: "100000000000", feeBps: 30, midPx: "250000000",
   pools: [{ address: "4Ui9QdDNuUaAGqCPcDSp191QrixLzQiLxJ1Gnqvz3szP", name: "JUP / USDC", dex: "fixture", dollars: 100_000, priceUsd: 0.25, feeBps: 30 }],
-  attribution: "Canned reply of the local test, not CoinGecko data.", asOf: now() - 5, netBuyUsd: 12.5, flow: "50000000",
+  // 50 JUP of net buying in five minutes, or net selling: the planner's rules wait on the second.
+  attribution: "Canned reply of the local test, not CoinGecko data.", asOf: now() - 5, ...(world.buying ? { netBuyUsd: 12.5, flow: "50000000" } : { netBuyUsd: -165.75, flow: "0" }),
 });
 
 /** `/v1/*`: `[status, body]`, or nothing for a route the Worker does not serve. */
@@ -381,7 +384,66 @@ try {
     assert(links.every((href) => href.endsWith("?cluster=devnet")));
     await text("Mainnet data from CoinGecko. Not used for execution.", { exact: false });
     await text("JUP/USDC on mainnet", { exact: false });
+    await text("$12.50 net buying in 5 min", { exact: false });
+    assert.equal(await page.locator(".reference .attribution a").count(), 2);
     await scene("overview-live");
+
+    // The panel is the way into the planner, and carries the token and the size over.
+    const PLAN_ONLY = "Plan only. Mainnet data from CoinGecko. Nothing is signed or sent. The hosted agent executes on Solana devnet with test tokens.";
+    /** Nothing on the planner can connect, sign or sell: no wallet control in the header or the page, no primary button. */
+    const cannotSign = async () => {
+      await text(PLAN_ONLY, { exact: true });
+      assert.equal(await page.getByRole("button", { name: /wallet|disconnect|sign|sell|fund/i }).count(), 0, "a wallet or signing control on the planner");
+      assert.equal(await page.locator(".wallet, .wallets, button.primary, [popovertarget]").count(), 0, "a wallet or signing control on the planner");
+      assert.equal(await page.locator("header.site nav a[aria-current='page']").innerText(), "Planner");
+    };
+    await page.getByRole("link", { name: "Open the planner with 1,000 JUP" }).click();
+    await page.waitForURL(`${site}/plan?symbol=JUP&size=1000`);
+    await text("Plan a sale on mainnet data", { exact: true });
+    await cannotSign();
+    assert.equal(await page.locator("#quantity").inputValue(), "1000");
+    // 400,000 JUP against $100,000 at 0.30%: 1,000 JUP at once pays 248.62, 0.248628 each, above the floor of 0.2375.
+    await text(/Selling 1,000 JUP at once would return about \$248\.62 now, an average of \$0\.248628 per JUP\. An estimate, more likely too low than too high\./);
+    await page.locator("section[aria-label='Auction reserve'] .chip", { hasText: "$0.248628 per JUP" }).waitFor();
+    await page.locator("section[aria-label='First slice'] .chip", { hasText: "Allowed on this reading" }).waitFor();
+    await text("Once the auction is over, the slice rules would allow a first slice of 5 JUP on this reading. A tenth of the net buying of the last five minutes sets its size.");
+    assert.deepEqual(await page.locator("section[aria-label='First slice'] .terms .tag").allInnerTexts().then((tags) => tags.map((tag) => tag.toLowerCase())), ["sets the size"]);
+    assert.equal(await page.locator("section[aria-label='First slice'] .terms div", { hasText: "A tenth of net buying" }).locator(".tag").count(), 1);
+    await text("Slices alone would need at least 3h 24m for the whole block: 200 slices of up to 5 JUP, one every 60 seconds, after the shortest auction (5 minutes). The deadline is 2d 0h away, so it fits.");
+    await text(/Read from CoinGecko at \d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC, \d+ s ago\. This page asks again every 60 seconds\. The Worker reuses one CoinGecko answer for up to 90 seconds and refuses a reading 3 minutes old or older\./);
+    // Both attribution lines beside the reading and again under the plan worked out from it.
+    for (const where of [".ticket", "aside"]) {
+      assert.equal(await page.locator(`${where} .attribution a[href='https://www.coingecko.com/en/api']`, { hasText: "Data by CoinGecko API" }).count(), 1, where);
+      assert.equal(await page.locator(`${where} .attribution a[href='https://www.geckoterminal.com']`, { hasText: "On-chain data provided by GeckoTerminal" }).count(), 1, where);
+    }
+    assert.equal(await page.locator(".ticket a[href='https://www.geckoterminal.com/solana/pools/4Ui9QdDNuUaAGqCPcDSp191QrixLzQiLxJ1Gnqvz3szP']").count(), 1);
+    await scene("plan");
+
+    // Three hours are not enough for 200 slices: said, with both times.
+    await page.locator("#deadlineHours").fill("3");
+    await page.locator("section[aria-label='The remainder'] .chip", { hasText: "Cannot finish in time" }).waitFor();
+    await text("Slices alone cannot finish the whole block before the deadline at this rate: 200 slices of up to 5 JUP, one every 60 seconds, after the shortest auction (5 minutes), need at least 3h 24m, and the deadline is 3h 00m away.");
+    await scene("plan-late");
+
+    // Opened by its own address: the block starts at 2% of the pools' depth. With net selling the rules wait and say why.
+    world.buying = false;
+    await page.goto(`${site}/plan`);
+    await page.locator("section[aria-label='First slice'] .chip", { hasText: "The rules would wait" }).waitFor();
+    assert.equal(await page.locator("#quantity").inputValue(), "8000");
+    await text("The rules would wait: nobody bought on balance in the last five minutes, so there is nothing to sell into.");
+    assert.deepEqual(await page.locator("section[aria-label='First slice'] .terms .tag").allInnerTexts().then((tags) => tags.map((tag) => tag.toLowerCase())), ["stops it"]);
+    await text("Net selling in the last five minutes: $165.75.", { exact: false });
+    await cannotSign();
+    await scene("plan-wait");
+    world.buying = true;
+
+    // A token the Worker has no reading for: no plan, in so many words, and nothing left over from the other token.
+    await page.locator("#token").selectOption("PRCL");
+    await text("No current mainnet reading", { exact: true });
+    await text("Mainnet PRCL data is unavailable. No plan is shown.", { exact: false });
+    assert.equal(await page.locator(".slice-check, .depth").count(), 0);
+    await cannotSign();
+    await scene("plan-unavailable");
 
     // The same page when the seller has stopped ticking: said in so many words, with since when.
     Object.assign(world, { seller: "silent", auction: "settled" });
@@ -410,6 +472,14 @@ try {
     await text("No current pool measurement");
     assert(await page.getByRole("button", { name: "Sign and fund the mandate" }).isDisabled());
     await scene("new-refused");
+
+    // With that wallet connected and remembered, the planner still shows no wallet control; the next page does.
+    await page.goto(`${site}/plan`);
+    await page.locator("section[aria-label='First slice']").waitFor();
+    await page.waitForTimeout(1_000); // the wallet registers 400 ms after load and reconnects silently
+    await cannotSign();
+    await page.getByRole("link", { name: "Overview" }).click();
+    await text(`${signer.address.slice(0, 4)}…${signer.address.slice(-4)}`);
 
     // A mandate while its auction is open.
     Object.assign(world, { seller: "live", auction: "open" });

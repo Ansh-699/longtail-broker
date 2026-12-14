@@ -30,7 +30,7 @@ const rpc = (body) => get("/rpc", { method: "POST", headers: { "content-type": "
 const call = (method, params = []) => ({ jsonrpc: "2.0", id: 1, method, params });
 const now = () => Date.now() / 1000;
 
-const PAGES = ["/", "/new", "/m", "/m/report"];
+const PAGES = ["/", "/new", "/plan", "/m", "/m/report"];
 const SYSTEM = "11111111111111111111111111111111";
 /** An unsigned legacy transaction: one System transfer of 1 lamport, zero blockhash. It calls nothing of Broker's. */
 const TRANSFER = Buffer.from([

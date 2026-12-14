@@ -27,8 +27,11 @@ export function formatUnits(atoms: bigint, decimals: number, show = 4): string {
   return fraction ? `${whole}.${fraction}` : whole;
 }
 
-/** Mainnet USDC, for the reference panel only. */
-export const formatUsdc = (atoms: bigint) => `$${formatUnits(atoms, USDC_DECIMALS, 2)}`;
+/** Mainnet dollars, for the planner and its panel only: whole dollars as they are, anything else with both cents digits ("$1,954.90"). */
+export function formatUsdc(atoms: bigint): string {
+  const [whole, cents] = formatUnits(atoms, USDC_DECIMALS, 2).split(".");
+  return `$${whole}${cents ? `.${cents.padEnd(2, "0")}` : ""}`;
+}
 
 /** Devnet's quote token is Orca's devUSDC, a test dollar: it is never written with a dollar sign. */
 export const QUOTE = "devUSDC";
@@ -199,6 +202,16 @@ export function dumpNow(depth: Depth, qty: bigint): { usdc: bigint; px: bigint; 
   const mid = BigInt(depth.midPx);
   if (usdc === null || px === null || mid <= 0n) return null;
   return { usdc, px, belowMidBps: Number(((mid - px) * 10_000n) / mid) };
+}
+
+/**
+ * The least time slices alone need for `qty` at `size` a slice, one every
+ * `gap` seconds, after the shortest auction (five minutes). The mandate form
+ * asks it at the owner's cap, the planner at the size the rules allow now.
+ */
+export function slicePace(qty: bigint, size: bigint, gap: number): { slices: bigint; seconds: bigint } {
+  const gaps = (qty - 1n) / (size || 1n);
+  return { slices: gaps + 1n, seconds: 300n + gaps * BigInt(gap) };
 }
 
 export interface Report {

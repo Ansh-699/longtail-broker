@@ -60,7 +60,8 @@ function FillsChart({ report, decimals, symbol, prices }: { report: Report; deci
       {report.dump_px !== null && (
         <>
           <line x1="65" x2="580" y1={y(Number(report.dump_px))} y2={y(Number(report.dump_px))} stroke="var(--bad)" strokeDasharray="4 4" />
-          <text x="68" y={y(Number(report.dump_px)) - 4} fontSize="11" fill="var(--bad)">Immediate sale</text>
+          {/* Under its line: the pool price is never below the estimate for selling at once, so its line would run through a label above. */}
+          <text x="68" y={y(Number(report.dump_px)) + 13} fontSize="11" fill="var(--bad)" stroke="var(--page)" strokeWidth="3" paintOrder="stroke">Immediate sale estimate</text>
         </>
       )}
       {fill && <line x1={x(fill.ts)} x2={x(fill.ts)} y1="12" y2="170" stroke="var(--ink)" strokeDasharray="3 4" opacity=".55" />}

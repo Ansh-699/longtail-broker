@@ -1,8 +1,8 @@
 /**
- * CoinGecko for the Worker: the mainnet JUP and PRCL reference shown beside
- * the devnet markets. Nothing on devnet is priced or executed from it. The
- * API key lives in the Worker and nowhere else, and every answer carries the
- * attribution line.
+ * CoinGecko for the Worker: the mainnet JUP and PRCL reading behind the
+ * planner page (`/plan`) and its panel on the overview. Nothing on devnet is
+ * priced or executed from it. The API key lives in the Worker and nowhere
+ * else, and every answer carries the attribution line.
  */
 
 /** CoinGecko's attribution, on every display answer. All of it comes from the onchain endpoints, hence both lines. */
@@ -100,6 +100,8 @@ export const POOLS = { JUP: JUP_POOLS, PRCL: PRCL_POOLS };
 export type MarketSymbol = keyof typeof TOKENS;
 export const isMarketSymbol = (key: unknown): key is MarketSymbol => typeof key === "string" && Object.hasOwn(TOKENS, key);
 export const QUOTE_LIFETIME = 180;
+/** One CoinGecko answer is reused for at most this long per Cloudflare location (the entry, `deploy/cloudflare/worker.mjs`; the Worker's tests hold the two together). */
+export const MARKET_CACHE_SECONDS = 90;
 export type Snapshot = Depth & typeof JUP & { asOf: number; netBuyUsd: number; flow: string };
 
 function snapshot(symbol: MarketSymbol, rows: Json[], asOf: number): Snapshot | null {

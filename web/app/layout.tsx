@@ -3,9 +3,8 @@ import Link from "next/link";
 import localFont from "next/font/local";
 import "./globals.css";
 import { Attribution } from "./attribution.tsx";
-import { Navigation } from "./navigation.tsx";
+import { HeaderWallet, Navigation } from "./navigation.tsx";
 import { Configured, Providers } from "./providers.tsx";
-import { WalletMenu } from "./wallet-menu.tsx";
 
 const heading = localFont({ src: "./type/Montserrat-SemiBold.otf", weight: "600", variable: "--display" });
 
@@ -27,10 +26,10 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
               Broker
             </Link>
             <Navigation />
-            <WalletMenu />
+            <HeaderWallet />
           </header>
           <main><Configured>{children}</Configured></main>
-          <p className="network">Solana devnet. Test tokens only: devUSDC is Orca’s devnet test dollar, not Circle USDC. Sales run on Orca Whirlpools (devnet).</p>
+          <p className="network">Sales on this site run on Solana devnet with test tokens only: devUSDC is Orca’s devnet test dollar, not Circle USDC. The agent sells on Orca Whirlpools (devnet).</p>
           <footer className="site">
             <Attribution />
           </footer>

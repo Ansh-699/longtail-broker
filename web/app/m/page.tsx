@@ -129,7 +129,7 @@ function MandateView({ id }: { id: string }) {
             <div><dt>Floor price</dt><dd>{price(mandate.minPx)}</dd></div>
             <div><dt>Max slice</dt><dd>{tokens(mandate.maxSliceQty)}</dd></div>
             <div><dt>Minimum gap</dt><dd>{mandate.minGap} seconds</dd></div>
-            <div><dt>Deadline</dt><dd>{closed ? "Paid out" : expired ? "Expired" : countdown(mandate.expiry, now)}</dd></div>
+            <div><dt>Deadline</dt><dd>{closed ? utc(Number(mandate.expiry)) : expired ? "Expired" : countdown(mandate.expiry, now)}</dd></div>
           </dl>
           <span className="muted">Token mint</span>
           <p className="mono">{mandate.mint}</p>

@@ -169,7 +169,7 @@ export const fetchDecisions = async (mandate: string) => (await worker<{ decisio
 export const fetchReport = async (mandate: string) => (await worker<{ report: Report }>(`/v1/mandates/${mandate}/report`)).report;
 /** Every transaction of the mandate, its listings and their books, read from Solana by the seller agent. */
 export const fetchTrail = (mandate: string) => worker<Trail>(`/v1/mandates/${mandate}/trail`);
-/** Mainnet pool depth from CoinGecko, for the reference panel. Nothing on devnet is priced or executed from it. */
+/** Mainnet pool depth, fee and five-minute net buying from CoinGecko, for the planner. Nothing on devnet is priced or executed from it. */
 export const fetchReference = (symbol: MarketSymbol) => worker<Snapshot>(`/v1/market?symbol=${symbol}`);
 /** Asks the faucet for a starter kit: one transaction the faucet key signs and pays. A refusal is the faucet's own sentence. */
 export const requestKit = (wallet: string) =>

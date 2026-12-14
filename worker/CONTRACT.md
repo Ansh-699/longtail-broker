@@ -5,6 +5,7 @@ to a shape is made here first, with a dated line under this paragraph.
 
 Changes:
 - 14 Dec 2026: `/rpc` decodes legacy and version 0 transactions. The newer version 1 layout is refused like any transaction that does not call Broker. No answer shape changed.
+- 14 Dec 2026: `/v1/market` now also feeds the planner page, `/plan` ("Plan a sale on mainnet data"). The route, its answer shape, its cache and its one CoinGecko endpoint are unchanged: the page needs nothing the answer did not already carry (`rToken`, `rUsdc`, `feeBps`, `midPx`, `flow`, `asOf`, `pools`). `coingecko.ts` exports `MARKET_CACHE_SECONDS` (90), the reuse time the page prints; a Worker test fails if the entry uses another number.
 
 One Worker, `longtail-broker`, on `https://broker.ansht.in`. It runs only for
 `POST /rpc` and `/v1/*`. Every other path is a static file served by Cloudflare
@@ -37,7 +38,7 @@ proxied body.
 | `/v1/house/status` | GET | API | 10 s | as agent/API.md house `GET /status` |
 | `/v1/heartbeat` | GET | none | 30 s | Worker's own, see below |
 | `/v1/faucet` | POST | 2 / 60 s (`FAUCET_LIMIT`) | none | as agent/API.md house `POST /faucet`, every status in its table. Body `{"address": "<wallet address>"}`, at most 256 bytes. The Worker adds: `400 {"error": "an address is needed"}` for a body that is not that, `413` over 256 bytes, `503 {"error": "the faucet is not configured"}` when the Worker has no service token. It can take up to 45 seconds |
-| `/v1/market?symbol=JUP\|PRCL` | GET | none | up to 90 s per Cloudflare location | Worker's own, see below. Mainnet reference only |
+| `/v1/market?symbol=JUP\|PRCL` | GET | none | up to 90 s per Cloudflare location | Worker's own, see below. Mainnet data for the planner page: a plan only, never execution |
 
 `:id` must look like an address (base58, 32 to 44 characters), else `400 {"error": "not a mandate address"}`.
 
@@ -111,8 +112,19 @@ results (one hour).
 
 ## `GET /v1/market`
 
-Unchanged. Mainnet JUP/USDC or PRCL/USDC pool depth from CoinGecko, for the
-"Mainnet reference" panel only. Nothing on devnet is priced or executed from it.
+Mainnet JUP/USDC or PRCL/USDC pool depth, fee and five-minute net buying from
+CoinGecko's onchain (GeckoTerminal) API. The planner page (`/plan`) and its
+panel on the overview run the agent's rules on it and show the result as a
+plan. Nothing on devnet is priced or executed from it, and nothing is signed
+or sent from that page.
+
+One upstream call serves both tokens:
+`/onchain/networks/solana/pools/multi/{4 allowlisted pools}?include_composition=true&include_volume_breakdown=true`.
+One answer is reused for up to 90 seconds per Cloudflare location
+(`MARKET_CACHE_SECONDS`), so a location makes about one call every 90 seconds
+while visitors ask (960 a day if they never stop) and none while nobody asks.
+Two isolates that miss the cache in the same moment each make one call. After
+a failed call an isolate waits 20 seconds before it asks again.
 
 `200`:
 
@@ -126,9 +138,14 @@ Unchanged. Mainnet JUP/USDC or PRCL/USDC pool depth from CoinGecko, for the
 }
 ```
 
+- `rToken`, `rUsdc`, `midPx`, `feeBps`: the token's allowlisted pools seen as one constant-product pool at the pools' own price, weighted by the dollars on their other side. A pool that states no fee counts as 30 bps.
+- `netBuyUsd`: buys less sells over the last five minutes, in dollars, summed over those pools (`net_buy_volume_usd.m5`). `flow` is the same in token atoms at `midPx`, and `"0"` when sells were larger.
+- `asOf`: when CoinGecko's answer was made (unix seconds, from the upstream's `date` and `age` headers), not the time of the last swap.
+- `pools`: what went in, deepest first. `attribution` names the source of every number: all of them come from that one onchain endpoint.
+
 `400` (empty body) for another `symbol`; `503 {"error": "Market data is unavailable. Please retry."}` when CoinGecko did not answer or the observation is three minutes old or older; `405` for another method.
 
 ## Types the web may import from `worker/src`
 
-`coingecko.ts`: `TOKENS`, `POOLS`, `JUP`, `PRCL`, `JUP_POOLS`, `PRCL_POOLS`, `QUOTE_LIFETIME`, `ATTRIBUTION`, `isMarketSymbol`, `MarketSymbol`, `Snapshot`, `Depth`.
+`coingecko.ts`: `TOKENS`, `POOLS`, `JUP`, `PRCL`, `JUP_POOLS`, `PRCL_POOLS`, `QUOTE_LIFETIME`, `MARKET_CACHE_SECONDS`, `ATTRIBUTION`, `isMarketSymbol`, `MarketSymbol`, `Snapshot`, `Depth`.
 `watch.ts`: `inspectSlice`. `observe` and `Observation` go away with `/v1/watch`: stop importing them.
