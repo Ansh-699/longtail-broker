@@ -1,67 +1,104 @@
 "use client";
 
-import { createContext, useContext, lazy, Suspense, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, lazy, Suspense } from "react";
 import { address, type Address } from "@solana/kit";
-import { getWallets } from "@wallet-standard/app";
 import { noSigner, walletStandardSigner, type SigningWallet } from "rollup-kit-web";
-import { PRACTICE } from "../features/rehearsal.ts";
+import { MISSING } from "../features/chain.ts";
+import { connectWallet, disconnectWallet, noWallets, onAccountChange, rememberWallet, rememberedWallet, subscribeWallets, walletsSnapshot, type Wallet, type WalletAccount, type WalletOption } from "../features/wallets.ts";
 
-// Keep the embedded wallet SDK out of the simulation and wallet-standard bundles.
+// Keep the embedded wallet SDK out of the bundle unless the build names a Privy app.
 const PrivyLogin = process.env.NEXT_PUBLIC_PRIVY_APP_ID ? lazy(() => import("./privy-provider.tsx")) : null;
 
-export interface Session {
+/** The optional email login: Privy's embedded wallet. Not yet verified on the hosted build. */
+export interface EmailLogin {
   ready: boolean;
   authenticated: boolean;
-  /** The embedded wallet: the owner of this person's mandates. */
-  owner: Address | null;
   wallet: SigningWallet;
-  loginLabel: string | null;
   login: () => void;
   logout: () => void;
-  /** Privy's access token, for the one route that needs a logged-in person. */
-  accessToken: () => Promise<string | null>;
+}
+export const EmailLoginContext = createContext<EmailLogin | null>(null);
+
+export interface Session {
+  /** The connected wallet's address: the owner of this person's mandates. */
+  owner: Address | null;
+  wallet: SigningWallet;
+  /** Every Wallet Standard wallet this browser has registered so far. */
+  wallets: WalletOption[];
+  connect: (option: WalletOption) => Promise<void>;
+  disconnect: () => void;
+  /** Why the last connection attempt failed. */
+  error: string | null;
+  /** `null` unless the build names a Privy app. */
+  email: EmailLogin | null;
 }
 
-const SIGNED_OUT: Session = { ready: true, authenticated: false, owner: null, wallet: noSigner, loginLabel: null, login: () => undefined, logout: () => undefined, accessToken: async () => null };
-export const SessionContext = createContext<Session>(SIGNED_OUT);
+const SIGNED_OUT: Session = { owner: null, wallet: noSigner, wallets: [], connect: async () => undefined, disconnect: () => undefined, error: null, email: null };
+const SessionContext = createContext<Session>(SIGNED_OUT);
 export const useSession = () => useContext(SessionContext);
 
-// The local validator and devnet can run without Privy. A wallet can
-// sign transactions here, but it cannot authenticate to the AI endpoint.
-function StandardSession({ children }: { children: React.ReactNode }) {
-  const [wallet, setWallet] = useState(noSigner);
-  const [error, setError] = useState("");
-  async function login() {
-    setError("");
+function WalletSession({ children }: { children: React.ReactNode }) {
+  const wallets = useSyncExternalStore(subscribeWallets, walletsSnapshot, noWallets);
+  const email = useContext(EmailLoginContext);
+  const [connected, setConnected] = useState<{ wallet: Wallet; account: WalletAccount } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  // Extensions register after the page loads, so the remembered wallet is tried once it shows up.
+  const tried = useRef(false);
+  useEffect(() => {
+    const option = wallets.find((candidate) => candidate.name === rememberedWallet());
+    if (tried.current || !option) return;
+    tried.current = true;
+    connectWallet(option.wallet, true).then((account) => setConnected((now) => now ?? { wallet: option.wallet, account }), () => undefined);
+  }, [wallets]);
+
+  useEffect(() => {
+    if (!connected) return;
+    return onAccountChange(connected.wallet, (account) => setConnected(account && { wallet: connected.wallet, account }));
+  }, [connected]);
+
+  const connect = useCallback(async (option: WalletOption) => {
+    setError(null);
     try {
-      const selected = getWallets().get().find((w) => w.features["standard:connect"] && w.features["solana:signTransaction"]);
-      if (!selected) throw new Error("Install a Solana wallet to sign. You can still preview a sale.");
-      const connect = selected.features["standard:connect"] as { connect(): Promise<{ accounts: readonly { address: string; features: readonly string[] }[] }> };
-      const { accounts } = await connect.connect();
-      const account = accounts.find((a) => a.features.includes("solana:signTransaction"));
-      if (!account) throw new Error("The connected account cannot sign Solana transactions.");
-      address(account.address);
-      setWallet(walletStandardSigner(selected, account));
+      const account = await connectWallet(option.wallet);
+      rememberWallet(option.name);
+      setConnected({ wallet: option.wallet, account });
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Could not connect this wallet.");
+      setError(e instanceof Error && e.message ? e.message : `${option.name} did not connect.`);
     }
-  }
-  return (
-    <SessionContext.Provider value={{ ...SIGNED_OUT, wallet, login, loginLabel: "Connect wallet", logout: () => setWallet(noSigner), authenticated: !!wallet.address, owner: wallet.address ? address(wallet.address) : null }}>
-      {error && <p role="alert" className="error">{error}</p>}
-      {children}
-    </SessionContext.Provider>
-  );
+  }, []);
+
+  const session = useMemo<Session>(() => {
+    const wallet = connected ? walletStandardSigner(connected.wallet, connected.account) : email?.wallet ?? noSigner;
+    return {
+      owner: wallet.address ? address(wallet.address) : null,
+      wallet,
+      wallets,
+      connect,
+      disconnect: () => {
+        if (!connected) return email?.logout();
+        rememberWallet(null);
+        void disconnectWallet(connected.wallet);
+        setConnected(null);
+      },
+      error,
+      email,
+    };
+  }, [connected, email, wallets, connect, error]);
+  return <SessionContext.Provider value={session}>{children}</SessionContext.Provider>;
 }
 
+/** Wallet Standard is always on. A build with `NEXT_PUBLIC_PRIVY_APP_ID` adds the email login beside it. */
 export function Providers({ children }: { children: React.ReactNode }) {
-  if (PRACTICE) return <SessionContext.Provider value={SIGNED_OUT}>{children}</SessionContext.Provider>;
   const appId = process.env.NEXT_PUBLIC_PRIVY_APP_ID;
-  if (!appId && ["devnet", "localnet"].includes(process.env.NEXT_PUBLIC_CLUSTER ?? "")) {
-    return <StandardSession>{children}</StandardSession>;
-  }
-  if (!appId || !PrivyLogin) return <SessionContext.Provider value={SIGNED_OUT}>{children}</SessionContext.Provider>;
-  return <Suspense fallback={<p role="status">Connecting to Privy…</p>}>
-    <PrivyLogin appId={appId}>{children}</PrivyLogin>
+  if (!appId || !PrivyLogin) return <WalletSession>{children}</WalletSession>;
+  return <Suspense fallback={<p role="status">Loading the email login…</p>}>
+    <PrivyLogin appId={appId}><WalletSession>{children}</WalletSession></PrivyLogin>
   </Suspense>;
+}
+
+/** A build without its program, quote token and agent can show nothing true: say which value is missing. */
+export function Configured({ children }: { children: React.ReactNode }) {
+  if (MISSING.length === 0) return children;
+  return <p role="alert" className="error">This build is not configured: {MISSING.join(", ")} {MISSING.length === 1 ? "is" : "are"} not set. No page can read Solana devnet without {MISSING.length === 1 ? "it" : "them"}.</p>;
 }

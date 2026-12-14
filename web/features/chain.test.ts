@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { AccountRole, address, type AccountMeta, type Instruction } from "@solana/kit";
 import { ATA_PROGRAM_ID, SYSTEM_PROGRAM_ID, TOKEN_PROGRAM_ID, ataPda } from "rollup-kit-web";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { BidMode, decodeConfig, decodeMandate } from "../../clients/broker/src/index.ts";
 
@@ -13,8 +13,9 @@ const create = recorded("createMandate");
 process.env.NEXT_PUBLIC_BROKER_PROGRAM_ID = fixture.programId;
 process.env.NEXT_PUBLIC_USDC_MINT = create.args.usdcMint;
 process.env.NEXT_PUBLIC_AGENT_ADDRESS = create.args.agent;
-process.env.NEXT_PUBLIC_WORKER_URL = "https://worker.example/";
 const chain = await import("./chain.ts");
+// Outside a browser there is no page origin: the module's placeholder stands in for it.
+const ORIGIN = "https://broker.invalid";
 
 const hex = (bytes: ArrayLike<number>) => Buffer.from(Uint8Array.from(bytes)).toString("hex");
 function plain(ix: Instruction) {
@@ -51,18 +52,8 @@ describe("what the owner signs", () => {
     } finally { chain.CONFIG.cluster = cluster; }
   });
 
-  it("creates a mandate with the instruction the program accepted, after making sure the owner can be paid", async () => {
-    vi.setSystemTime(new Date((Number(create.args.expiry) - 3600) * 1000));
-    const config = Buffer.from(fixture.samples.config.hex, "hex");
-    config.fill(0, 80, 112);
-    config[11] = BidMode.CommitReveal;
-    config.writeUInt32LE(60, 12);
-    const account = Buffer.alloc(82);
-    account.set([9, 1], 44);
-    vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
-      const { id } = JSON.parse(String(init.body));
-      return new Response(JSON.stringify({ jsonrpc: "2.0", id, result: { context: { slot: 1 }, value: [{ owner: fixture.programId, lamports: 1, data: [config.toString("base64"), "base64"] }, { owner: TOKEN_PROGRAM_ID, lamports: 1, data: [account.toString("base64"), "base64"] }].reverse() } }));
-    });
+  describe("a new mandate", () => {
+    const now = Number(create.args.expiry) - 3600;
     const form = {
       mint: address(mint),
       qtyTotal: BigInt(create.args.qtyTotal),
@@ -71,15 +62,69 @@ describe("what the owner signs", () => {
       minGap: create.args.minGap,
       expiry: BigInt(create.args.expiry),
     };
-    const build = (decimals: number) => chain.createMandateInstructions(address(owner), BigInt(create.args.id), form, decimals);
-    await expect(build(6)).rejects.toThrow("disagree");
-    const instructions = await build(9);
-    vi.unstubAllGlobals();
-    vi.useRealTimers();
-    expect(instructions).toHaveLength(2);
-    expect(instructions[0].programAddress).toBe(ATA_PROGRAM_ID);
-    expect(plain(instructions[0])).toEqual(await tokenAccountFor(owner, owner, usdcMint));
-    same(instructions[1], "createMandate");
+    const build = (decimals = 9) => chain.createMandateInstructions(address(owner), BigInt(create.args.id), form, decimals);
+    /** `/v1/agent/status` as the hosted seller answers it, five seconds after a tick. */
+    const live = { program: fixture.programId, addresses: { agent: { address: create.args.agent, lamports: 1, low_sol: false }, reporter: null }, last_tick_at: now - 5, tick_seconds: 15, caps: { min_mandate_usdc_atoms: 50_000 } };
+    /** Answers the status route with `status` (a number is an HTTP failure) and the chain with the mint and config; returns the RPC methods asked. */
+    function serve(status: object | number) {
+      const config = Buffer.from(fixture.samples.config.hex, "hex");
+      config.fill(0, 80, 112);
+      config[11] = BidMode.CommitReveal;
+      config.writeUInt32LE(60, 12);
+      const account = Buffer.alloc(82);
+      account.set([9, 1], 44);
+      const asked: string[] = [];
+      vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+        if (url === `${ORIGIN}/v1/agent/status`) return typeof status === "number" ? new Response("{}", { status }) : new Response(JSON.stringify(status));
+        expect(url).toBe(`${ORIGIN}/rpc`);
+        const { id, method } = JSON.parse(String(init.body));
+        asked.push(method);
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id, result: { context: { slot: 1 }, value: [{ owner: fixture.programId, lamports: 1, data: [config.toString("base64"), "base64"] }, { owner: TOKEN_PROGRAM_ID, lamports: 1, data: [account.toString("base64"), "base64"] }].reverse() } }));
+      });
+      return asked;
+    }
+    beforeEach(() => void vi.setSystemTime(new Date(now * 1000)));
+    afterEach(() => {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    });
+
+    it("is the instruction the program accepted, after making sure the owner can be paid", async () => {
+      serve(live);
+      await expect(build(6)).rejects.toThrow("disagree");
+      const instructions = await build();
+      expect(instructions).toHaveLength(2);
+      expect(instructions[0].programAddress).toBe(ATA_PROGRAM_ID);
+      expect(plain(instructions[0])).toEqual(await tokenAccountFor(owner, owner, usdcMint));
+      same(instructions[1], "createMandate");
+    });
+
+    it("is not built while the hosted agent is silent, is another wallet, serves another program or cannot be read", async () => {
+      // 60 seconds since the last tick is still alive; 61 is not.
+      serve({ ...live, last_tick_at: now - 60 });
+      expect(await build()).toHaveLength(2);
+      for (const [status, why] of [
+        [{ ...live, last_tick_at: now - 61 }, "The agent has not ticked for 61 s"],
+        [{ ...live, last_tick_at: null }, "has not ticked since it started"],
+        [{ ...live, addresses: { agent: { address: owner }, reporter: null } }, `The hosted agent is ${owner}, not the ${create.args.agent}`],
+        [{ ...live, program: usdcMint }, `serves program ${usdcMint}`],
+        [502, "could not be read"],
+      ] as const) {
+        const asked = serve(status);
+        await expect(build(), why).rejects.toThrow(why);
+        // Refused before the chain is read: there is nothing for a wallet to sign.
+        expect(asked, why).toEqual([]);
+      }
+    });
+
+    it("is not built for a mandate the hosted agent would leave alone", async () => {
+      // 1,000 tokens at a floor of 0.0008 a token are worth 800 at the floor.
+      serve({ ...live, caps: { min_mandate_usdc_atoms: 800_000_000 } });
+      expect(await build()).toHaveLength(2);
+      const asked = serve({ ...live, caps: { min_mandate_usdc_atoms: 800_000_001 } });
+      await expect(build()).rejects.toThrow("worth under 800.000001 devUSDC at its floor alone. This one is worth 800 devUSDC");
+      expect(asked).toEqual([]);
+    });
   });
 
   it("cancels with the owner as the signer and the mandate as the account", () => {
@@ -106,58 +151,116 @@ describe("what the owner signs", () => {
   });
 });
 
-describe("what the pages ask the Worker", () => {
+describe("what the pages ask the page's own origin", () => {
   afterEach(() => vi.unstubAllGlobals());
   const answer = (body: unknown, status = 200) => vi.fn(async (_url: string, _init?: RequestInit) => new Response(JSON.stringify(body), { status }));
 
-  it("reads the token, its depth, the decisions and the report from their routes", async () => {
-    const fetched = answer({ decisions: [{ id: 1 }], report: { qty_sold: "5" }, mint: "Mint1", decimals: 9, symbol: "THIN", rToken: "1", rUsdc: "2", midPx: "3", feeBps: 30 });
+  it("reads the agents, the markets, the activity and a mandate's log, report and trail from their routes", async () => {
+    const fetched = answer({ markets: [{ mint: "Mint1" }], decisions: [{ id: 1 }], report: { qty_sold: "5" }, trail: [], rows: [] });
     vi.stubGlobal("fetch", fetched);
-    expect((await chain.fetchToken("Mint1")).symbol).toBe("THIN");
-    expect((await chain.fetchDepth("Mint1", 9)).rToken).toBe("1");
+    await chain.fetchAgentStatus();
+    await chain.fetchHouseStatus();
+    await chain.fetchHeartbeat();
+    expect(await chain.fetchMarkets()).toEqual([{ mint: "Mint1" }]);
+    expect(await chain.fetchActivity(50)).toEqual([{ id: 1 }]);
     expect(await chain.fetchDecisions("Mandate1")).toEqual([{ id: 1 }]);
     expect(await chain.fetchReport("Mandate1")).toEqual({ qty_sold: "5" });
+    expect((await chain.fetchTrail("Mandate1")).trail).toEqual([]);
+    await chain.fetchReference("PRCL");
     expect(fetched.mock.calls.map(([url]) => url)).toEqual([
-      "https://worker.example/v1/token/Mint1",
-      "https://worker.example/v1/pools/Mint1?decimals=9",
-      "https://worker.example/v1/mandates/Mandate1/decisions",
-      "https://worker.example/v1/mandates/Mandate1/report",
-    ]);
+      "/v1/agent/status", "/v1/house/status", "/v1/heartbeat", "/v1/markets", "/v1/activity?limit=50",
+      "/v1/mandates/Mandate1/decisions", "/v1/mandates/Mandate1/report", "/v1/mandates/Mandate1/trail", "/v1/market?symbol=PRCL",
+    ].map((path) => ORIGIN + path));
   });
 
-  it("rejects a partial or invalid pool before calculating a price", async () => {
-    for (const change of [{ midPx: "0" }, { feeBps: -1 }, { feeBps: 0.5 }, { rUsdc: "unknown" }, { rToken: "0" }]) {
-      vi.stubGlobal("fetch", answer({ rToken: "1", rUsdc: "2", midPx: "3", feeBps: 30, ...change }));
-      await expect(chain.fetchDepth("Mint1", 9)).rejects.toThrow("No reliable pool");
-    }
-  });
-
-  it("refuses mismatched mints and unsupported decimal counts before calculating amounts", async () => {
-    for (const token of [{ mint: "Mint2", decimals: 9 }, { mint: "Mint1", decimals: -1 }, { mint: "Mint1", decimals: 1e10 }, { mint: "Mint1", decimals: null }]) {
-      vi.stubGlobal("fetch", answer(token));
-      await expect(chain.fetchToken("Mint1")).rejects.toThrow("Token metadata");
-    }
-  });
-
-  it("sends a sentence with the person's access token and returns the form or what is missing", async () => {
-    const fetched = answer({ form: { qty_total: 5 } });
+  it("asks the faucet for a kit for one address and passes its refusal on as it was written", async () => {
+    const fetched = answer({ signature: "5sig", address: "Wallet1" });
     vi.stubGlobal("fetch", fetched);
-    expect(await chain.parseSentence("access-token", "sell 5", "Mint1", 9)).toEqual({ form: { qty_total: 5 } });
+    expect((await chain.requestKit("Wallet1")).signature).toBe("5sig");
     const [url, init] = fetched.mock.calls[0];
-    expect(url).toBe("https://worker.example/v1/parse");
+    expect(url).toBe(`${ORIGIN}/v1/faucet`);
     expect(init?.method).toBe("POST");
-    expect(new Headers(init?.headers).get("authorization")).toBe("Bearer access-token");
-    expect(JSON.parse(init?.body as string)).toEqual({ text: "sell 5", mint: "Mint1", decimals: 9 });
-
-    // A form the rules refused is an answer, not a failure.
-    vi.stubGlobal("fetch", answer({ problems: ["quantity"] }, 422));
-    expect(await chain.parseSentence("t", "dump it", "Mint1", 9)).toEqual({ problems: ["quantity"] });
+    expect(JSON.parse(init?.body as string)).toEqual({ address: "Wallet1" });
+    vi.stubGlobal("fetch", answer({ error: "this address already had a starter kit", reason: "already_served" }, 429));
+    await expect(chain.requestKit("Wallet1")).rejects.toThrow("This address already had a starter kit.");
   });
 
-  it("turns a refusal into the Worker's own sentence", async () => {
-    vi.stubGlobal("fetch", answer({ error: "log in first" }, 401));
-    await expect(chain.parseSentence("bad", "x", "Mint1", 9)).rejects.toThrow("log in first");
+  it("says which service is down in the service's own sentence, and never invents one", async () => {
+    vi.stubGlobal("fetch", answer({ error: "the seller agent is not reachable", upstream: "seller" }, 502));
+    await expect(chain.fetchMarkets()).rejects.toThrow("The seller agent is not reachable.");
     vi.stubGlobal("fetch", vi.fn(async () => new Response("<html>bad gateway</html>", { status: 502 })));
-    await expect(chain.fetchToken("Mint1")).rejects.toThrow("The service answered 502.");
+    await expect(chain.fetchAgentStatus()).rejects.toThrow("The service answered 502.");
+    vi.stubGlobal("fetch", vi.fn(async () => { throw new TypeError("fetch failed"); }));
+    await expect(chain.fetchHeartbeat()).rejects.toThrow("The Broker service did not answer.");
+  });
+});
+
+describe("what the pages read from Solana through /rpc", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const { owner, mint, usdcMint } = create.args;
+  const base64 = (hex: string) => Buffer.from(hex, "hex").toString("base64");
+  /** Answers each JSON-RPC method from `replies`; returns the calls made. */
+  function node(replies: Record<string, (params: any[]) => unknown>) {
+    const calls: { method: string; params: any[] }[] = [];
+    vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+      expect(url).toBe(`${ORIGIN}/rpc`);
+      const { id, method, params } = JSON.parse(String(init.body));
+      calls.push({ method, params });
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id, result: replies[method](params) }));
+    });
+    return calls;
+  }
+  const wrapped = (value: unknown) => ({ context: { slot: 1 }, value });
+  const held = (data: string, holder = fixture.programId) => ({ owner: holder, lamports: 1, data: [data, "base64"] });
+
+  it("lists the auctions that are not cleared yet with the mandate each sells for", async () => {
+    const { listing, mandate } = fixture.pdas;
+    const calls = node({
+      getProgramAccounts: () => [{ pubkey: listing, account: held(base64(fixture.samples.listingOpen.hex)) }, { pubkey: mandate, account: held("AAAA") }],
+      getMultipleAccounts: () => wrapped([held(base64(fixture.samples.mandate.hex))]),
+    });
+    const rows = await chain.fetchOpenAuctions();
+    expect(rows).toHaveLength(1);
+    expect(rows[0].address).toBe(listing);
+    expect(rows[0].listing.mandate).toBe(mandate);
+    expect(rows[0].mandate?.mint).toBe(mint);
+    // Listings only ("BRKLISTG" in base58), and only those whose status byte is Open (0, base58 "1").
+    const { size, fields } = fixture.layouts.Listing;
+    expect(calls[0].params[0]).toBe(fixture.programId);
+    expect(calls[0].params[1].filters).toEqual([{ dataSize: size }, { memcmp: { offset: 0, bytes: "C6QGpRcDLdc", encoding: "base58" } }, { memcmp: { offset: fields.status, bytes: "1", encoding: "base58" } }]);
+    expect(calls[1].params[0]).toEqual([mandate]);
+  });
+
+  it("reads a mandate with its latest listing and that listing's book", async () => {
+    const { listing, mandate, book } = fixture.pdas;
+    const calls = node({
+      getMultipleAccounts: ([keys]) => wrapped(keys.map((key: string) =>
+        key === mandate ? held(base64(fixture.samples.mandate.hex)) : key === listing ? held(base64(fixture.samples.listingOpen.hex)) : key === book ? held(base64(fixture.samples.book.hex)) : null)),
+    });
+    const view = await chain.fetchMandate(address(mandate));
+    expect(view?.mandate.owner).toBe(owner);
+    expect(view?.listing?.mandate).toBe(mandate);
+    expect(view?.book?.listing).toBe(listing);
+    expect(calls.map((call) => call.params[0])).toEqual([[mandate], [listing, book]]);
+    // An account of another program at that address is not a mandate.
+    node({ getMultipleAccounts: () => wrapped([held(base64(fixture.samples.mandate.hex), TOKEN_PROGRAM_ID)]) });
+    await expect(chain.fetchMandate(address(mandate))).rejects.toThrow("Mandate not found on Solana devnet.");
+  });
+
+  it("reads what a wallet holds, and counts a missing token account as nothing", async () => {
+    const token = Buffer.alloc(165);
+    token.writeBigUInt64LE(5_000_000_000n, 64);
+    const calls = node({ getMultipleAccounts: () => wrapped([{ owner: SYSTEM_PROGRAM_ID, lamports: 4_000_000, data: ["", "base64"] }, held(token.toString("base64"), TOKEN_PROGRAM_ID), null]) });
+    expect(await chain.fetchHoldings(address(owner), address(mint))).toEqual({ lamports: 4_000_000n, token: 5_000_000_000n, usdc: 0n });
+    expect(calls[0].params[0]).toEqual([owner, await ataPda(address(owner), address(mint)), await ataPda(address(owner), address(usdcMint))]);
+  });
+
+  it("says that Solana devnet did not answer, or that the proxy is limiting, and nothing else", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => { throw new TypeError("fetch failed"); }));
+    await expect(chain.fetchMandates(address(owner))).rejects.toThrow("Solana devnet did not answer.");
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32000, message: "neither RPC answered" } }), { status: 502 })));
+    await expect(chain.fetchOpenAuctions()).rejects.toThrow("Solana devnet did not answer.");
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("{}", { status: 429 })));
+    await expect(chain.fetchHoldings(address(owner), address(mint))).rejects.toThrow("Too many chain reads");
   });
 });

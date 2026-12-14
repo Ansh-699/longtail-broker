@@ -1,0 +1,134 @@
+{
+  "note": "What the Whirlpool program dumped from devnet (programs/broker/tests/fixtures/orca/whirlpool.so) did in LiteSVM 0.16 on 14 Dec 2026 for a plain wallet's exact-input swaps on the devSAMO/devUSDC pool as captured at slot 532937029, each on a fresh copy of that state. Recorded by ground_truth_harness.rs.txt; see README.md. agent/src/walk.rs must reproduce every row.",
+  "pool": "EgxU92G34jw6QDG9RuTX9StFg1PmHuDqkRKAE5kVEiZ4",
+  "a_to_b_tick_arrays": [
+    -118272,
+    -123904,
+    -129536
+  ],
+  "a_to_b": [
+    {
+      "amount": "50000000000",
+      "out": "500903",
+      "tick": -115097,
+      "liquidity": "462352901949196"
+    },
+    {
+      "amount": "200000000000000",
+      "out": "2000879424",
+      "tick": -115125,
+      "liquidity": "462352901949196"
+    },
+    {
+      "amount": "285000000000000",
+      "out": "2849598960",
+      "tick": -115136,
+      "liquidity": "462352901949196"
+    },
+    {
+      "amount": "290000000000000",
+      "out": "2899492971",
+      "tick": -115137,
+      "liquidity": "462348419730988"
+    },
+    {
+      "amount": "300000000000000",
+      "out": "2999270777",
+      "tick": -115138,
+      "liquidity": "462348419730988"
+    },
+    {
+      "amount": "500000000000000",
+      "out": "4991970697",
+      "tick": -115166,
+      "liquidity": "462348419730988"
+    },
+    {
+      "amount": "1000000000000000",
+      "out": "9950034191",
+      "tick": -115234,
+      "liquidity": "462416076086437"
+    },
+    {
+      "amount": "5000000000000000",
+      "out": "48434272410",
+      "tick": -115770,
+      "liquidity": "462067924624690"
+    },
+    {
+      "amount": "20000000000000000",
+      "out": "170880942096",
+      "tick": -120017,
+      "liquidity": "103673477555106"
+    },
+    {
+      "amount": "60000000000000000",
+      "out": null,
+      "error": "TickArraySequenceInvalidIndex (6038)"
+    }
+  ],
+  "b_to_a_tick_arrays": [
+    -118272,
+    -112640,
+    -107008
+  ],
+  "b_to_a": [
+    {
+      "amount": "1000000",
+      "out": "99420571158",
+      "tick": -115097,
+      "liquidity": "462352901949196"
+    },
+    {
+      "amount": "100000000",
+      "out": "9941386595726",
+      "tick": -115096,
+      "liquidity": "462352901949196"
+    },
+    {
+      "amount": "2000000000",
+      "out": "198570710424910",
+      "tick": -115070,
+      "liquidity": "462352901950118"
+    },
+    {
+      "amount": "5000000000",
+      "out": "495415593842490",
+      "tick": -115029,
+      "liquidity": "462352901950118"
+    },
+    {
+      "amount": "50000000000",
+      "out": "4807267770067029",
+      "tick": -114427,
+      "liquidity": "462072406842898"
+    },
+    {
+      "amount": "400000000000",
+      "out": "25190944740071063",
+      "tick": -102390,
+      "liquidity": "103542353722624"
+    }
+  ],
+  "edge": {
+    "note": "The pool's price moved by hand to tick -112650, inside the last tick spacing of the array starting at -118272, then 1 devUSDC sold for devSAMO.",
+    "tick": -112650,
+    "orca_tick_arrays": [
+      -112640,
+      -107008,
+      -101376
+    ],
+    "orca_out": "77841826551",
+    "unshifted_tick_arrays": [
+      -118272,
+      -112640,
+      -107008
+    ],
+    "unshifted_out": "77841826551",
+    "one_tick_before_the_edge": {
+      "tick": -112705,
+      "unshifted_out": "78271114463",
+      "shifted_error": "InvalidTickArraySequence (6023)"
+    }
+  }
+}

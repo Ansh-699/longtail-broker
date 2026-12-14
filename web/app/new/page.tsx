@@ -1,220 +1,150 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import { useRouter } from "next/navigation";
-import { address, isAddress } from "@solana/kit";
+import { Suspense, useEffect, useRef, useState } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
+import { address } from "@solana/kit";
 import { cost, mandatePda } from "../../../clients/broker/src/index.ts";
-import { CONFIG, createMandateInstructions, parseSentence } from "../../features/chain.ts";
-import { dumpNow, formatPx, formatUnits, formatUsdc, inputFromParsed, parseUnits, readForm, type FormInput, type FormProblem } from "../../features/model.ts";
-import { DEFAULT_TERMS, DEPTH, EXAMPLE, LIVE, PRACTICE, TOKEN, exampleSentence, readShorthand, validQuote } from "../../features/rehearsal.ts";
-import { useAction, useDepth, useToken } from "../../features/use-broker.ts";
-import { TOKENS, isMarketSymbol, type MarketSymbol } from "../../../worker/src/coingecko.ts";
-import { SliceCheck, MarketPicker, MarketStats, MarketUnavailable } from "../market.tsx";
-import { savePractice, useMarket } from "../../features/use-practice.ts";
-import { Attribution } from "../attribution.tsx";
+import { CONFIG, createMandateInstructions } from "../../features/chain.ts";
+import { QUOTE, agentRefusal, belowMinimum, dumpNow, formatQuote, formatQuotePx, formatUnits, needsKit, parseUnits, readForm, readMarket, span, type FormInput, type FormProblem, type Market } from "../../features/model.ts";
+import { useAction, useAgentStatus, useHoldings, useMarkets, useNow } from "../../features/use-broker.ts";
 import { DepthChart } from "../depth-chart.tsx";
+import { SliceCheck } from "../market.tsx";
 import { useSession } from "../providers.tsx";
+import { StarterKit } from "../starter-kit.tsx";
+import { WalletMenu } from "../wallet-menu.tsx";
 
 const EMPTY: FormInput = { quantity: "", minPrice: "", deadlineHours: "", maxSlice: "", minGapSeconds: "" };
-const FIELDS: { key: keyof FormInput; problem: FormProblem; label: string; unit: string; placeholder: string; error: string }[] = [
-  { key: "quantity", problem: "quantity", label: "Quantity to sell", unit: "tokens", placeholder: "1,000", error: "Enter a positive quantity within the mint’s precision." },
-  { key: "minPrice", problem: "minPrice", label: "Minimum price", unit: "USDC", placeholder: LIVE ? "Price floor" : "0.90", error: "Enter a positive price per token with up to 12 decimals." },
+const FIELDS: { key: keyof FormInput; problem: FormProblem; label: string; unit: "token" | string; placeholder: string; error: string }[] = [
+  { key: "quantity", problem: "quantity", label: "Quantity to sell", unit: "token", placeholder: "5", error: "Enter a positive quantity within the mint’s precision." },
+  { key: "minPrice", problem: "minPrice", label: "Minimum price", unit: QUOTE, placeholder: "Price floor", error: "Enter a positive price per token with up to 12 decimals." },
   { key: "deadlineHours", problem: "deadline", label: "Deadline", unit: "hours", placeholder: "48", error: "Choose over five minutes and up to 720 hours." },
-  { key: "maxSlice", problem: "maxSlice", label: "Largest slice", unit: "tokens", placeholder: "5% of quantity", error: "Enter a number from zero to the sale quantity." },
+  { key: "maxSlice", problem: "maxSlice", label: "Largest slice", unit: "token", placeholder: "5% of quantity", error: "Enter a number from zero to the sale quantity." },
   { key: "minGapSeconds", problem: "minGap", label: "Minimum gap", unit: "seconds", placeholder: "60", error: "Use a whole number of seconds, zero or more." },
 ];
 
 export default function NewMandate() {
-  // Static HTML has no query string. Resolve the requested pair before
-  // rendering any mint, seeding a floor or starting the first market read.
-  const [initial, setInitial] = useState<MarketSymbol | null>(LIVE ? null : "JUP");
-  useEffect(() => {
-    if (!LIVE) return;
-    const selected = new URLSearchParams(window.location.search).get("symbol");
-    setInitial(isMarketSymbol(selected) ? selected : "JUP");
-  }, []);
-  return initial ? <MandateForm initial={initial} /> : <p role="status">Opening the sale form…</p>;
+  const { data: markets, error, loading } = useMarkets();
+  return <>
+    <h1>New mandate</h1>
+    <p className="risk">Devnet test tokens only. The venue is Orca Whirlpools on devnet and the quote token is {QUOTE}, Orca’s devnet test dollar, not Circle USDC. Private custody is disabled in this build: bids are commitments on a public ledger.</p>
+    {error && <p className="error" role="status">{error}{markets ? " Showing the last answer." : " Without the agent’s markets no sale can be priced or opened."}</p>}
+    {loading && <p className="muted" role="status">Reading the agent’s markets…</p>}
+    {markets?.length === 0 && <p>The seller agent measures no market, so no sale can be opened.</p>}
+    {/* The static page has no query string: the form reads `?mint=` once it runs in the browser. */}
+    {!!markets?.length && <Suspense fallback={<p role="status">Opening the sale form…</p>}><MandateForm markets={markets} /></Suspense>}
+  </>;
 }
 
-function MandateForm({ initial }: { initial: MarketSymbol }) {
+function MandateForm({ markets }: { markets: Market[] }) {
   const router = useRouter();
-  const { authenticated, owner, wallet, login, loginLabel, accessToken } = useSession();
-  const [symbol, setSymbol] = useState(initial);
-  const [customMint, setMint] = useState("");
-  const practiceToken = LIVE ? TOKENS[symbol] : TOKEN;
-  const mint = PRACTICE ? practiceToken.mint : customMint;
-  const [sentence, setSentence] = useState(PRACTICE ? EXAMPLE : "");
-  const [input, setInput] = useState<FormInput>(PRACTICE ? DEFAULT_TERMS : EMPTY);
-  const [reading, setReading] = useState(false);
-  const [note, setNote] = useState<string | null>(null);
-  const [storageError, setStorageError] = useState(false);
+  const asked = useSearchParams().get("mint");
+  const { owner, wallet } = useSession();
+  const [mint, setMint] = useState(() => (markets.find((candidate) => candidate.mint === asked) ?? markets[0]).mint);
+  const [input, setInput] = useState<FormInput>(EMPTY);
+  const [kit, setKit] = useState<string | null>(null);
+  const now = useNow();
   const action = useAction(wallet);
+  const market = markets.find((candidate) => candidate.mint === mint) ?? markets[0];
+  const measured = readMarket(market, now);
+  const pool = typeof measured === "string" ? null : measured;
+  const decimals = market.decimals;
+  const status = useAgentStatus();
+  const holdings = useHoldings(owner, address(market.mint));
+
+  // The suggested floor is 5% under the first pool price seen for this token; a typed floor is never replaced.
+  const seeded = useRef("");
+  const floor = pool && formatQuotePx(BigInt(pool.depth.midPx) * 95n / 100n, pool.decimals, 12).split(" ")[0].replace(/,/g, "");
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const given = params.get("mint");
-    const qty = params.get("quantity");
-    if (!PRACTICE && given && isAddress(given)) setMint(given);
-    if (PRACTICE && qty && parseUnits(qty, TOKEN.decimals)) {
-      setInput({ ...DEFAULT_TERMS, quantity: qty });
-      setSentence(EXAMPLE.replace("1,000", qty));
-    }
-  }, []);
-  const validMint = isAddress(mint) ? mint : null;
-  const { data, error: tokenError } = useToken(PRACTICE ? null : validMint);
-  const token = PRACTICE ? practiceToken : data;
-  const decimals = token?.decimals ?? null;
-  const market = useDepth(PRACTICE ? null : validMint, decimals);
-  const live = useMarket(symbol);
-  const depth = LIVE ? live.quote : PRACTICE ? DEPTH : market.data;
-  const seeded = useRef(false);
-  const floor = live.quote && formatPx(BigInt(live.quote.midPx) * 95n / 100n, TOKEN.decimals).slice(1).replace(/,/g, "");
-  const example = floor ? exampleSentence(input.quantity, floor) : EXAMPLE;
-  useEffect(() => {
-    if (seeded.current || !floor) return;
-    seeded.current = true;
-    setInput(previous => ({ ...previous, minPrice: previous.minPrice || floor }));
-    setSentence(previous => previous || example);
-  }, [example, floor]);
-  const now = Math.floor(Date.now() / 1000);
+    if (!floor || seeded.current === market.mint) return;
+    seeded.current = market.mint;
+    setInput((previous) => ({ ...previous, minPrice: previous.minPrice || floor }));
+  }, [floor, market.mint]);
+
   const read = decimals === null ? null : readForm(input, decimals, now);
   const values = read && "values" in read ? read.values : null;
   const problems = read && "problems" in read ? read.problems : [];
   const typed = decimals === null ? null : parseUnits(input.quantity, decimals);
   const quantity = typed && typed < 1n << 64n ? typed : null;
-  const dump = depth && quantity ? dumpNow(depth, quantity) : null;
+  const dump = pool && quantity ? dumpNow(pool.depth, quantity) : null;
   const nominal = values && cost(values.qtyTotal, values.minPx);
-  const busy = reading || action.busy;
+  const tokens = (atoms: bigint) => decimals === null ? "…" : `${formatUnits(atoms, decimals, decimals)} ${market.symbol}`;
+  const short = !!holdings.data && !!quantity && quantity > holdings.data.token;
+  const refusal = status.loading ? null : agentRefusal(status.data, CONFIG, now);
+  const minimum = belowMinimum(status.data, nominal ?? null);
 
-  function switchMarket(next: MarketSymbol) {
-    // Keep the order size and schedule, but never apply one market's floor
-    // or sentence to the other token.
-    seeded.current = false;
-    setInput(previous => ({ ...previous, minPrice: "" }));
-    setSentence("");
-    setNote(null);
-    setSymbol(next);
-    const url = new URL(window.location.href);
-    url.searchParams.set("symbol", next);
-    window.history.replaceState(null, "", url);
-  }
-
-  async function readSentence() {
-    if (!validMint || decimals === null) return;
-    setReading(true);
-    setNote(null);
-    try {
-      if (PRACTICE) {
-        const terms = readShorthand(sentence, practiceToken.symbol);
-        if (!terms) throw new Error("Use the example format with numeric amounts.");
-        setInput(terms);
-      } else {
-        const token = await accessToken();
-        if (!token) throw new Error("Log in first.");
-        const answer = await parseSentence(token, sentence, validMint, decimals);
-        if (!answer.form) throw new Error(`Complete these terms manually — ${(answer.problems ?? []).join(", ")}.`);
-        if (answer.form.mint !== validMint) throw new Error("The agent returned a different token.");
-        setInput(inputFromParsed(answer.form, decimals, Math.floor(Date.now() / 1000)));
-      }
-      setNote("Draft applied. Check every limit before continuing.");
-    } catch (e) {
-      setNote(`${e instanceof Error ? e.message : String(e)} You can fill the form by hand.`);
-    } finally { setReading(false); }
-  }
-
-  async function start() {
-    if (!validMint || !values || decimals === null) return;
-    const started = Math.floor(Date.now() / 1000);
-    if (PRACTICE) {
-      if (LIVE && (!validQuote(live.quote, started) || live.quote.mint !== mint)) return live.retry();
-      if (!savePractice({ input, started, steps: [], quote: live.quote ?? undefined })) return setStorageError(true);
-      return router.push("/m/practice");
-    }
-    if (!owner) return;
+  async function sign() {
+    if (!owner || !values || decimals === null) return;
     const id = BigInt(Date.now());
-    const fresh = readForm(input, decimals, started);
+    const fresh = readForm(input, decimals, Math.floor(Date.now() / 1000));
     if (!("values" in fresh)) return;
-    const signature = await action.run(() => createMandateInstructions(owner, id, { mint: address(validMint), ...fresh.values }, decimals));
-    if (signature) router.push(`/m/${await mandatePda(CONFIG.program, owner, id)}`);
+    const signature = await action.run(() => createMandateInstructions(owner, id, { mint: address(market.mint), ...fresh.values }, decimals));
+    if (signature) router.push(`/m?id=${await mandatePda(CONFIG.program, owner, id)}`);
   }
 
   return (
-    <>
-      <h1>New mandate</h1>
-      {PRACTICE
-        ? <p className="lead">Test a sale with synthetic buyers. No wallet or funds required.</p>
-        : <p className="risk">Use test tokens only. Private rollup withdrawals can freeze indefinitely.</p>}
-      <div className="columns">
-        <section className="ticket">
-          <div className="row"><h2 className="grow">Token</h2>{token && <span className="ticker">{token.name ?? "Unknown"} ({token.symbol ?? "?"})</span>}
-            {LIVE && <MarketPicker symbol={symbol} onChange={switchMarket} />}</div>
-          <label htmlFor="mint">Solana mint address</label>
-          <input id="mint" className="mono" readOnly={PRACTICE} disabled={busy} value={mint} onChange={(e) => { setMint(e.target.value.trim()); setInput(EMPTY); setNote(null); }} aria-invalid={mint !== "" && !validMint} />
-          {mint && !validMint && <p className="error">Enter a valid Solana mint address.</p>}
-          {tokenError && validMint && <p className="error">{tokenError}</p>}
-          {(PRACTICE || process.env.NEXT_PUBLIC_PRIVY_APP_ID) &&
-            <details className="draft">
-              <summary>{PRACTICE ? "Draft from a sample sentence" : "Describe your sale"}</summary>
-              <label htmlFor="sentence">{PRACTICE ? "Edit the numbers in this example. The offline parser uses a fixed format." : "The model drafts a form. Only you can sign."}</label>
-              <textarea id="sentence" rows={3} disabled={busy} value={sentence} onChange={(e) => setSentence(e.target.value)} placeholder={example} />
-              <div className="row">
-                <button onClick={readSentence} disabled={(!authenticated && !PRACTICE) || !validMint || decimals === null || !sentence.trim() || busy}>{reading ? "Reading…" : "Apply draft"}</button>
-                {PRACTICE && <button className="plain" onClick={() => setSentence(example)}>Restore example</button>}
+    <div className="columns">
+      <section className="ticket">
+        <div className="row"><h2 className="grow">Token</h2><span className="ticker">{market.name}</span></div>
+        <label htmlFor="token">Devnet market</label>
+        <select id="token" disabled={action.busy} value={market.mint} onChange={(event) => { setMint(event.target.value); setInput((previous) => ({ ...previous, minPrice: "" })); }}>
+          {markets.map((option) => <option key={option.mint} value={option.mint}>{option.symbol} against {QUOTE}</option>)}
+        </select>
+        <p className="mono">{market.mint}</p>
+        <p className="muted">Only tokens with a pool the seller agent measures can be sold here.</p>
+        {owner && holdings.data && <p role="status">This wallet holds {formatUnits(holdings.data.lamports, 9, 4)} SOL, {tokens(holdings.data.token)} and {formatQuote(holdings.data.usdc)}.</p>}
+        {owner && holdings.error && <p className="error" role="status">{holdings.error} The wallet’s balances are unknown.</p>}
+        {owner && holdings.data && (kit || needsKit(holdings.data.lamports, holdings.data.token)) &&
+          <StarterKit owner={owner} holdings={holdings.data} market={market} sent={kit} onSent={(signature) => { setKit(signature); holdings.refresh(); }} />}
+        {!owner && <p className="muted">No devnet SOL or {market.symbol}? Connect a wallet: an empty one is offered a starter kit here.</p>}
+        <h2>Sale limits</h2>
+        <div className="fields">
+          {FIELDS.map(({ key, problem, label, unit, placeholder, error }) => {
+            const invalid = input[key] !== "" && problems.includes(problem);
+            return <div key={key}>
+              <label htmlFor={key}>{label}</label>
+              <div className="field">
+                <input id={key} inputMode={key === "minGapSeconds" ? "numeric" : "decimal"} disabled={action.busy} value={input[key]} placeholder={placeholder} maxLength={80}
+                  onChange={(e) => setInput({ ...input, [key]: e.target.value })} aria-invalid={invalid} aria-describedby={invalid ? `${key}Error` : undefined} />
+                <span>{unit === "token" ? market.symbol : unit}</span>
               </div>
-              {note && <p role="status" className="muted">{note}</p>}
-            </details>}
-          <h2>Sale limits</h2>
-          <div className="fields">
-            {FIELDS.map(({ key, problem, label, unit, placeholder, error }) => {
-              const invalid = input[key] !== "" && problems.includes(problem);
-              return <div key={key}>
-                <label htmlFor={key}>{label}</label>
-                <div className="field">
-                  <input id={key} inputMode={key === "minGapSeconds" ? "numeric" : "decimal"} disabled={busy} value={input[key]} placeholder={placeholder} maxLength={80}
-                    onChange={(e) => setInput({ ...input, [key]: e.target.value })} aria-invalid={invalid} aria-describedby={invalid ? `${key}Error` : undefined} />
-                  <span>{LIVE && unit === "tokens" ? symbol : unit}</span>
-                </div>
-                {invalid && <div className="error" id={`${key}Error`}>{error}</div>}
-              </div>;
-            })}
-          </div>
-          {LIVE && <p className="muted">The suggested floor starts 5% below the first observed mid price. You can change it.</p>}
-          <p className="muted">Leave the slice blank for 5% of the quantity or use zero for auction only. The default gap is 60 seconds.</p>
-          {!PRACTICE && <p className="muted">Agent wallet <span className="mono">{CONFIG.agent}</span></p>}
-        </section>
+              {invalid && <div className="error" id={`${key}Error`}>{error}</div>}
+            </div>;
+          })}
+        </div>
+        {short && holdings.data && <p className="error" role="status">This wallet holds {tokens(holdings.data.token)}: less than the quantity.</p>}
+        <p className="muted">The suggested floor starts 5% below the pool price first read here. You can change it.</p>
+        <p className="muted">Leave the slice blank for 5% of the quantity or use zero for auction only. The default gap is 60 seconds.</p>
+        <p className="muted">Agent wallet <span className="mono">{CONFIG.agent}</span></p>
+      </section>
 
-        <aside>
-          {depth && decimals !== null ? (
-            <>
-              <div className="ink">
-                {dump && quantity
-                  ? <DepthChart depth={depth} qty={quantity} decimals={decimals} />
-                  : <h2>Enter a quantity to estimate a sale</h2>}
-                <p>Estimated reserves of {formatUnits(BigInt(depth.rToken), decimals, 0)} tokens against {formatUsdc(BigInt(depth.rUsdc))} in USDC.</p>
-              </div>
-              {live.quote && <MarketStats quote={live.quote} />}
-              {live.quote && values && nominal !== null && <SliceCheck quote={live.quote} values={values} now={now} />}
-              {market.error && <p className="error">Market data is stale. Wait for the next refresh.</p>}
-              {quantity && dump && <p className="muted">Dumping {formatUnits(quantity, decimals, decimals)} tokens at once could return about {formatUsdc(dump.usdc)}. Constant-product estimates can understate returns from concentrated liquidity.</p>}
-              {!PRACTICE && <Attribution />}
-              {values && nominal === null && <p className="error">The total at your price floor exceeds the USDC limit. Reduce the quantity or price.</p>}
-              {values && nominal !== null && <dl className="terms">
-                <div><dt>Floor per token</dt><dd>{formatPx(values.minPx, decimals, 15)}</dd></div>
-                <div><dt>Full sale at floor</dt><dd>{formatUsdc(nominal)}</dd></div>
-                <div><dt>Slice cap</dt><dd>{values.maxSliceQty ? `${formatUnits(values.maxSliceQty, decimals, decimals)} every ${values.minGap}s` : "Auction only"}</dd></div>
-              </dl>}
-              {values && values.minPx > BigInt(depth.midPx) && <p className="risk">Your minimum is above the current market price. Some or all tokens may remain unsold.</p>}
-            </>
-          ) : LIVE ? <MarketUnavailable {...live} /> : <div className="ink"><h2>Market depth</h2><p>{!validMint ? "Enter a token to estimate proceeds." : market.error ?? (market.loading ? "Reading pool reserves…" : "No eligible pool found.")}</p></div>}
-          {PRACTICE || authenticated ? (
-            <button className="primary wide" onClick={start} disabled={(LIVE && (!live.quote || !dump)) || !values || !nominal || !validMint || busy || !!tokenError || (!PRACTICE && (!owner || !dump || !!market.error))}>
-              {PRACTICE ? "Start simulation" : action.busy ? "Signing…" : "Sign and fund the mandate"}
-            </button>
-          ) : loginLabel ? <button className="primary wide" onClick={login}>{loginLabel}</button> : <p>Signing is unavailable in this preview.</p>}
-          {PRACTICE && <p className="muted">Starting a new simulation replaces this tab’s previous run.{LIVE && " It freezes the current market snapshot for up to four hours."}</p>}
-          {storageError && <p className="error">Enable tab storage to run the simulation.</p>}
-          {action.error && <p role="alert" className="error">{action.error}</p>}
-        </aside>
-      </div>
-    </>
+      <aside>
+        <div className="ink">
+          {pool && dump && quantity
+            ? <DepthChart depth={pool.depth} qty={quantity} decimals={pool.decimals} devnet />
+            : <h2>{pool ? "Enter a quantity to estimate a sale" : "No current pool measurement"}</h2>}
+          {pool
+            ? <p>Pool price {formatQuotePx(BigInt(pool.depth.midPx), pool.decimals)}. Virtual depth {tokens(BigInt(pool.depth.rToken))} against {formatQuote(BigInt(pool.depth.rUsdc), 0)}. Net buying in the last five minutes: {tokens(pool.flow)}. Measured by the agent {span(now - pool.measuredAt)} ago.</p>
+            : <p role="status">{measured as string} Estimates and signing wait for a fresh one.</p>}
+        </div>
+        {pool && quantity && dump && <p className="muted">Dumping {tokens(quantity)} at once would return about {formatQuote(dump.usdc)}: a constant-product estimate on the pool’s virtual reserves at its current price, the same numbers the agent’s rules use.</p>}
+        {pool && values && nominal !== null && <SliceCheck pool={pool} symbol={market.symbol} values={values} now={now} />}
+        {values && nominal === null && <p className="error">The total at your price floor exceeds the {QUOTE} limit. Reduce the quantity or price.</p>}
+        {values && nominal !== null && decimals !== null && <dl className="terms">
+          <div><dt>Floor per token</dt><dd>{formatQuotePx(values.minPx, decimals, 15)}</dd></div>
+          <div><dt>Full sale at floor</dt><dd>{formatQuote(nominal)}</dd></div>
+          <div><dt>Slice cap</dt><dd>{values.maxSliceQty ? `${tokens(values.maxSliceQty)} every ${values.minGap}s` : "Auction only"}</dd></div>
+        </dl>}
+        {pool && values && values.minPx > BigInt(pool.depth.midPx) && <p className="risk">Your minimum is above the pool price. Some or all tokens may remain unsold.</p>}
+        {minimum && <p className="error" role="status">{minimum}</p>}
+        {refusal && <p className="error" role="alert">{refusal}</p>}
+        {owner
+          ? <button className="primary wide" onClick={sign} disabled={!values || !nominal || !pool || !dump || short || action.busy || !!refusal || !!minimum || status.loading}>
+            {action.busy ? "Signing…" : "Sign and fund the mandate"}
+          </button>
+          : <WalletMenu wide />}
+        <p className="muted">Signing moves the tokens into the mandate’s vault and names the agent. Your wallet pays the rent for the mandate and its two vaults. You can cancel at any time, and close once no block is out at auction.</p>
+        {action.error && <p role="alert" className="error">{action.error}</p>}
+      </aside>
+    </div>
   );
 }

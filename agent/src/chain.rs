@@ -104,6 +104,24 @@ pub fn ata(owner: &Pubkey, mint: &Pubkey) -> Pubkey {
     find_program_address(&[owner, &TOKEN_PROGRAM, mint], &ATA_PROGRAM_ID.to_bytes())
 }
 
+/// The Associated Token program's `CreateIdempotent`: `owner`'s token
+/// account for `mint`, paid for by `payer`. It does nothing when the
+/// account exists, and can only ever make the one at the canonical address.
+pub fn create_ata(payer: &Pubkey, owner: &Pubkey, mint: &Pubkey) -> Instruction {
+    Instruction {
+        program_id: ATA_PROGRAM_ID.to_bytes(),
+        accounts: vec![
+            ws(*payer),
+            w(ata(owner, mint)),
+            r(*owner),
+            r(*mint),
+            r(SYSTEM_PROGRAM),
+            r(TOKEN_PROGRAM),
+        ],
+        data: vec![1],
+    }
+}
+
 fn id(text: &str) -> Pubkey {
     pubkey(text).expect("a constant address")
 }
@@ -555,6 +573,28 @@ impl Chain {
         self.ix(vec![opcode::SETTLE], accounts)
     }
 
+    /// The settle transaction on the base ledger in SPL custody: `settle`
+    /// refuses when the winner's token account or USDC account is missing
+    /// (`auction.rs:458-459`), so both are created first if they are, paid
+    /// for by `payer` (the agent). Only ever for the winner: an unsold
+    /// listing has none and gets `settle` alone, and a loser's refund never
+    /// creates anything.
+    pub fn settle_paying_winner(
+        &self,
+        payer: &Pubkey,
+        mandate: &Pubkey,
+        listing: &Pubkey,
+        winner: &Pubkey,
+        mint: &Pubkey,
+        delegated: bool,
+    ) -> Vec<Instruction> {
+        let settle = self.settle(mandate, listing, winner, mint, delegated);
+        if *winner == [0; 32] {
+            return vec![settle];
+        }
+        vec![create_ata(payer, winner, mint), create_ata(payer, winner, &self.usdc_mint), settle]
+    }
+
     /// 13 `claim_refund`, paid to the bidder whoever sends it.
     pub fn claim_refund(&self, listing: &Pubkey, bidder: &Pubkey) -> Instruction {
         let mut data = vec![opcode::CLAIM_REFUND];
@@ -953,6 +993,41 @@ mod tests {
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn settling_creates_the_winner_accounts_first_and_nothing_for_an_unsold_listing() {
+        let c = Chain {
+            program: [7; 32],
+            validator: None,
+            usdc_mint: [6; 32],
+        };
+        let (agent, mandate, listing, winner, mint) = ([1; 32], [2; 32], [3; 32], [4; 32], [5; 32]);
+        let sent = c.settle_paying_winner(&agent, &mandate, &listing, &winner, &mint, false);
+        assert_eq!(sent.len(), 3);
+        // CreateIdempotent for the winner's token account and its USDC
+        // account, each paid by the agent.
+        for (create, of) in [(&sent[0], mint), (&sent[1], c.usdc_mint)] {
+            assert_eq!(create.program_id, ATA_PROGRAM_ID.to_bytes());
+            assert_eq!(create.data, [1]);
+            let payer = &create.accounts[0];
+            assert_eq!((payer.pubkey, payer.is_signer, payer.is_writable), (agent, true, true));
+            let keys: Vec<Pubkey> = create.accounts.iter().map(|meta| meta.pubkey).collect();
+            assert_eq!(keys, [agent, ata(&winner, &of), winner, of, SYSTEM_PROGRAM, TOKEN_PROGRAM]);
+            assert!(create.accounts[1].is_writable && !create.accounts[2].is_signer);
+        }
+        // Then `settle` as it always was, paying into exactly those two accounts.
+        let settle = c.settle(&mandate, &listing, &winner, &mint, false);
+        assert_eq!(sent[2].data, [opcode::SETTLE]);
+        assert_eq!(sent[2].program_id, c.program);
+        let keys = |ix: &Instruction| ix.accounts.iter().map(|meta| meta.pubkey).collect::<Vec<_>>();
+        assert_eq!(keys(&sent[2]), keys(&settle));
+        assert_eq!(sent[2].accounts[8].pubkey, sent[0].accounts[1].pubkey);
+        assert_eq!(sent[2].accounts[9].pubkey, sent[1].accounts[1].pubkey);
+        // Nothing sold: no winner, so nothing is created for anybody.
+        let unsold = c.settle_paying_winner(&agent, &mandate, &listing, &[0; 32], &mint, false);
+        assert_eq!(unsold.len(), 1);
+        assert_eq!((unsold[0].program_id, unsold[0].data.clone()), (c.program, vec![opcode::SETTLE]));
     }
 
     fn unhex(text: &str) -> Vec<u8> {

@@ -28,6 +28,14 @@ pub fn allowed(instructions: &[Instruction], program: &Pubkey) -> bool {
             .all(|ix| ix.program_id == *program || ix.program_id == budget)
 }
 
+/// The one instruction outside those two programs that a local key signs
+/// as well: the Associated Token program's `CreateIdempotent`, with which
+/// the settle transaction makes sure the winner can be paid. It moves no
+/// tokens; it costs the payer the account's rent when the account is new.
+pub fn creates_token_account(instruction: &Instruction) -> bool {
+    instruction.program_id == broker::token::ATA_PROGRAM_ID.to_bytes() && instruction.data == [1]
+}
+
 /// A one-signer wire transaction with an empty signature, as a signing
 /// service takes it.
 pub fn unsigned_wire(message: &[u8]) -> Vec<u8> {
@@ -179,11 +187,24 @@ impl Wallet {
         }
     }
 
+    /// True for a local key, which may pay for a winner's token accounts
+    /// ([`creates_token_account`]). A Privy wallet's policy is enforced by
+    /// Privy and allows the Broker program and the compute budget only.
+    pub fn creates_accounts(&self) -> bool {
+        matches!(self, Self::Local(_))
+    }
+
     /// A signed wire transaction of `instructions`, paid by this wallet.
     /// Refuses anything but the Broker program and the compute budget
-    /// program, for every kind of wallet.
+    /// program, for every kind of wallet; a local key also signs
+    /// [`creates_token_account`] next to them.
     pub async fn sign(&self, program: &Pubkey, instructions: &[Instruction], blockhash: &[u8; 32]) -> Result<Vec<u8>> {
-        if !allowed(instructions, program) {
+        let own: Vec<Instruction> = instructions
+            .iter()
+            .filter(|ix| !(self.creates_accounts() && creates_token_account(ix)))
+            .cloned()
+            .collect();
+        if !allowed(&own, program) {
             bail!("the transaction calls a program outside the wallet's policy");
         }
         match self {
@@ -232,6 +253,16 @@ mod tests {
         assert!(same_message(&unsigned, &wire));
         let refused = wallet.sign(&PROGRAM, &[ix(crate::chain::TOKEN_PROGRAM)], &blockhash).await;
         assert!(refused.unwrap_err().to_string().contains("outside the wallet's policy"));
+        // Next to a Broker instruction it also pays for a token account to
+        // exist, and for nothing else of the Associated Token program's.
+        let create = crate::chain::create_ata(&wallet.pubkey(), &[3; 32], &[4; 32]);
+        assert!(creates_token_account(&create));
+        assert!(wallet.sign(&PROGRAM, &[create.clone(), ix(PROGRAM)], &blockhash).await.is_ok());
+        assert!(wallet.sign(&PROGRAM, std::slice::from_ref(&create), &blockhash).await.is_err(), "never on its own");
+        let mut other = create;
+        other.data = vec![2];
+        assert!(!creates_token_account(&other));
+        assert!(wallet.sign(&PROGRAM, &[other, ix(PROGRAM)], &blockhash).await.is_err());
     }
 
     #[test]

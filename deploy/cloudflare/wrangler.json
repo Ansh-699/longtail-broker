@@ -6,12 +6,23 @@
   "preview_urls": false,
   "kv_namespaces": [{ "binding": "WATCH" }],
   "triggers": { "crons": ["*/5 * * * *"] },
+  "ratelimits": [
+    { "name": "API_LIMIT", "namespace_id": "2101", "simple": { "limit": 120, "period": 60 } },
+    { "name": "FAUCET_LIMIT", "namespace_id": "2102", "simple": { "limit": 2, "period": 60 } },
+    { "name": "RPC_LIMIT", "namespace_id": "2103", "simple": { "limit": 300, "period": 60 } }
+  ],
+  "vars": {
+    "BROKER_PROGRAM_ID": "",
+    "BROKER_API_URL": "https://api.ansht.in/broker",
+    "BROKER_HOUSE_API_URL": "https://api.ansht.in/broker/house",
+    "SOLANA_RPC_URL": "https://rpc.magicblock.app/devnet",
+    "SOLANA_RPC_FALLBACK_URL": "https://api.devnet.solana.com"
+  },
   "assets": {
     "directory": "./public",
-    "binding": "ASSETS",
-    "html_handling": "none",
-    "not_found_handling": "none",
-    "run_worker_first": true
+    "html_handling": "auto-trailing-slash",
+    "not_found_handling": "404-page",
+    "run_worker_first": ["/rpc", "/v1/*"]
   },
   "routes": [
     {

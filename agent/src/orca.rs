@@ -12,9 +12,12 @@
 //! [`live_tick_arrays`] talk to an RPC and are covered only by
 //! `tests/live_orca.rs` (ignored by default).
 
+use std::time::Duration;
+
 use anyhow::{anyhow, bail, Context, Result};
 use broker::{reference::dump_out, state::PX_SCALE};
 use feed_kit::{
+    cache::Cache,
     rpc::Rpc,
     solana::{b58, find_program_address, pubkey, AccountMeta, Pubkey},
 };
@@ -27,6 +30,7 @@ use crate::{
     jupiter::Route,
     net,
     rules::{self, FLOW_WINDOW_S},
+    walk::TickArray,
 };
 
 /// `whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc`, on devnet and mainnet.
@@ -52,6 +56,12 @@ pub const SLIPPAGE_BPS: u64 = 100;
 /// Signatures asked for and transactions read for one flow measurement.
 const FLOW_SIGNATURES: usize = 50;
 const FLOW_TRANSACTIONS: usize = 25;
+/// The gap between two `getTransaction` calls: at most two a second. The
+/// public devnet endpoint answered 429 at 2.5 a second (14 Dec 2026).
+pub const FLOW_PACE: Duration = Duration::from_millis(500);
+/// How long a transaction's flow is remembered: twice the window, after
+/// which its signature is never asked about again.
+pub const FLOW_MEMORY: Duration = Duration::from_secs(2 * FLOW_WINDOW_S as u64);
 
 /// One entry of `BROKER_MARKETS_JSON`: a token and the pool it is sold in.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -248,6 +258,16 @@ pub fn quote(pool: &rules::Pool, qty: u64) -> Result<u64> {
         .ok_or_else(|| anyhow!("no quote for this quantity"))
 }
 
+/// What the pool pays for a slice of `qty` of `mint`, to the atom: the
+/// program's own arithmetic walked over the ticks of the arrays the swap
+/// names ([`crate::walk`]). This, not [`quote`], is what a slice is checked
+/// and sent against: the estimate is right inside the current tick and too
+/// high once the slice crosses a tick where liquidity ends. A slice the
+/// three arrays cannot cover is an error, as it is on chain.
+pub fn quote_walked(state: &PoolState, arrays: &SwapArrays, mint: &Pubkey, qty: u64) -> Result<u64> {
+    Ok(crate::walk::swap_exact_in(state, &arrays.ticks, qty, state.sells_a(mint)?)?.out)
+}
+
 /// The quote less [`SLIPPAGE_BPS`]: what the minimum-price rule is checked
 /// against.
 pub fn after_slippage(quote: u64) -> u64 {
@@ -262,11 +282,24 @@ pub fn threshold(min_out: u64, qty: u64, min_px: u64) -> u64 {
     min_out.max(u64::try_from(floor).unwrap_or(u64::MAX))
 }
 
-/// The start ticks of the three tick arrays a swap walks: the one holding
-/// the current tick, then down when mint A is sold and up when B is.
+/// The start ticks of the three tick arrays a swap walks. Selling mint A:
+/// the array holding the current tick and the two below it. Selling mint B:
+/// the array holding the tick one spacing above the current one, and the
+/// two above that, which is one array up when the current tick lies in the
+/// last tick spacing of its array.
+///
+/// That shift is Orca's rule: `shift = aToB ? 0 : tickSpacing` in
+/// `legacy-sdk/whirlpool/src/utils/swap-utils.ts:59-80`, and offsets
+/// `[1, 2, 3]` when `tick_current_index + tick_spacing >= start_base +
+/// ticks_in_array` in `programs/whirlpool/src/util/sparse_swap.rs:204-221`
+/// (commit `044d0828`). The plan's "floor of the current tick" for both
+/// directions leaves a swap at that edge with two arrays instead of three
+/// (`tests/fixtures/orca/README.md`).
 pub fn tick_array_starts(state: &PoolState, a_to_b: bool) -> [i32; 3] {
-    let span = i32::from(state.tick_spacing).max(1) * TICK_ARRAY_SIZE;
-    let start = state.tick.div_euclid(span) * span;
+    let spacing = i32::from(state.tick_spacing).max(1);
+    let span = spacing * TICK_ARRAY_SIZE;
+    let from = if a_to_b { state.tick } else { state.tick.saturating_add(spacing) };
+    let start = from.div_euclid(span) * span;
     let step = if a_to_b { -span } else { span };
     [
         start,
@@ -307,26 +340,36 @@ pub fn usable_tick_arrays(candidates: [Pubkey; 3], exists: [bool; 3]) -> Result<
     Ok(arrays)
 }
 
-/// The tick arrays for a swap of `pool` in its current state, checked
-/// against the chain.
-pub async fn live_tick_arrays(
-    rpc: &Rpc,
-    pool: &Pubkey,
-    state: &PoolState,
-    a_to_b: bool,
-) -> Result<[Pubkey; 3]> {
-    let candidates = tick_array_starts(state, a_to_b).map(|start| tick_array(pool, start));
-    let found = rpc.multiple_accounts(&candidates).await?;
+/// The tick arrays of a swap: the three addresses to name, and the ticks of
+/// those that exist, in the order the swap walks them.
+#[derive(Clone, Debug)]
+pub struct SwapArrays {
+    pub keys: [Pubkey; 3],
+    pub ticks: Vec<TickArray>,
+}
+
+/// [`SwapArrays`] from the three candidate accounts as the chain holds them
+/// (`None`: no such account). The program walks the candidates in order and
+/// stops at the first that is missing, so only that prefix is kept.
+pub fn swap_arrays(pool: &Pubkey, state: &PoolState, a_to_b: bool, found: &[Option<Vec<u8>>]) -> Result<SwapArrays> {
     if found.len() != 3 {
-        bail!(
-            "getMultipleAccounts answered {} accounts for 3",
-            found.len()
-        );
+        bail!("{} tick array accounts for 3 addresses", found.len());
     }
-    usable_tick_arrays(
-        candidates,
-        core::array::from_fn(|index| found[index].is_some()),
-    )
+    let candidates = tick_array_starts(state, a_to_b).map(|start| tick_array(pool, start));
+    let keys = usable_tick_arrays(candidates, core::array::from_fn(|index| found[index].is_some()))?;
+    let ticks = found
+        .iter()
+        .map_while(|account| account.as_deref())
+        .map(|data| TickArray::decode(data, pool, state.tick_spacing))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(SwapArrays { keys, ticks })
+}
+
+/// The tick arrays for a swap of `pool` in its current state, read from the
+/// chain.
+pub async fn live_tick_arrays(rpc: &Rpc, pool: &Pubkey, state: &PoolState, a_to_b: bool) -> Result<SwapArrays> {
+    let candidates = tick_array_starts(state, a_to_b).map(|start| tick_array(pool, start));
+    swap_arrays(pool, state, a_to_b, &rpc.multiple_accounts(&candidates).await?)
 }
 
 fn r(pubkey: Pubkey) -> AccountMeta {
@@ -470,15 +513,59 @@ pub fn recent_signatures(listed: &Value, now: i64) -> Vec<String> {
         .collect()
 }
 
+/// True when an RPC error is the endpoint's rate limit (HTTP or JSON-RPC
+/// 429), which passes on its own, and not a wrong answer.
+pub fn rate_limited(error: &anyhow::Error) -> bool {
+    let text = format!("{error:#}");
+    text.contains("\"code\":429") || text.contains("429 Too Many Requests") || text.contains("Too many requests")
+}
+
+/// How long the last good measurement stands in while the RPC is rate
+/// limiting: a 429 passes on its own, and failing closed on every tick
+/// would stop every mandate for as long as it lasts.
+pub const STALE_ON_LIMIT_S: i64 = 60;
+
+/// True when a measurement that failed with `error` may be replaced by the
+/// one made at `measured_at`: only for a rate limit, and only for
+/// [`STALE_ON_LIMIT_S`] seconds. Any other failure, or an older
+/// measurement, fails closed.
+pub fn usable_after(error: &anyhow::Error, measured_at: i64, now: i64) -> bool {
+    rate_limited(error) && (0..=STALE_ON_LIMIT_S).contains(&(now - measured_at))
+}
+
+/// Why a measurement failed, in the words the seller's `wait` row and
+/// `/status` show.
+pub fn failure_note(error: &anyhow::Error) -> &'static str {
+    if rate_limited(error) {
+        "the RPC is rate limiting the agent (HTTP 429)"
+    } else {
+        "the token's market could not be read"
+    }
+}
+
+/// A cache for [`net_buy_qty`]: what each transaction it has read did, by
+/// signature.
+pub fn flow_memory() -> Cache<String, i128> {
+    Cache::new(FLOW_MEMORY)
+}
+
 /// Buys less sells of `mint` in `pool` over the last [`FLOW_WINDOW_S`]
 /// seconds, in token atoms; zero when sells were larger. Read from the
 /// chain: the pool's recent transactions and what each did to its vaults.
+///
+/// Each transaction is fetched once: its flow is kept in `seen` by
+/// signature, so a quiet pool costs one call a measurement and a busy one
+/// only its new transactions. Every fetch waits [`FLOW_PACE`] first. An error
+/// (a 429 among them: see [`rate_limited`]) fails the whole measurement,
+/// because leaving a sale out would overstate the buying; what was read
+/// before it stays in `seen`, so the next attempt has less to fetch.
 pub async fn net_buy_qty(
     rpc: &Rpc,
     pool: &Pubkey,
     state: &PoolState,
     mint: &Pubkey,
     now: i64,
+    seen: &Cache<String, i128>,
 ) -> Result<u64> {
     let (vault_token, vault_usdc) = if state.sells_a(mint)? {
         (b58(&state.vault_a), b58(&state.vault_b))
@@ -486,23 +573,30 @@ pub async fn net_buy_qty(
         (b58(&state.vault_b), b58(&state.vault_a))
     };
     let listed = rpc
-        .call(
-            "getSignaturesForAddress",
-            json!([b58(pool), {"limit": FLOW_SIGNATURES, "commitment": "confirmed"}]),
-        )
+        .call("getSignaturesForAddress", json!([b58(pool), {"limit": FLOW_SIGNATURES, "commitment": "confirmed"}]))
         .await?;
-    let mut net: i128 = 0;
+    let mut net = 0i128;
     for signature in recent_signatures(&listed, now) {
+        if let Some(known) = seen.get(&signature) {
+            net += known;
+            continue;
+        }
+        // Before every fetch, the first too: measurements of two pools one
+        // after the other keep the pace between them.
+        tokio::time::sleep(FLOW_PACE).await;
         let transaction = rpc
             .call(
                 "getTransaction",
                 json!([signature, {"encoding": "json", "commitment": "confirmed", "maxSupportedTransactionVersion": 0}]),
             )
             .await?;
-        if transaction.is_null() || !transaction["meta"]["err"].is_null() {
-            continue;
+        if transaction.is_null() {
+            // Listed but not yet readable: asked again next time.
+            bail!("a recent pool transaction is not readable yet");
         }
-        net += flow(&transaction, &vault_token, &vault_usdc);
+        let moved = if transaction["meta"]["err"].is_null() { flow(&transaction, &vault_token, &vault_usdc) } else { 0 };
+        seen.insert(signature, moved);
+        net += moved;
     }
     Ok(u64::try_from(net.max(0)).unwrap_or(u64::MAX))
 }
@@ -850,6 +944,8 @@ mod tests {
         let up = tick_array_starts(&state, false);
         let down = tick_array_starts(&state, true);
         let span = i32::from(state.tick_spacing) * TICK_ARRAY_SIZE;
+        // The captured tick is in the middle of its array: both directions
+        // start there.
         assert_eq!(down, [up[0], up[0] - span, up[0] - 2 * span]);
         assert_eq!(up, [up[0], up[0] + span, up[0] + 2 * span]);
         // The start is floored, also below zero: the captured tick is negative.
@@ -892,6 +988,228 @@ mod tests {
             3
         )
         .is_err());
+    }
+
+    /// Orca's SDK, transcribed: `getTickArrayPublicKeysWithStartTickIndex`
+    /// with `TickUtil.getStartTickIndex(tick + shift, spacing, offset)`
+    /// (`legacy-sdk/whirlpool/src/utils/swap-utils.ts:59-80`).
+    fn orca_sdk_starts(tick: i32, spacing: i32, a_to_b: bool) -> [i32; 3] {
+        let shift = if a_to_b { 0 } else { spacing };
+        let span = spacing * TICK_ARRAY_SIZE;
+        core::array::from_fn(|index| {
+            let offset = if a_to_b { -(index as i32) } else { index as i32 };
+            (tick + shift).div_euclid(span) * span + offset * span
+        })
+    }
+
+    /// Orca's program, transcribed: `get_start_tick_indexes`
+    /// (`programs/whirlpool/src/util/sparse_swap.rs:204-221`).
+    fn orca_program_starts(tick: i32, spacing: i32, a_to_b: bool) -> [i32; 3] {
+        let span = spacing * TICK_ARRAY_SIZE;
+        let base = tick.div_euclid(span) * span;
+        let offsets = if a_to_b {
+            [0, -1, -2]
+        } else if tick + spacing >= base + span {
+            [1, 2, 3]
+        } else {
+            [0, 1, 2]
+        };
+        offsets.map(|offset| base + offset * span)
+    }
+
+    #[test]
+    fn selling_mint_b_at_a_tick_array_edge_starts_one_array_up_as_orca_does() {
+        let (_, data) = captured();
+        let state = decode(&data).unwrap();
+        let at = |tick: i32, a_to_b: bool| tick_array_starts(&PoolState { tick, ..state }, a_to_b);
+        // The array at -118,272 ends at -112,641; its last spacing begins at -112,704.
+        assert_eq!(at(-112_705, false), [-118_272, -112_640, -107_008]);
+        assert_eq!(at(-112_704, false), [-112_640, -107_008, -101_376]);
+        assert_eq!(at(-112_650, false), [-112_640, -107_008, -101_376]);
+        assert_eq!(at(-112_641, false), [-112_640, -107_008, -101_376]);
+        assert_eq!(at(-112_640, false), [-112_640, -107_008, -101_376]);
+        // Selling mint A never shifts.
+        assert_eq!(at(-112_641, true), [-118_272, -123_904, -129_536]);
+        assert_eq!(at(-112_640, true), [-112_640, -118_272, -123_904]);
+        // The two edge cases the dumped program was run on (walk.json).
+        let recorded: Value = serde_json::from_str(
+            &std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/orca/walk.json")).unwrap(),
+        )
+        .unwrap();
+        let starts = |value: &Value| -> Vec<i32> { value.as_array().unwrap().iter().map(|n| n.as_i64().unwrap() as i32).collect() };
+        let edge = &recorded["edge"];
+        assert_eq!(at(edge["tick"].as_i64().unwrap() as i32, false).to_vec(), starts(&edge["orca_tick_arrays"]));
+        let before = edge["one_tick_before_the_edge"]["tick"].as_i64().unwrap() as i32;
+        assert_eq!(at(before, false).to_vec(), starts(&edge["unshifted_tick_arrays"]));
+
+        // Every tick around every kind of border, both spacings in use on
+        // devnet and two others, against both of Orca's own formulations.
+        for spacing in [1u16, 8, 64, 128] {
+            let span = i32::from(spacing) * TICK_ARRAY_SIZE;
+            for border in [-3 * span, -span, 0, span, 2 * span] {
+                for tick in border - 2 * i32::from(spacing) - 1..=border + i32::from(spacing) + 1 {
+                    let pool = PoolState { tick, tick_spacing: spacing, ..state };
+                    for a_to_b in [true, false] {
+                        let ours = tick_array_starts(&pool, a_to_b);
+                        assert_eq!(ours, orca_sdk_starts(tick, i32::from(spacing), a_to_b), "tick {tick} spacing {spacing}");
+                        assert_eq!(ours, orca_program_starts(tick, i32::from(spacing), a_to_b), "tick {tick} spacing {spacing}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_swap_arrays_are_the_existing_prefix_of_the_candidates() {
+        let (pool, data) = captured();
+        let state = decode(&data).unwrap();
+        let read = |start: i32| {
+            let name = b58(&tick_array(&pool, start));
+            std::fs::read(format!("{FIXTURES}/accounts/{name}.bin")).ok()
+        };
+        let found: Vec<Option<Vec<u8>>> = tick_array_starts(&state, true).iter().map(|start| read(*start)).collect();
+        assert!(found.iter().all(Option::is_some));
+        let all = swap_arrays(&pool, &state, true, &found).unwrap();
+        assert_eq!(all.keys, tick_array_starts(&state, true).map(|start| tick_array(&pool, start)));
+        assert_eq!(all.ticks.iter().map(|array| array.start).collect::<Vec<_>>(), tick_array_starts(&state, true));
+        // The second missing: its address repeats the first, and the walk
+        // has one array, whatever the third holds.
+        let gap = vec![found[0].clone(), None, found[2].clone()];
+        let one = swap_arrays(&pool, &state, true, &gap).unwrap();
+        assert_eq!(one.keys, [all.keys[0], all.keys[0], all.keys[2]]);
+        assert_eq!(one.ticks.len(), 1);
+        // No first array, a short answer, or an account that is not a tick array of this pool.
+        assert!(swap_arrays(&pool, &state, true, &[None, found[1].clone(), found[2].clone()]).is_err());
+        assert!(swap_arrays(&pool, &state, true, &found[..2]).is_err());
+        assert!(swap_arrays(&pool, &state, true, &[Some(vec![0; 9_988]), None, None]).is_err());
+        assert!(swap_arrays(&[9; 32], &state, true, &found).is_err());
+    }
+
+    #[test]
+    fn a_slice_is_quoted_by_walking_the_ticks_not_by_the_estimate() {
+        let (pool, data) = captured();
+        let state = decode(&data).unwrap();
+        let found: Vec<Option<Vec<u8>>> = tick_array_starts(&state, true)
+            .iter()
+            .map(|start| std::fs::read(format!("{FIXTURES}/accounts/{}.bin", b58(&tick_array(&pool, *start)))).ok())
+            .collect();
+        let arrays = swap_arrays(&pool, &state, true, &found).unwrap();
+        let estimate = measure(&state, &state.mint_a, &state.mint_b).unwrap().pool;
+        const SAMO: u64 = 1_000_000_000;
+        // Inside the current tick the two agree to the atom.
+        assert_eq!(quote_walked(&state, &arrays, &state.mint_a, 50 * SAMO).unwrap(), 500_903);
+        assert_eq!(quote(&estimate, 50 * SAMO).unwrap(), 500_903);
+        // Across the tick where most of the liquidity ends, the program paid
+        // 170,880,942,096 (walk.json); the estimate says 3% more.
+        let walked = quote_walked(&state, &arrays, &state.mint_a, 20_000_000 * SAMO).unwrap();
+        assert_eq!(walked, 170_880_942_096);
+        assert!(quote(&estimate, 20_000_000 * SAMO).unwrap() > walked + walked * 3 / 100);
+        // A slice the three arrays cannot cover has no quote, and a token
+        // the pool does not hold has none either.
+        assert!(quote_walked(&state, &arrays, &state.mint_a, 60_000_000 * SAMO).is_err());
+        assert!(quote_walked(&state, &arrays, &[9; 32], SAMO).is_err());
+    }
+
+    #[test]
+    fn a_rate_limit_keeps_the_last_measurement_for_a_minute_and_nothing_else_does() {
+        let limited = anyhow::Error::msg(r#"getTransaction: {"code":429,"message":"Too many requests"}"#);
+        let broken = anyhow!("not a Whirlpool account (165 bytes)");
+        let measured_at = 1_000;
+        assert!(usable_after(&limited, measured_at, measured_at));
+        assert!(usable_after(&limited, measured_at, measured_at + STALE_ON_LIMIT_S));
+        assert!(!usable_after(&limited, measured_at, measured_at + STALE_ON_LIMIT_S + 1));
+        // Never for another failure, however fresh, nor for a clock that ran back.
+        assert!(!usable_after(&broken, measured_at, measured_at + 1));
+        assert!(!usable_after(&limited, measured_at, measured_at - 1));
+        assert_eq!(failure_note(&limited), "the RPC is rate limiting the agent (HTTP 429)");
+        assert_eq!(failure_note(&broken), "the token's market could not be read");
+    }
+
+    #[test]
+    fn a_rate_limit_is_told_from_other_failures() {
+        let limited = anyhow::Error::msg(r#"getTransaction: {"code":429,"message":"Too many requests for a specific RPC call"}"#);
+        assert!(rate_limited(&limited));
+        assert!(rate_limited(&limited.context("measuring the pool")));
+        assert!(rate_limited(&anyhow!("getSignaturesForAddress: invalid response: 429 Too Many Requests")));
+        assert!(!rate_limited(&anyhow::Error::msg(r#"getTransaction: {"code":-32602,"message":"Invalid param"}"#)));
+        assert!(!rate_limited(&anyhow!("not a Whirlpool account (165 bytes)")));
+    }
+
+    /// A JSON-RPC endpoint with three recent pool transactions: two buys of
+    /// 300 and a sale of 100. It counts `getTransaction` calls and answers
+    /// 429 to the third while `limit` is set.
+    async fn pool_rpc(
+        limit: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        vaults: (String, String),
+    ) -> (Rpc, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use axum::{routing::post, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        let now = feed_kit::now_s() as i64;
+        let mock = Router::new().route(
+            "/",
+            post(move |Json(body): Json<Value>| {
+                let (counted, limit, vaults) = (counted.clone(), limit.clone(), vaults.clone());
+                async move {
+                    let answer = |result: Value| Json(json!({"jsonrpc": "2.0", "id": body["id"], "result": result}));
+                    match body["method"].as_str() {
+                        Some("getSignaturesForAddress") => answer(json!([
+                            {"signature": "buy-1", "err": null, "blockTime": now - 5},
+                            {"signature": "buy-2", "err": null, "blockTime": now - 20},
+                            {"signature": "sell", "err": null, "blockTime": now - 40},
+                            {"signature": "old", "err": null, "blockTime": now - 4_000},
+                        ])),
+                        Some("getTransaction") => {
+                            counted.fetch_add(1, Ordering::SeqCst);
+                            let signature = body["params"][0].as_str().unwrap_or_default().to_string();
+                            if signature == "sell" && limit.load(Ordering::SeqCst) {
+                                return Json(json!({"jsonrpc": "2.0", "id": body["id"], "error": {"code": 429, "message": "Too many requests for a specific RPC call"}}));
+                            }
+                            let (before, after) = if signature == "sell" { ("700", "800") } else { ("1000", "700") };
+                            let usdc = if signature == "sell" { ("53", "52") } else { ("50", "53") };
+                            answer(transaction(
+                                json!(["payer", vaults.0, vaults.1]),
+                                json!({"writable": [], "readonly": []}),
+                                &[(1, before), (2, usdc.0)],
+                                &[(1, after), (2, usdc.1)],
+                            ))
+                        }
+                        _ => Json(json!({"jsonrpc": "2.0", "id": body["id"], "error": {"code": -32601, "message": "not here"}})),
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+        (Rpc::new(&url).unwrap(), calls)
+    }
+
+    #[tokio::test]
+    async fn each_pool_transaction_is_fetched_once_paced_and_a_rate_limit_fails_closed() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let limit = std::sync::Arc::new(AtomicBool::new(true));
+        let (_, data) = captured();
+        let state = decode(&data).unwrap();
+        let (rpc, calls) = pool_rpc(limit.clone(), (b58(&state.vault_a), b58(&state.vault_b))).await;
+        let (seen, now) = (flow_memory(), feed_kit::now_s() as i64);
+        let started = std::time::Instant::now();
+        let refused = net_buy_qty(&rpc, &[1; 32], &state, &state.mint_a, now, &seen).await.unwrap_err();
+        assert!(rate_limited(&refused), "{refused:#}");
+        // Three fetches, each half a second after the call before it.
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert!(started.elapsed() >= 3 * FLOW_PACE, "{:?}", started.elapsed());
+        // The two that were read are remembered: the next attempt asks only
+        // for the one that was refused, and nothing at all after that.
+        limit.store(false, Ordering::SeqCst);
+        assert_eq!(net_buy_qty(&rpc, &[1; 32], &state, &state.mint_a, now, &seen).await.unwrap(), 500);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        assert_eq!(net_buy_qty(&rpc, &[1; 32], &state, &state.mint_a, now, &seen).await.unwrap(), 500);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        // The transaction older than the window was never asked for.
+        assert_eq!(seen.get(&"old".to_string()), None);
+        assert_eq!(seen.get(&"sell".to_string()), Some(-100));
     }
 
     #[test]

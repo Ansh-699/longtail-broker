@@ -160,12 +160,15 @@ async fn the_devnet_pools_are_whirlpools_the_agent_can_measure_and_route() {
                 .is_none(),
             "the oracle exists now"
         );
-        let net_buy = orca::net_buy_qty(&rpc, &market.pool, &state, &market.mint, now_s() as i64)
+        let net_buy = orca::net_buy_qty(&rpc, &market.pool, &state, &market.mint, now_s() as i64, &orca::flow_memory())
             .await
             .expect("net buying");
         let qty = measured.pool.r_token / 100_000;
+        // The estimate, and what the walk over the live tick arrays says.
         let quote = orca::quote(&measured.pool, qty).expect("a quote");
-        let least = orca::threshold(orca::after_slippage(quote), qty, 0);
+        let walked = orca::quote_walked(&state, &arrays, &market.mint, qty).expect("a walked quote");
+        assert!(walked.abs_diff(quote) * 1_000 <= quote, "walk {walked} against estimate {quote}");
+        let least = orca::threshold(orca::after_slippage(walked), qty, 0);
         let route = orca::route(
             &market.pool,
             &state,
@@ -173,7 +176,7 @@ async fn the_devnet_pools_are_whirlpools_the_agent_can_measure_and_route() {
             &[11; 32],
             &[21; 32],
             &[22; 32],
-            &arrays,
+            &arrays.keys,
             qty,
             least,
         )
@@ -181,7 +184,7 @@ async fn the_devnet_pools_are_whirlpools_the_agent_can_measure_and_route() {
         assert_eq!(route.accounts.len(), 11);
         println!(
             "{}: tick {}, spacing {}, fee {} millionths; virtual reserves {} token atoms / {} USDC atoms; mid {} per 1e9; \
-             net buying (5 min) {net_buy}; {qty} atoms quote {quote}; tick arrays {}",
+             net buying (5 min) {net_buy}; {qty} atoms: estimate {quote}, walked {walked}; tick arrays {}",
             market.symbol,
             state.tick,
             state.tick_spacing,
@@ -189,7 +192,7 @@ async fn the_devnet_pools_are_whirlpools_the_agent_can_measure_and_route() {
             measured.pool.r_token,
             measured.pool.r_usdc,
             measured.mid_px,
-            arrays.iter().map(|a| b58(a)).collect::<Vec<_>>().join(", "),
+            arrays.keys.iter().map(|a| b58(a)).collect::<Vec<_>>().join(", "),
         );
     }
 }

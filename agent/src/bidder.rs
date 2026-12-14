@@ -1,12 +1,21 @@
 //! The demo buyers and the house buyer: local keys that watch for open
 //! auctions, bid by rule, reveal when the auction is commit-and-reveal, and
-//! claim their refund when they lose. The house then opens its own mandate
-//! for what it won.
+//! claim their refund when they lose. The house bids only on listings of
+//! mandates that name its own seller agent (`HOUSE_AGENT`), and either keeps
+//! what it wins or opens a mandate of its own for it (`HOUSE_RESALE`).
+//!
+//! A step that fails is not sent again every tick: it waits 15 seconds, then
+//! twice as long each time, per listing and kind of step ([`Backoff`]).
 
 use std::{
     collections::{HashMap, HashSet},
+    future::Future,
     io::Read,
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicI64, AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
 };
 
 use anyhow::{anyhow, Result};
@@ -15,14 +24,11 @@ use broker::{
     state::{
         bid_mode, custody_kind, listing_status, mandate_status, Book, Listing, Mandate, REF_MAX_AGE,
     },
-    token::ATA_PROGRAM_ID,
 };
 use feed_kit::{
     now_s,
     rpc::Rpc,
-    solana::{
-        b58, set_compute_unit_limit, sign_transaction, AccountMeta, Instruction, Keypair, Pubkey,
-    },
+    solana::{b58, set_compute_unit_limit, sign_transaction, Instruction, Keypair, Pubkey},
 };
 use ring::{
     aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305},
@@ -32,7 +38,8 @@ use rollup_kit::account::Layout;
 use rusqlite::{params, Connection};
 
 use crate::{
-    chain::{self, ata, read, Chain, SYSTEM_PROGRAM, TOKEN_PROGRAM},
+    backoff::{Backoff, LONGEST},
+    chain::{self, ata, create_ata, read, Chain},
     net, rules,
 };
 
@@ -40,8 +47,30 @@ pub enum Kind {
     /// Bids `discount_bps` under the board's mid price for up to `want`.
     Buyer { discount_bps: u64, want: u64 },
     /// Bids the dump price plus 50 bps while it holds less than
-    /// `inventory_cap`, then has `agent` sell what it won.
-    House { inventory_cap: u64, agent: Pubkey },
+    /// `inventory_cap`, only on listings of mandates whose agent is `agent`.
+    /// With `resale` it then has `agent` sell what it won; without, it
+    /// keeps it.
+    House { inventory_cap: u64, agent: Pubkey, resale: bool },
+}
+
+/// Whether the house bids on a listing of a mandate owned by `owner` and
+/// run by `mandate_agent`: never on its own resale, and only where the
+/// seller is the hosted agent it is paired with. Anyone can list through an
+/// agent of their own; the house's dollars are not for those.
+pub fn house_bids_on(owner: &Pubkey, mandate_agent: &Pubkey, house: &Pubkey, house_agent: &Pubkey) -> bool {
+    owner != house && mandate_agent == house_agent
+}
+
+/// How often a reveal that failed is tried again: its window is short.
+const REVEAL_RETRY: i64 = 5;
+
+/// What the loop last did, for `/status`.
+#[derive(Default)]
+pub struct BidderStatus {
+    /// Unix time the last tick finished; 0 before the first.
+    pub last_tick_at: AtomicI64,
+    /// Bids placed and not finished.
+    pub bids_open: AtomicU64,
 }
 
 #[derive(Clone, Copy)]
@@ -64,6 +93,12 @@ pub struct Bidder {
     openings: Mutex<Connection>,
     cipher: LessSafeKey,
     placed: Mutex<HashMap<Pubkey, Placed>>,
+    /// Listings the house does not bid on, so their mandate is read once.
+    ignored: Mutex<HashSet<Pubkey>>,
+    backoff: Backoff,
+    /// Time between two looks at the listings (`BROKER_BIDDER_TICK_SECS`).
+    pub tick: Duration,
+    pub status: Arc<BidderStatus>,
 }
 
 fn bid_nonce(hash: &Pubkey) -> Nonce {
@@ -76,23 +111,6 @@ fn random_salt() -> Result<[u8; 32]> {
     Ok(salt)
 }
 
-/// The Associated Token program's `CreateIdempotent` for the wallet's own
-/// account: the winner's token account must exist when `settle` runs.
-fn create_token_account(wallet: &Pubkey, mint: &Pubkey) -> Instruction {
-    let meta = |pubkey, is_signer, is_writable| AccountMeta { pubkey, is_signer, is_writable };
-    Instruction {
-        program_id: ATA_PROGRAM_ID.to_bytes(),
-        accounts: vec![
-            meta(*wallet, true, true),
-            meta(ata(wallet, mint), false, true),
-            meta(*wallet, false, false),
-            meta(*mint, false, false),
-            meta(SYSTEM_PROGRAM, false, false),
-            meta(TOKEN_PROGRAM, false, false),
-        ],
-        data: vec![1],
-    }
-}
 
 impl Bidder {
     pub fn new(
@@ -134,7 +152,31 @@ impl Bidder {
             key,
             kind,
             placed: Mutex::new(HashMap::new()),
+            ignored: Mutex::new(HashSet::new()),
+            backoff: Backoff::new(),
+            tick: Duration::from_secs(5),
+            status: Arc::new(BidderStatus::default()),
         })
+    }
+
+    /// Runs `step` for `listing` unless the same kind of step failed there
+    /// and its wait is not over; a failure makes the next wait longer, up
+    /// to `longest` seconds.
+    async fn guarded(&self, listing: &Pubkey, kind: &'static str, now: i64, longest: i64, step: impl Future<Output = Result<()>>) -> Result<()> {
+        let subject = b58(listing);
+        if !self.backoff.ready(&subject, kind, now) {
+            return Ok(());
+        }
+        match step.await {
+            Ok(()) => {
+                self.backoff.succeeded(&subject, kind);
+                Ok(())
+            }
+            Err(error) => {
+                let wait = self.backoff.failed_within(&subject, kind, now, longest);
+                Err(error.context(format!("{kind} failed; next try in {wait} s")))
+            }
+        }
     }
 
     // Each commitment contains 256 random salt bits. Its first 96 bits give
@@ -277,7 +319,7 @@ impl Bidder {
             if let Err(error) = self.tick().await {
                 tracing::warn!("bidder {}: {error:#}", b58(&self.key.pubkey()));
             }
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            tokio::time::sleep(self.tick).await;
         }
     }
 
@@ -351,6 +393,7 @@ impl Bidder {
                 }
             }
         }
+        let seen: Vec<Pubkey> = listings.iter().map(|(key, _)| *key).collect();
         for (key, data) in listings {
             let l = read::<Listing>(&data)?;
             if !new_bids && self.placed(&key).is_none() {
@@ -360,10 +403,16 @@ impl Bidder {
                 tracing::debug!("listing {}: {error:#}", b58(&key));
             }
         }
-        self.placed
-            .lock()
-            .expect("bids lock")
-            .retain(|_, p| !p.finished);
+        let open = {
+            let mut placed = self.placed.lock().expect("bids lock");
+            placed.retain(|_, p| !p.finished);
+            placed.len() as u64
+        };
+        // Listings that are gone need no backoff and no memory.
+        let seen: HashSet<String> = seen.iter().map(|key| b58(key)).collect();
+        self.backoff.retain(|subject| seen.contains(subject));
+        self.status.bids_open.store(open, Ordering::Relaxed);
+        self.status.last_tick_at.store(now_s() as i64, Ordering::Relaxed);
         Ok(())
     }
 
@@ -376,8 +425,31 @@ impl Bidder {
         let private = l.custody == custody_kind::EPHEMERAL;
         match (l.status, self.placed(key)) {
             (listing_status::OPEN, None) if now < l.deadline => {
+                if self.ignored.lock().expect("ignored").contains(key) {
+                    return Ok(());
+                }
+                // A book the seller has not opened yet takes no bid. Where it
+                // can be read that is one look a tick and not a failure, so
+                // the bid goes in as soon as the auction opens. (A sealed
+                // book cannot be read: there the refused bid backs off.)
+                if !private {
+                    let opened = match self.rollup.account(&c.book(key)).await? {
+                        Some(data) => read::<Book>(&data)?.opened_at != 0,
+                        None => false,
+                    };
+                    if !opened {
+                        return Ok(());
+                    }
+                }
+                self.guarded(key, "bid", now, LONGEST, async {
                 let mandate = self.l1.account(&l.mandate).await?.ok_or_else(|| anyhow!("no mandate"))?;
                 let m: Mandate = read(&mandate)?;
+                if let Kind::House { agent, .. } = &self.kind {
+                    if !house_bids_on(&m.owner, &m.agent, &me, agent) {
+                        self.ignored.lock().expect("ignored").insert(*key);
+                        return Ok(());
+                    }
+                }
                 let board = chain::ref_board(&self.rollup, c).await?.1.ok_or_else(|| anyhow!("no reference board"))?;
                 let (_, slot) = chain::ref_slot(&board, &m.mint).ok_or_else(|| anyhow!("no reference for the token"))?;
                 if !slot.slot.is_fresh(now, REF_MAX_AGE) {
@@ -390,16 +462,13 @@ impl Bidder {
                 let bid = match &self.kind {
                     Kind::Buyer { discount_bps, want } => rules::buyer_bid(slot.slot.value.max(0) as u64, *discount_bps, *want, l.block_qty, l.min_px, usdc),
                     Kind::House { inventory_cap, .. } => {
-                        if m.owner == me {
-                            return Ok(());
-                        }
                         let held = self.inventory(&m.mint).await?;
                         rules::house_bid(l.block_qty, l.min_px, &pool, inventory_cap.saturating_sub(held), usdc)
                     }
                 };
                 let Some(bid) = bid else { return Ok(()) };
                 if self.l1.account(&ata(&me, &m.mint)).await?.is_none() {
-                    self.submit(&self.l1, create_token_account(&me, &m.mint)).await?;
+                    self.submit(&self.l1, create_ata(&me, &me, &m.mint)).await?;
                 }
                 let sealed = l.mode == bid_mode::COMMIT_REVEAL;
                 let salt = if sealed { random_salt()? } else { [0; 32] };
@@ -428,9 +497,13 @@ impl Bidder {
                 } else {
                     c.place_bid(&me, key, bid.px, bid.qty)
                 };
-                // Refused with AuctionClosed until the agent has opened it: tried again next tick.
+                // Refused in simulation with AuctionClosed until the agent has
+                // opened it, at no cost: tried again after the wait.
                 self.submit(&self.rollup, instruction).await?;
                 self.remember(*key, placed);
+                Ok(())
+                })
+                .await?;
             }
             (listing_status::OPEN, Some(p)) if p.sealed && !p.revealed && now >= l.deadline && now < l.reveal_until => {
                 if matches!(self.kind, Kind::House { .. }) {
@@ -439,17 +512,21 @@ impl Bidder {
                         params![me, key],
                     )?;
                 }
-                self.submit(&self.rollup, c.reveal_bid(key, &me, p.px, p.qty, &p.salt))
-                    .await?;
-                self.remember(
-                    *key,
-                    Placed {
-                        revealed: true,
-                        ..p
-                    },
-                );
+                // A bid that is not revealed in its window cannot win.
+                self.guarded(key, "reveal", now, REVEAL_RETRY, async {
+                    self.submit(&self.rollup, c.reveal_bid(key, &me, p.px, p.qty, &p.salt)).await?;
+                    Ok(())
+                })
+                .await?;
+                if self.backoff.ready(&b58(key), "reveal", now) {
+                    self.remember(*key, Placed { revealed: true, ..p });
+                }
             }
             (status, Some(p)) if status != listing_status::OPEN && !p.finished => {
+                if !self.backoff.ready(&b58(key), "finish", now) {
+                    return Ok(());
+                }
+                let finish = async {
                 if l.winner != me {
                     // Anyone may have sent the refund already (the seller does
                     // before it closes a book it can read). Where the book is
@@ -464,6 +541,9 @@ impl Bidder {
                         let refund = if private { c.claim_refund_private(key, &me, &chain::book_nonce(&self.rollup, c, key).await?, &l.custody_nonce) } else { c.claim_refund(key, &me) };
                         self.submit(&self.rollup, refund).await?;
                     }
+                } else if let (Kind::House { resale: false, .. }, listing_status::SETTLED) = (&self.kind, status) {
+                    // The house keeps what it won: the tokens are in its wallet.
+                    self.done(key)?;
                 } else if let (Kind::House { agent, .. }, listing_status::SETTLED) = (&self.kind, status) {
                     // Retrying after a lost RPC response targets the same
                     // mandate, even if the first attempt already landed.
@@ -494,12 +574,89 @@ impl Bidder {
                     self.done(key)?;
                 } else if status != listing_status::SETTLED {
                     // The winner waits for `settle`, which anyone may send.
-                    return Ok(());
+                    return Ok(false);
                 }
-                self.remember(*key, Placed { finished: true, ..p });
+                Ok(true)
+                };
+                match finish.await {
+                    Ok(true) => {
+                        self.backoff.succeeded(&b58(key), "finish");
+                        self.remember(*key, Placed { finished: true, ..p });
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        let wait = self.backoff.failed(&b58(key), "finish", now);
+                        return Err(error.context(format!("finishing failed; next try in {wait} s")));
+                    }
+                }
             }
             _ => {}
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_step_that_failed_on_a_listing_waits_before_it_is_tried_again() {
+        let rpc = Arc::new(Rpc::new("http://127.0.0.1:9").unwrap());
+        let chain = Chain {
+            program: [7; 32],
+            validator: None,
+            usdc_mint: [6; 32],
+        };
+        let kind = Kind::Buyer { discount_bps: 100, want: 1 };
+        let bidder = Bidder::new(chain, rpc.clone(), rpc, Keypair::from_seed(&[1; 32]), kind, ":memory:").unwrap();
+        assert_eq!(bidder.tick, Duration::from_secs(5));
+        let runs = AtomicU64::new(0);
+        let refused = || async {
+            runs.fetch_add(1, Ordering::SeqCst);
+            Err(anyhow!("refused in simulation"))
+        };
+        let lands = || async {
+            runs.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        };
+        let (listing, other) = ([9; 32], [8; 32]);
+        let ran = || runs.load(Ordering::SeqCst);
+
+        let failed = bidder.guarded(&listing, "bid", 1_000, LONGEST, refused()).await.unwrap_err();
+        assert!(format!("{failed:#}").contains("next try in 15 s"), "{failed:#}");
+        // Every tick until then: not sent.
+        for now in [1_001, 1_005, 1_014] {
+            assert!(bidder.guarded(&listing, "bid", now, LONGEST, refused()).await.is_ok());
+        }
+        assert_eq!(ran(), 1);
+        // Tried again at 15 s; refused again, the wait doubles.
+        assert!(bidder.guarded(&listing, "bid", 1_015, LONGEST, refused()).await.is_err());
+        assert!(bidder.guarded(&listing, "bid", 1_044, LONGEST, refused()).await.is_ok());
+        assert_eq!(ran(), 2);
+        // Another listing, and another kind of step on this one, are not held back.
+        assert!(bidder.guarded(&other, "bid", 1_016, LONGEST, lands()).await.is_ok());
+        assert!(bidder.guarded(&listing, "finish", 1_016, LONGEST, lands()).await.is_ok());
+        assert_eq!(ran(), 4);
+        // Once it lands the next failure starts from 15 s again.
+        assert!(bidder.guarded(&listing, "bid", 1_045, LONGEST, lands()).await.is_ok());
+        let failed = bidder.guarded(&listing, "bid", 1_046, LONGEST, refused()).await.unwrap_err();
+        assert!(format!("{failed:#}").contains("next try in 15 s"));
+        // A reveal has a short window: it is tried again every 5 seconds, never later.
+        for (now, runs_after) in [(2_000, 7), (2_004, 7), (2_005, 8), (2_009, 8), (2_010, 9)] {
+            let _ = bidder.guarded(&listing, "reveal", now, REVEAL_RETRY, refused()).await;
+            assert_eq!(ran(), runs_after, "at {now}");
+        }
+    }
+
+    #[test]
+    fn the_house_bids_only_on_listings_of_the_agent_it_is_paired_with() {
+        let (house, hosted_agent, owner, stranger_agent) = ([1; 32], [2; 32], [3; 32], [4; 32]);
+        assert!(house_bids_on(&owner, &hosted_agent, &house, &hosted_agent));
+        // Another agent's listing: anyone can make one, and the house leaves it alone.
+        assert!(!house_bids_on(&owner, &stranger_agent, &house, &hosted_agent));
+        // Its own resale, even through the hosted agent.
+        assert!(!house_bids_on(&house, &hosted_agent, &house, &hosted_agent));
+        assert!(!house_bids_on(&house, &stranger_agent, &house, &hosted_agent));
     }
 }

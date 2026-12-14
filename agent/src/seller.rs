@@ -107,11 +107,46 @@ pub enum Action {
     Done(Done),
 }
 
+impl Action {
+    /// The step's name: the `kind` of its log row, and what a failure of
+    /// it backs off under.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Action::List { .. } => "list",
+            Action::Delegate => "delegate",
+            Action::Open => "open",
+            Action::Clear => "clear",
+            Action::Settle => "settle",
+            Action::Withdraw => "withdraw",
+            Action::CloseBook => "close_book",
+            Action::Slice { .. } => "slice",
+            Action::Wait(_) => "wait",
+            Action::Done(_) => "done",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "why", rename_all = "snake_case")]
 pub enum Wait {
     /// No fresh measurement of the pools.
     NoMarketData,
+    /// The token has no market in the agent's configuration: it is never
+    /// measured, listed or sliced.
+    NoMarket,
+    /// The mandate's quantity at its floor price is worth `usdc` USDC
+    /// atoms, under the hosted agent's `minimum`.
+    BelowMinimumSize { usdc: u64, minimum: u64 },
+    /// The agent has `live` listings out, its limit.
+    ListingCap { live: u64, cap: u64 },
+    /// The agent made `made` listings since 00:00 UTC, its limit for a day.
+    DailyListingCap { made: u64, cap: u64 },
+    /// The agent's SOL is at its reserve, which pays only for winding down
+    /// what is already listed.
+    SolReserve { lamports: u64, reserve: u64 },
+    /// A bidder's refund could not be paid, so the book cannot be closed
+    /// yet; `unpaid` locks are left in it.
+    RefundUnpaid { unpaid: u64 },
     /// Bids (or reveals) are being taken until this time.
     AuctionRunning { until: i64 },
     /// The commit that hands the listing back has `retry_in` seconds before
@@ -125,6 +160,22 @@ impl Wait {
     pub fn describe(&self) -> String {
         match self {
             Wait::NoMarketData => "there is no fresh measurement of the token's pools".into(),
+            Wait::NoMarket => "no market is configured for this token".into(),
+            Wait::BelowMinimumSize { usdc, minimum } => format!(
+                "the mandate is below the hosted agent's minimum size: {usdc} USDC atoms at its floor price, under {minimum}"
+            ),
+            Wait::ListingCap { live, cap } => {
+                format!("the agent has {live} listings out, its limit of {cap}; this mandate waits for a place")
+            }
+            Wait::DailyListingCap { made, cap } => {
+                format!("the agent made {made} listings today, its limit of {cap}; it lists again after 00:00 UTC")
+            }
+            Wait::SolReserve { lamports, reserve } => format!(
+                "the agent holds {lamports} lamports, at or under its reserve of {reserve}, which pays only for winding down what is already listed"
+            ),
+            Wait::RefundUnpaid { unpaid } => format!(
+                "{unpaid} bidder's refund could not be paid (no USDC account to pay it into), so the book stays open until it can"
+            ),
             Wait::AuctionRunning { until } => format!("the auction takes bids and reveals until unix time {until}"),
             Wait::CommitPending { retry_in } => {
                 format!("the commit that returns the listing to mainnet may be sent again in {retry_in} seconds")
@@ -606,6 +657,14 @@ mod tests {
         for quiet in [Wait::NoMarketData, Wait::NoSlice(Skip::NoBuyFlow), Wait::NoSlice(Skip::NothingLeft), Wait::NoSlice(Skip::Expired), Wait::NoSlice(Skip::NotWorking)] {
             assert!(!quiet.describe().is_empty());
         }
+        // What the hosted agent's limits say, in the words the plan fixed.
+        assert_eq!(Wait::NoMarket.describe(), "no market is configured for this token");
+        let small = Wait::BelowMinimumSize { usdc: 47_500, minimum: 50_000 }.describe();
+        assert!(small.contains("below the hosted agent's minimum size") && small.contains("47500") && small.contains("50000"), "{small}");
+        assert!(Wait::ListingCap { live: 6, cap: 6 }.describe().contains("6 listings out"));
+        assert!(Wait::DailyListingCap { made: 20, cap: 20 }.describe().contains("after 00:00 UTC"));
+        assert!(Wait::SolReserve { lamports: 1, reserve: 2 }.describe().contains("only for winding down"));
+        assert!(Wait::RefundUnpaid { unpaid: 1 }.describe().contains("the book stays open"));
     }
 
     #[test]

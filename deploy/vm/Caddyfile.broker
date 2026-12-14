@@ -1,0 +1,15 @@
+# Goes inside the existing `api.ansht.in { ... }` site block of the VM's
+# Caddyfile. Nothing else in the Caddyfile changes: no new site, no global
+# option, no other route of that block. install.sh does not touch Caddy.
+#
+# handle_path strips the prefix, so
+# https://api.ansht.in/broker/status reaches the seller's /status and
+# https://api.ansht.in/broker/house/status the buyer service's /status.
+# The longer prefix is the house's: keep it first.
+# Then: caddy validate --config /etc/caddy/Caddyfile && systemctl reload caddy
+handle_path /broker/house/* {
+	reverse_proxy 127.0.0.1:8804
+}
+handle_path /broker/* {
+	reverse_proxy 127.0.0.1:8803
+}

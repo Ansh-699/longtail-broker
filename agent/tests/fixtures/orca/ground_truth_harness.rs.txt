@@ -1,0 +1,150 @@
+// Not compiled here: the scratch test that produced `walk.json` and the notes in
+// README.md, kept so the numbers can be made again. It ran on 14 Dec 2026 as the
+// only test of a throwaway crate whose one dev-dependency was rollup-kit-test (the
+// LiteSVM harness the program's tests use), with the paths below pointing at
+// programs/broker/tests/fixtures/orca and at this folder:
+//
+//   CARGO_TARGET_DIR=<broker>/target cargo test --test cross -- --nocapture
+//
+// It loads the Whirlpool ELF dumped from devnet as the program under test and
+// swaps as a plain wallet whose two token accounts are written into the ledger.
+
+use rollup_kit_test::*;
+use std::path::PathBuf;
+
+const WHIRLPOOL: Address = Address::from_str_const("whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc");
+const POOL: Address = Address::from_str_const("EgxU92G34jw6QDG9RuTX9StFg1PmHuDqkRKAE5kVEiZ4");
+const FXROOT: &str = "/home/anshtyagi/Documents/longtail/broker/programs/broker/tests/fixtures/orca";
+const FX: &str = "/home/anshtyagi/Documents/longtail/broker/programs/broker/tests/fixtures/orca/accounts";
+const UP: &str = "<this folder>";
+
+fn read(dir: &str, a: &Address) -> Vec<u8> {
+    std::fs::read(PathBuf::from(dir).join(format!("{a}.bin"))).unwrap()
+}
+fn key(d: &[u8], at: usize) -> Address {
+    Address::new_from_array(d[at..at + 32].try_into().unwrap())
+}
+fn arr(start: i32) -> Address {
+    Address::find_program_address(&[b"tick_array", POOL.as_ref(), start.to_string().as_bytes()], &WHIRLPOOL).0
+}
+fn token_account(mint: &Address, owner: &Address, amount: u64) -> Vec<u8> {
+    let mut data = vec![0; 165];
+    data[..32].copy_from_slice(mint.as_ref());
+    data[32..64].copy_from_slice(owner.as_ref());
+    data[64..72].copy_from_slice(&amount.to_le_bytes());
+    data[108] = 1;
+    data
+}
+
+struct W {
+    env: Env,
+    wallet: Keypair,
+    pool: Vec<u8>,
+    ta: Address,
+    tb: Address,
+}
+
+fn world(patch: Option<(i32, u128)>) -> W {
+    let mut env = Env::new(WHIRLPOOL, PathBuf::from(FXROOT).join("whirlpool.so"));
+    let mut pool = read(FX, &POOL);
+    if let Some((tick, sqrt)) = patch {
+        pool[65..81].copy_from_slice(&sqrt.to_le_bytes());
+        pool[81..85].copy_from_slice(&tick.to_le_bytes());
+    }
+    env.install(POOL, pool.clone(), WHIRLPOOL);
+    for s in [-118272, -123904, -129536] {
+        env.install(arr(s), read(FX, &arr(s)), WHIRLPOOL);
+    }
+    for s in [-112640, -107008, -101376] {
+        env.install(arr(s), read(UP, &arr(s)), WHIRLPOOL);
+    }
+    for at in [101, 133, 181, 213] {
+        let a = key(&pool, at);
+        env.install(a, read(FX, &a), TOKEN_PROGRAM);
+    }
+    env.set_time(1_797_240_547);
+    let wallet = env.funded(Keypair::new_from_array([42; 32]));
+    let (ma, mb) = (key(&pool, 101), key(&pool, 181));
+    let (ta, tb) = (env.ata(&wallet.pubkey(), &ma), env.ata(&wallet.pubkey(), &mb));
+    env.install(ta, token_account(&ma, &wallet.pubkey(), 1_000_000_000 * 1_000_000_000), TOKEN_PROGRAM);
+    env.install(tb, token_account(&mb, &wallet.pubkey(), 1_000_000_000 * 1_000_000), TOKEN_PROGRAM);
+    W { env, wallet, pool, ta, tb }
+}
+
+fn swap(w: &mut W, amount: u64, a_to_b: bool, starts: [i32; 3]) -> Result<(u64, u64, i32, u128), String> {
+    let oracle = Address::find_program_address(&[b"oracle", POOL.as_ref()], &WHIRLPOOL).0;
+    let mut data = vec![0xf8, 0xc6, 0x9e, 0x91, 0xe1, 0x75, 0x87, 0xc8];
+    data.extend_from_slice(&amount.to_le_bytes());
+    data.extend_from_slice(&0u64.to_le_bytes());
+    let limit: u128 = if a_to_b { 4_295_048_016 } else { 79_226_673_515_401_279_992_447_579_055 };
+    data.extend_from_slice(&limit.to_le_bytes());
+    data.extend_from_slice(&[1, u8::from(a_to_b)]);
+    let accounts = vec![
+        r(TOKEN_PROGRAM),
+        rs(w.wallet.pubkey()),
+        w_(POOL),
+        w_(w.ta),
+        w_(key(&w.pool, 133)),
+        w_(w.tb),
+        w_(key(&w.pool, 213)),
+        w_(arr(starts[0])),
+        w_(arr(starts[1])),
+        w_(arr(starts[2])),
+        r(oracle),
+    ];
+    let (a0, b0) = (w.env.token_balance(&w.ta), w.env.token_balance(&w.tb));
+    let ix = Instruction { program_id: WHIRLPOOL, accounts, data };
+    let wallet = w.wallet.insecure_clone();
+    w.env.send(ix, &[&wallet]).map_err(|e| e.chars().take(900).collect::<String>())?;
+    let (a1, b1) = (w.env.token_balance(&w.ta), w.env.token_balance(&w.tb));
+    let p = w.env.data(&POOL);
+    Ok((
+        a0.abs_diff(a1),
+        b0.abs_diff(b1),
+        i32::from_le_bytes(p[81..85].try_into().unwrap()),
+        u128::from_le_bytes(p[49..65].try_into().unwrap()),
+    ))
+}
+fn w_(a: Address) -> AccountMeta {
+    w(a)
+}
+
+#[test]
+fn ground_truth() {
+    const SAMO: u64 = 1_000_000_000;
+    println!("== A to B (devSAMO in), arrays down");
+    for amount in [50, 200_000, 285_000, 290_000, 300_000, 500_000, 1_000_000, 5_000_000, 20_000_000, 60_000_000] {
+        let mut w = world(None);
+        match swap(&mut w, amount * SAMO, true, [-118272, -123904, -129536]) {
+            Ok((a, b, tick, l)) => println!("A2B {amount} SAMO: in {a} out {b} tick {tick} liquidity {l}"),
+            Err(e) => println!("A2B {amount} SAMO: FAILED {e}"),
+        }
+    }
+    println!("== B to A (devUSDC in), arrays up");
+    for amount in [1_000_000u64, 100_000_000, 2_000_000_000, 5_000_000_000, 50_000_000_000, 400_000_000_000] {
+        let mut w = world(None);
+        match swap(&mut w, amount, false, [-118272, -112640, -107008]) {
+            Ok((a, b, tick, l)) => println!("B2A {amount} USDC atoms: in {b} out {a} tick {tick} liquidity {l}"),
+            Err(e) => println!("B2A {amount}: FAILED {e}"),
+        }
+    }
+    println!("== B to A with the first array repeated");
+    let mut w = world(None);
+    println!("{:?}", swap(&mut w, 1_000_000, false, [-118272, -118272, -118272]));
+    println!("== edge: tick -112650, in the last spacing of array -118272");
+    let edge = (-112650, EDGE_SQRT);
+    for (name, starts) in [("unshifted", [-118272, -112640, -107008]), ("shifted (Orca)", [-112640, -107008, -101376])] {
+        let mut w = world(Some(edge));
+        println!("B2A at edge, {name}: {:?}", swap(&mut w, 1_000_000, false, starts));
+    }
+    let mut w = world(Some(edge));
+    println!("A2B at edge, unshifted down: {:?}", swap(&mut w, 50 * SAMO, true, [-118272, -123904, -129536]));
+    // one tick before the edge region: -112705
+    let before = (-112705, BEFORE_SQRT);
+    for (name, starts) in [("unshifted", [-118272, -112640, -107008]), ("shifted", [-112640, -107008, -101376])] {
+        let mut w = world(Some(before));
+        println!("B2A one tick before the edge region, {name}: {:?}", swap(&mut w, 1_000_000, false, starts));
+    }
+}
+const EDGE_SQRT: u128 = 66_050_841_230_302_837 + 1_000 /* sqrt_price_at_tick(-112650) + 1000 */;
+const BEFORE_SQRT: u128 = 65_869_459_999_324_739 + 1_000 /* sqrt_price_at_tick(-112705) + 1000 */;

@@ -1,13 +1,23 @@
 //! `broker-agent --role seller|buyer|house`.
 //!
-//! Configuration (environment; names only, see `.env.example`):
+//! Configuration (environment). Every name, its default and the HTTP
+//! contract of both services are in `agent/API.md`.
 //! - `BROKER_PROGRAM_ID`, `L1_RPC_URL`: the program and the Solana RPC.
+//!   Every transaction a key pays for on Solana is simulated by the RPC
+//!   before it is sent; `L1_RPC_FALLBACK_URL` takes a send the first refuses.
 //! - `TEE_RPC_URL`: the rollup's RPC; required when the program's config
 //!   names a validator, unused in local mode.
+//! - Keys: `<ROLE>_KEYPAIR_FILE` names a key file only its owner can read
+//!   (the hosted units get theirs as systemd credentials), or
+//!   `<ROLE>_KEYPAIR_JSON` holds the key itself (tests, local runs); setting
+//!   both is an error. Roles: `AGENT`, `REPORTER`, `HOUSE`, `FAUCET`.
 //! - seller: `PRIVY_APP_ID`, `PRIVY_APP_SECRET`, `PRIVY_WALLET_ID`,
-//!   `PRIVY_WALLET_ADDRESS` (the agent wallet), or `AGENT_KEYPAIR_JSON` for
-//!   a local key; `REPORTER_KEYPAIR_JSON`; `WORKER_SERVICE_TOKEN` (the
-//!   token the Worker presents to this API);
+//!   `PRIVY_WALLET_ADDRESS` (the agent wallet), or the `AGENT` key; the
+//!   `REPORTER` key; `WORKER_SERVICE_TOKEN` (the token the Worker presents
+//!   to this API); what it will spend: `SELLER_MAX_LIVE_LISTINGS` (6),
+//!   `SELLER_LISTINGS_PER_DAY` (20), `SELLER_MIN_MANDATE_USDC_ATOMS`
+//!   (50000), `BROKER_MIN_SOL_LAMPORTS` (50000000, a reserve only winding
+//!   down may spend);
 //!   `BROKER_VENUE`, where the market is read and slices are sold. `orca`:
 //!   Orca Whirlpool pools, read and swapped on chain; needs
 //!   `BROKER_MARKETS_JSON`, `[{"mint","symbol","name","pool"}]`, and the
@@ -24,12 +34,16 @@
 //!   `127.0.0.1:8790`), `BROKER_MAX_TOKENS` (default 2). In rollup mode the
 //!   reporter key also keeps the program's fee payer funded in the rollup:
 //!   `PAYER_FLOOR_SOL` (default 0.02) and `PAYER_TOPUP_SOL` (default 0.05).
-//! - buyer and house: `BROKER_DB` retains encrypted openings across restarts.
+//! - buyer and house: `BROKER_DB` retains encrypted openings (and the
+//!   faucet's kits) across restarts; `BROKER_BIDDER_TICK_SECS` (5);
+//!   `BROKER_BUYER_API_ADDR` serves `/healthz` and `/status` when set.
 //! - buyer: `BUYER_KEYPAIRS_JSON`, a JSON array of keypairs.
-//! - house: `HOUSE_KEYPAIR_JSON`, `HOUSE_INVENTORY_CAP` (token atoms),
-//!   `HOUSE_AGENT` (the agent its own mandates name).
-//!
-//! Key material is read from the environment only, never from a file.
+//! - house: the `HOUSE` key, `HOUSE_INVENTORY_CAP` (token atoms),
+//!   `HOUSE_AGENT` (the seller agent whose listings it bids on, and which its
+//!   own mandates name), `HOUSE_RESALE` (1: sell what it wins; 0: keep it).
+//!   With a `FAUCET` key and `BROKER_MARKETS_JSON` it also gives starter
+//!   kits on `POST /faucet`: `FAUCET_SOL_LAMPORTS`, `FAUCET_TOKEN_ATOMS`,
+//!   `FAUCET_USDC_ATOMS`, `FAUCET_KITS_PER_DAY` (8), `FAUCET_KITS_PER_HOUR` (2).
 
 use std::{sync::Arc, time::Duration};
 
@@ -37,20 +51,24 @@ use anyhow::{anyhow, bail, Context, Result};
 use broker::state::{bid_mode, Config, CONFIG_SEED};
 use broker_agent::{
     api::{self, Api, PayerWatch},
+    backoff::Backoff,
     bidder::{Bidder, Kind},
+    caps::SellerCaps,
     chain::{read, Chain},
+    faucet::{self, Faucet},
+    house_api::{self, HouseApi, HouseInfo},
     jupiter::Jupiter,
     llm::LanguageModel,
     log::Log,
-    orca,
+    net, orca,
     privy::{Privy, Wallet},
-    runner::{venue_kind, MarketSource, Seller, Venue, VenueKind},
+    runner::{venue_kind, MarketSource, Seller, SharedState, Venue, VenueKind},
 };
 use feed_kit::{
     budget::Budget,
     client::Client,
     plan::{Plan, PlanKind},
-    rpc::{door_rpc, Rpc},
+    rpc::door_rpc,
     solana::{find_program_address, pubkey, Keypair},
     topup::TopUp,
 };
@@ -76,6 +94,40 @@ fn market_url(origin: &str, kind: VenueKind) -> Result<reqwest::Url> {
     Ok(reqwest::Url::parse(origin)?.join(path)?)
 }
 
+/// `BROKER_BIDDER_TICK_SECS`: seconds between two looks at the listings.
+fn bidder_tick(value: Option<&str>) -> Result<Duration> {
+    match value.map(str::trim) {
+        None => Ok(Duration::from_secs(5)),
+        Some(text) => match text.parse::<u64>() {
+            Ok(seconds) if (1..=300).contains(&seconds) => Ok(Duration::from_secs(seconds)),
+            _ => bail!("BROKER_BIDDER_TICK_SECS is {text:?}: a whole number of seconds from 1 to 300"),
+        },
+    }
+}
+
+/// `HOUSE_RESALE`: 1 (the default) sells what the house wins, 0 keeps it.
+fn house_resale(value: Option<&str>) -> Result<bool> {
+    match value.map(str::trim) {
+        None | Some("1") => Ok(true),
+        Some("0") => Ok(false),
+        Some(other) => bail!("HOUSE_RESALE is {other:?}: 0 or 1"),
+    }
+}
+
+/// Serves the buyer or house API when `BROKER_BUYER_API_ADDR` is set.
+fn serve_buyer_api(api: HouseApi) -> Result<()> {
+    let Some(address) = env("BROKER_BUYER_API_ADDR") else {
+        return Ok(());
+    };
+    let address: std::net::SocketAddr = address.parse().context("BROKER_BUYER_API_ADDR")?;
+    tokio::spawn(async move {
+        if let Err(error) = feed_kit::status::serve(address, house_api::router(Arc::new(api))).await {
+            tracing::error!("api: {error:#}");
+        }
+    });
+    Ok(())
+}
+
 fn role() -> Result<String> {
     let args: Vec<String> = std::env::args().collect();
     args.iter()
@@ -92,7 +144,8 @@ async fn main() -> Result<()> {
         .init();
     let role = role()?;
     let program = pubkey(&need("BROKER_PROGRAM_ID")?)?;
-    let l1 = Arc::new(Rpc::new(&need("L1_RPC_URL")?)?);
+    // Reads, and sends that are simulated before they are forwarded.
+    let l1 = Arc::new(net::solana_rpc(&need("L1_RPC_URL")?, env("L1_RPC_FALLBACK_URL").as_deref())?);
     let config_key = find_program_address(&[CONFIG_SEED], &program);
     let config: Config = read(&l1.account(&config_key).await?.ok_or_else(|| anyhow!("the program has no config: run the init script first"))?)?;
     let chain = Chain::from_config(program, &config);
@@ -119,6 +172,7 @@ async fn main() -> Result<()> {
     let reveal_secs = if config.bid_mode == bid_mode::COMMIT_REVEAL { config.reveal_secs } else { 0 };
 
     let db = env("BROKER_DB").unwrap_or_else(|| "broker.sqlite".into());
+    let cluster = net::cluster(&l1).await;
     match role.as_str() {
         "seller" => {
             let wallet = match (env("PRIVY_APP_ID"), env("PRIVY_APP_SECRET"), env("PRIVY_WALLET_ID"), env("PRIVY_WALLET_ADDRESS")) {
@@ -129,11 +183,13 @@ async fn main() -> Result<()> {
                     }
                     Wallet::Privy(signer)
                 }
-                (None, None, None, None) if env("PRIVY_AUTHORIZATION_KEY").is_none() =>
-                    Wallet::Local(Keypair::from_json(&need("AGENT_KEYPAIR_JSON").context("no Privy wallet is configured")?)?),
+                (None, None, None, None) if env("PRIVY_AUTHORIZATION_KEY").is_none() => Wallet::Local(
+                    Keypair::for_role("AGENT", env)?
+                        .ok_or_else(|| anyhow!("no agent key: set AGENT_KEYPAIR_FILE or AGENT_KEYPAIR_JSON, or configure a Privy wallet"))?,
+                ),
                 _ => bail!("incomplete Privy wallet configuration"),
             };
-            let reporter_key = env("REPORTER_KEYPAIR_JSON").map(|json| Keypair::from_json(&json)).transpose()?;
+            let reporter_key = Keypair::for_role("REPORTER", env)?;
             let reporter = match &reporter_key {
                 Some(key) => Some((Wallet::Local(key.clone()), rollup_for(key.clone()).await?)),
                 None => None,
@@ -160,7 +216,7 @@ async fn main() -> Result<()> {
                             let job = TopUp::new(rpc.url(), &l1_url, &l1_url, key.clone(), chain.payer(), "broker fee payer".into(), floor, amount)?;
                             tokio::spawn(Arc::new(job).run(Duration::from_secs(60)));
                         }
-                        _ => tracing::warn!("rollup mode without REPORTER_KEYPAIR_JSON: nothing tops up the program's fee payer"),
+                        _ => tracing::warn!("rollup mode without a reporter key: nothing tops up the program's fee payer"),
                     }
                     Some(PayerWatch {
                         rollup: rollup.clone(),
@@ -179,6 +235,9 @@ async fn main() -> Result<()> {
                     (url, key) => Venue::Jupiter(Jupiter::new(url.as_deref().unwrap_or("https://api.jup.ag/swap/v2"), key.as_deref())?),
                 })
             };
+            // What a stranger naming this agent can make it spend.
+            let caps = SellerCaps::from_vars(env)?;
+            let mut listed = vec![];
             let (market, venue) = match kind {
                 VenueKind::Orca => {
                     let markets = orca::parse_markets(&need("BROKER_MARKETS_JSON")?)?;
@@ -186,6 +245,7 @@ async fn main() -> Result<()> {
                     // pool must be a Whirlpool of its token against the
                     // config's USDC mint, before anything is listed or sold.
                     orca::verify(&l1, &markets, &config.swap_program, &config.usdc_mint).await?;
+                    listed = markets.clone();
                     (MarketSource::Orca(markets), Venue::Orca)
                 }
                 VenueKind::Fixture | VenueKind::CoinGecko => {
@@ -213,15 +273,25 @@ async fn main() -> Result<()> {
                 }
             };
             let log = Arc::new(Log::open(&db)?);
+            let state = SharedState::default();
+            let (trail_seen, trails) = Api::trail_caches();
             let api = Arc::new(Api {
                 log: log.clone(),
                 model: model.clone(),
                 service_token: token,
                 l1: l1.clone(),
-                program,
-                usdc_mint: config.usdc_mint,
+                chain,
                 reveal_secs,
                 payer,
+                cluster,
+                agent: wallet.pubkey(),
+                reporter: reporter.as_ref().map(|(wallet, _)| wallet.pubkey()),
+                venue: kind,
+                markets: listed,
+                caps,
+                state: state.clone(),
+                trail_seen,
+                trails,
             });
             let address: std::net::SocketAddr = env("BROKER_API_ADDR").unwrap_or_else(|| "127.0.0.1:8790".into()).parse()?;
             tokio::spawn(async move {
@@ -245,6 +315,10 @@ async fn main() -> Result<()> {
                 measured,
                 decimals,
                 pools,
+                flow: orca::flow_memory(),
+                caps,
+                backoff: Backoff::new(),
+                state,
             }
             .run()
             .await
@@ -254,14 +328,31 @@ async fn main() -> Result<()> {
             if keys.is_empty() {
                 bail!("BUYER_KEYPAIRS_JSON holds no keypair");
             }
-            let mut bidders = vec![];
+            let tick = bidder_tick(env("BROKER_BIDDER_TICK_SECS").as_deref())?;
+            let (mut bidders, mut watched) = (vec![], vec![]);
             for (index, key) in keys.iter().enumerate() {
                 // Each buyer a little less keen than the last: 1%, 2.5%, 4% under the mid price.
                 let kind = Kind::Buyer { discount_bps: 100 + 150 * index as u64, want: u64::MAX };
                 let key = Keypair::from_json(&key.to_string())?;
                 let rollup = rollup_for(key.clone()).await?;
-                bidders.push(Bidder::new(chain, l1.clone(), rollup, key, kind, &db)?);
+                let mut bidder = Bidder::new(chain, l1.clone(), rollup, key, kind, &db)?;
+                bidder.tick = tick;
+                watched.push((format!("buyer_{index}"), bidder.key.pubkey(), bidder.status.clone()));
+                bidders.push(bidder);
             }
+            serve_buyer_api(HouseApi {
+                role: "buyer",
+                chain,
+                cluster,
+                service_token: env("WORKER_SERVICE_TOKEN").unwrap_or_default(),
+                l1: l1.clone(),
+                bidders: watched,
+                tick_seconds: tick.as_secs(),
+                house: None,
+                markets: vec![],
+                faucet: None,
+                balances: HouseApi::balances(),
+            })?;
             let last = bidders.pop().expect("at least one buyer");
             for bidder in bidders {
                 tokio::spawn(async move { bidder.run().await });
@@ -269,13 +360,54 @@ async fn main() -> Result<()> {
             last.run().await
         }
         "house" => {
-            let kind = Kind::House {
-                inventory_cap: need("HOUSE_INVENTORY_CAP")?.parse().context("HOUSE_INVENTORY_CAP is token atoms")?,
+            let info = HouseInfo {
                 agent: pubkey(&need("HOUSE_AGENT")?)?,
+                resale: house_resale(env("HOUSE_RESALE").as_deref())?,
+                inventory_cap: need("HOUSE_INVENTORY_CAP")?.parse().context("HOUSE_INVENTORY_CAP is token atoms")?,
             };
-            let key = Keypair::from_json(&need("HOUSE_KEYPAIR_JSON")?)?;
+            let kind = Kind::House {
+                inventory_cap: info.inventory_cap,
+                agent: info.agent,
+                resale: info.resale,
+            };
+            let key = Keypair::for_role("HOUSE", env)?.ok_or_else(|| anyhow!("no house key: set HOUSE_KEYPAIR_FILE or HOUSE_KEYPAIR_JSON"))?;
+            let markets = env("BROKER_MARKETS_JSON").map(|json| orca::parse_markets(&json)).transpose()?.unwrap_or_default();
+            // Starter kits, when the process holds a faucet key: the first market's token.
+            let faucet = match Keypair::for_role("FAUCET", env)? {
+                Some(faucet_key) => {
+                    let market = markets.first().ok_or_else(|| anyhow!("a faucet key is set: BROKER_MARKETS_JSON must name the token of the kit"))?;
+                    let (kit, caps) = faucet::kit_from_vars(env)?;
+                    Some(Arc::new(Faucet {
+                        key: faucet_key,
+                        l1: l1.clone(),
+                        ledger: faucet::Ledger::open(&db)?,
+                        kit,
+                        caps,
+                        token_mint: market.mint,
+                        token_symbol: market.symbol.clone(),
+                        usdc_mint: config.usdc_mint,
+                        own: vec![key.pubkey(), info.agent],
+                    }))
+                }
+                None => None,
+            };
             let rollup = rollup_for(key.clone()).await?;
-            Bidder::new(chain, l1, rollup, key, kind, &db)?.run().await
+            let mut bidder = Bidder::new(chain, l1.clone(), rollup, key, kind, &db)?;
+            bidder.tick = bidder_tick(env("BROKER_BIDDER_TICK_SECS").as_deref())?;
+            serve_buyer_api(HouseApi {
+                role: "house",
+                chain,
+                cluster,
+                service_token: env("WORKER_SERVICE_TOKEN").unwrap_or_default(),
+                l1,
+                bidders: vec![("house".into(), bidder.key.pubkey(), bidder.status.clone())],
+                tick_seconds: bidder.tick.as_secs(),
+                house: Some(info),
+                markets,
+                faucet,
+                balances: HouseApi::balances(),
+            })?;
+            bidder.run().await
         }
         other => bail!("unknown role {other}: seller, buyer or house"),
     }
@@ -291,4 +423,20 @@ fn single_ledger_never_uses_the_live_proxy() {
     assert!(market_url(origin, venue_kind(Some("orca"), false).unwrap()).is_err());
     assert_eq!(market_url(origin, venue_kind(None, true).unwrap()).unwrap().path(), "/v1/cg");
     assert_eq!(market_url("https://worker.test/v1/cg?x=1", fixture).unwrap().as_str(), "https://worker.test/v1/fixtures");
+}
+
+#[test]
+fn the_bidder_tick_and_the_resale_switch_are_read_strictly() {
+    assert_eq!(bidder_tick(None).unwrap(), Duration::from_secs(5));
+    assert_eq!(bidder_tick(Some(" 15 ")).unwrap(), Duration::from_secs(15));
+    for bad in ["0", "301", "fast", "-5", "1.5"] {
+        assert!(bidder_tick(Some(bad)).is_err(), "{bad}");
+    }
+    // Unset keeps the local default (resell); the hosted unit sets 0.
+    assert!(house_resale(None).unwrap());
+    assert!(house_resale(Some("1")).unwrap());
+    assert!(!house_resale(Some(" 0 ")).unwrap());
+    for bad in ["true", "no", "2", ""] {
+        assert!(house_resale(Some(bad)).is_err(), "{bad}");
+    }
 }

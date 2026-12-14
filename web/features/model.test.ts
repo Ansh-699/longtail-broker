@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { BidMode, Custody, MandateStatus } from "../../clients/broker/src/index.ts";
-import { biddingNote, countdown, decisionTitle, dumpNow, explorerTx, formatPx, formatUnits, formatUsdc, inputFromParsed, marketLine, minPxFromPrice, parseUnits, progress, readForm, reportFigures, saleProgress, statusChip, type Report } from "./model.ts";
+import { BOOK_NOTE, atoms, biddingNote, countdown, decisionTitle, dumpNow, explorerAddress, explorerTx, formatPx, formatQuote, formatQuotePx, formatUnits, formatUsdc, inputFromParsed, minPxFromPrice, parseUnits, poolLine, progress, readForm, reportFigures, saleProgress, statusChip, type Report } from "./model.ts";
 
 const TOKEN = 1_000_000_000n;
 const USD = 1_000_000n;
@@ -28,6 +28,22 @@ describe("amounts", () => {
     expect(formatUnits(1_999_999n, 6, 2)).toBe("1.99");
     expect(formatUsdc(480n * USD)).toBe("$480");
     expect(formatUsdc(1_234_567_890n)).toBe("$1,234.56");
+  });
+
+  it("writes devnet amounts in devUSDC, never with a dollar sign, and never rounds a real amount to nothing", () => {
+    expect(formatQuote(80_000n)).toBe("0.08 devUSDC");
+    expect(formatQuote(1_234_567_890n)).toBe("1,234.5678 devUSDC");
+    expect(formatQuote(47n)).toBe("0.000047 devUSDC");
+    expect(formatQuote(0n)).toBe("0 devUSDC");
+    expect(formatQuotePx(10_038n, 9)).toBe("0.010038 devUSDC");
+    expect(formatQuote(1n) + formatQuotePx(1n, 9)).not.toContain("$");
+  });
+
+  it("reads the agent's amounts, which arrive as numbers or as strings past 2^53", () => {
+    expect(atoms(268_110_000_000)).toBe(268_110_000_000n);
+    expect(atoms("31290000000000000")).toBe(31_290_000_000_000_000n);
+    expect(atoms(0)).toBe(0n);
+    for (const bad of [null, undefined, -1, 1.5, 2 ** 53, "", "1e9", "-1", "18446744073709551616", {}]) expect(atoms(bad), String(bad)).toBeNull();
   });
 
   it("turns a dollar price into the program's price, rounded up, and back", () => {
@@ -142,20 +158,18 @@ describe("depth and the report", () => {
   const report: Report = { qty_total: "1000000000000", qty_sold: "450000000000", proceeds: "526000000", sold_in_auction: "400000000000", sold_in_slices: "50000000000", achieved_px: 1_168_888, dump_px: 900_000, difference_bps: 2_987, fills: [], note: "" };
 
   it("shows achieved, estimate and difference, and a dash for what is not known", () => {
-    expect(reportFigures(report, 9)).toEqual({ achieved: "$1.168888", estimate: "$0.9", difference: "+29.87%", better: true });
-    expect(reportFigures({ ...report, achieved_px: 810_000, difference_bps: -1_000 }, 9)).toEqual({ achieved: "$0.81", estimate: "$0.9", difference: "−10.00%", better: false });
+    expect(reportFigures(report, 9)).toEqual({ achieved: "1.168888 devUSDC", estimate: "0.9 devUSDC", difference: "+29.87%", better: true });
+    expect(reportFigures({ ...report, achieved_px: 810_000, difference_bps: -1_000 }, 9)).toEqual({ achieved: "0.81 devUSDC", estimate: "0.9 devUSDC", difference: "−10.00%", better: false });
     // A day after the listing the estimate is no longer kept: no number rather than a wrong one.
-    expect(reportFigures({ ...report, dump_px: null, difference_bps: null }, 9)).toEqual({ achieved: "$1.168888", estimate: "–", difference: "–", better: null });
+    expect(reportFigures({ ...report, dump_px: null, difference_bps: null }, 9)).toEqual({ achieved: "1.168888 devUSDC", estimate: "–", difference: "–", better: null });
     expect(reportFigures({ ...report, achieved_px: null, dump_px: null, difference_bps: null }, 9).achieved).toBe("–");
   });
 
-  it("draws the market line in the program's prices, oldest first", () => {
-    // A dollar for a 9-decimal token is 1e6 USDC atoms per 1e9 token atoms; for a 6-decimal one, 1e9.
-    expect(marketLine([[200, 1.5], [100, 1]], 9)).toEqual([[100, 1_000_000], [200, 1_500_000]]);
-    expect(marketLine([[100, 1]], 6)).toEqual([[100, 1_000_000_000]]);
-    expect(marketLine([[100, 0], [200, -1], [300, Number.NaN], [Number.NaN, 1]], 9)).toEqual([]);
-    // The line and the fills share one scale: a fill at 1.20 sits on a close of 1.20.
-    expect(marketLine([[1, 1.2]], 9)[0][1]).toBe(Number(formatPx(1_200_000n, 9).slice(1)) * 1_000_000);
+  it("draws the pool price line the agent sampled, oldest first, without anything that is not a price", () => {
+    // The samples are already program prices; a large one arrives as a string.
+    expect(poolLine([[200, 10_040], [100, "10038"]])).toEqual([[100, 10_038], [200, 10_040]]);
+    expect(poolLine([[100, 0], [200, -1], [300, null], [Number.NaN, 1], "x", [400]])).toEqual([]);
+    expect(poolLine(undefined)).toEqual([]);
   });
 
   it("promises bid privacy only where the listing has it", () => {
@@ -168,6 +182,10 @@ describe("depth and the report", () => {
     }
     // Never that the number of bidders or who bid is hidden.
     for (const custody of [Custody.Ephemeral, Custody.Spl]) for (const mode of [BidMode.Direct, BidMode.CommitReveal]) expect(biddingNote({ custody, mode })).not.toMatch(/who bid is hidden|number of bid/i);
+  });
+
+  it("says of every auction how many bids a book holds and what an unrevealed bid is worth", () => {
+    expect(BOOK_NOTE).toBe("A book holds at most 16 bids. A bid that is not revealed cannot win and costs nothing.");
   });
 
   it("says what the seal leaves readable in the private rollup", () => {
@@ -186,7 +204,10 @@ describe("depth and the report", () => {
   it("titles a decision and links its transaction", () => {
     expect(decisionTitle("slice")).toBe("Sold a slice");
     expect(decisionTitle("withdraw")).toBe("Returned tokens and proceeds to the vault");
+    expect(decisionTitle("refund")).toBe("Refunded a losing bid");
+    expect(decisionTitle("refund_failed")).toBe("A refund could not be paid");
     expect(decisionTitle("something-new")).toBe("something-new");
+    expect(explorerAddress("Pool1", "devnet")).toBe("https://explorer.solana.com/address/Pool1?cluster=devnet");
     expect(explorerTx("5sig", "devnet")).toBe("https://explorer.solana.com/tx/5sig?cluster=devnet");
     expect(explorerTx("5sig", "mainnet")).toBe("https://explorer.solana.com/tx/5sig");
     expect(explorerTx("a/b?c", "devnet")).toBe("https://explorer.solana.com/tx/a%2Fb%3Fc?cluster=devnet");

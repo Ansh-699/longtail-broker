@@ -1,20 +1,14 @@
-// Read-only market data. There is no RPC, signing or custody route.
-import { observe } from "../../worker/src/watch.ts";
-import { PRO_BASE, POOLS, isMarketSymbol, marketBatch, QUOTE_LIFETIME } from "./coingecko.ts";
+// The one deployed Worker. It runs only for /rpc and /v1/* (wrangler.json's
+// run_worker_first); every page and asset is a static file it never sees.
+// Routes and shapes: ../../worker/CONTRACT.md.
+import { handle, heartbeat } from "../../worker/src/index.ts";
+import { PRO_BASE, POOLS, isMarketSymbol, marketBatch, QUOTE_LIFETIME } from "../../worker/src/coingecko.ts";
 
-const pages = new Map([
-  ["/", "home"], ["/new", "new"], ["/m/practice", "practice"], ["/m/practice/report", "practice-report"],
-]);
-const csp = "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
-const headers = {
-  "Cache-Control": "no-store, no-transform",
-  "Content-Security-Policy": csp,
-  "X-Content-Type-Options": "nosniff",
-  "Referrer-Policy": "no-referrer",
-};
+const headers = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
 const empty = status => new Response(null, {status, headers});
 const json = (value, status = 200) => Response.json(value, {status, headers});
 
+// GET /v1/market: mainnet JUP and PRCL from CoinGecko, a reference only.
 const endpoint = PRO_BASE + "onchain/networks/solana/pools/multi/" + Object.values(POOLS).flat().join(",")
   + "?include_composition=true&include_volume_breakdown=true";
 const now = () => Math.floor(Date.now() / 1000);
@@ -61,44 +55,18 @@ async function market(request, key) {
   return select(await pending);
 }
 
-const halfHour = 1800;
-async function history(store) {
-  const entries = await store.get("watch-v1", "json") ?? [];
-  return entries.filter(item => item.asOf <= now() && item.asOf > now() - halfHour);
-}
+const deps = { fetch: (input, init) => fetch(input, init), now: () => Date.now(), cache: new Map() };
 
 export default {
-  async scheduled(event, env) {
-    const batch = await readMarket(env.COINGECKO_API_KEY, "https://broker.ansht.in/__cache/solana-usdc-v2");
-    const fresh = Object.values(batch.quotes).filter(Boolean).map(observe);
-    const previous = await history(env.WATCH);
-    const rows = [...fresh,...previous.filter(row =>
-      !fresh.some(q => q.symbol === row.symbol && q.asOf === row.asOf))];
-    await env.WATCH.put("watch-v1", JSON.stringify(rows.slice(0,12)), { expirationTtl: halfHour });
+  scheduled(event, env, ctx) {
+    ctx.waitUntil(heartbeat(env, deps));
   },
   async fetch(request, env) {
-    const url = new URL(request.url);
-    const path = url.pathname.replace(/\/+$/, "") || "/";
-    if (path === "/v1/watch") {
-      if (request.method !== "GET") return empty(405);
-      if (!env.WATCH) return unavailable();
-      return json({ decisions:await history(env.WATCH), attribution:"Data by CoinGecko API and GeckoTerminal" });
+    if (new URL(request.url).pathname.replace(/\/+$/, "") === "/v1/market") {
+      return request.method === "GET" ? market(request, env.COINGECKO_API_KEY) : empty(405);
     }
-    if (path === "/v1/market") return request.method === "GET" ? market(request, env.COINGECKO_API_KEY) : empty(405);
-    if (request.method !== "GET" && request.method !== "HEAD") return empty(405);
-    if (path === "/favicon.ico") return empty(204);
-    if (path.startsWith("/_next/static/") || path === "/LICENSE" || path === "/Montserrat-OFL.txt") {
-      return env.ASSETS.fetch(request);
-    }
-    const name = pages.get(path);
-    if (!name) return empty(404);
-    if (request.headers.has("next-router-segment-prefetch")) return empty(204);
-    const rsc = request.headers.get("rsc") === "1";
-    const asset = new URL("/pages/" + name + (rsc ? ".rsc" : ".html"), url);
-    const page = await env.ASSETS.fetch(asset);
-    if (page.status !== 200) return empty(500);
-    return new Response(request.method === "HEAD" ? null : page.body, {
-      headers: {...headers, Vary: "RSC", "Content-Type": (rsc ? "text/x-component" : "text/html") + "; charset=utf-8"},
-    });
+    const response = await handle(request, env, deps);
+    response.headers.set("X-Content-Type-Options", "nosniff");
+    return response;
   },
 };

@@ -54,7 +54,7 @@ export function comparisonSize(report: Report) {
   };
 }
 
-/** Trade outcomes only. Never export the reference price, pool or reasons. */
+/** Trade outcomes only. Never export the reference price, pool or reasons. The quote column is devUSDC, the devnet test dollar, and is named so. */
 export function fillsCsv(fills: Report["fills"], decimals: number) {
   const plain = (n: string | number, d: number) => formatUnits(BigInt(n), d, d).replaceAll(",", "");
   const rows = fills.map(f => [
@@ -63,5 +63,5 @@ export function fillsCsv(fills: Report["fills"], decimals: number) {
     plain(f.qty, decimals), plain(f.usdc, 6),
     f.tx_sig && /^[A-Za-z0-9]{1,100}$/.test(f.tx_sig) ? f.tx_sig : "",
   ].join(","));
-  return ["time_utc,kind,tokens,usdc,transaction", ...rows, ""].join("\r\n");
+  return ["time_utc,kind,tokens,devusdc,transaction", ...rows, ""].join("\r\n");
 }

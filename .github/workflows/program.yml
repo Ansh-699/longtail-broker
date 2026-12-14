@@ -1,0 +1,110 @@
+name: broker program build
+
+# Builds the Broker program for one address, on request:
+#
+#   gh workflow run program.yml -f program_id=<address>
+#   gh run download <run id> -n broker-program -D <directory>
+#   (cd <directory> && sha256sum -c broker.so.sha256 && cat BUILD)
+#
+# The address is compiled into the program (programs/broker/build.rs), so
+# every deployment has its own binary. The job builds it with the pinned
+# Agave toolchain exactly as ci.yml's `program` job does, runs the LiteSVM
+# suites of a single-ledger build against that binary at that address, runs
+# scripts/check-custody.sh, and uploads broker.so with its SHA-256 and BUILD
+# (commit, address, byte size, toolchain). It deploys nothing and holds no key.
+#
+# Two suites are left out because a build for a real address fails them by
+# design, with NeedsPrivateBuild (0x701B): runtime_rollup, which initialises
+# in rollup mode, and abi_fixtures, which also compares a file written for
+# the placeholder address. ci.yml runs both on the placeholder build.
+#
+# scripts/check-custody.sh fixes its own non-placeholder address, so it
+# checks the custody policy of the three build configurations at that
+# address. For the address given here the same refusal is checked on the
+# uploaded binary by runtime_mandate
+# (a_deployable_build_needs_the_private_build_for_a_rollup).
+
+on:
+  workflow_dispatch:
+    inputs:
+      program_id:
+        description: The address the program is built for (base58). Its keypair stays with the deployer.
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  program:
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_INCREMENTAL: "0"
+      # Read by programs/broker/build.rs. Passed in the environment, never
+      # pasted into a script.
+      BROKER_PROGRAM_ID: ${{ inputs.program_id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: broker
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/rollup-kit
+          ssh-key: ${{ secrets.ROLLUP_KIT_SSH_KEY }}
+          persist-credentials: false
+          ref: 653b91a022e0a3da1eba3ff4c58be076f8f50b1f
+          path: rollup-kit
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+
+      - name: Install the pinned Agave toolchain
+        working-directory: broker
+        run: |
+          source toolchain/runtime.env
+          sh -c "$(curl --fail --location --proto '=https' --tlsv1.2 "https://release.anza.xyz/v${AGAVE_VERSION}/install")"
+          echo "$HOME/.local/share/solana/install/active_release/bin" >> "$GITHUB_PATH"
+
+      - name: Build the program for the address, and the mock swap venue the tests load
+        working-directory: broker
+        run: |
+          if ! [[ "$BROKER_PROGRAM_ID" =~ ^[1-9A-HJ-NP-Za-km-z]{32,44}$ ]]; then
+            echo "program_id is not a base58 address" >&2
+            exit 1
+          fi
+          cargo build-sbf --manifest-path programs/broker/Cargo.toml --features bpf-entrypoint --sbf-out-dir target/deploy
+          cargo build-sbf --manifest-path programs/broker/tests/mock_swap/Cargo.toml --sbf-out-dir target/deploy
+
+      - name: Unit tests and the single-ledger LiteSVM suites, against this binary at this address
+        working-directory: broker
+        run: cargo test -p broker --features runtime-tests --lib --test runtime_auction --test runtime_mandate --test runtime_orca --test runtime_property --test runtime_slice
+
+      - name: Stage broker.so, its checksum and BUILD
+        working-directory: broker
+        run: |
+          out="$RUNNER_TEMP/broker-program"
+          mkdir -p "$out"
+          cp target/deploy/broker.so "$out/"
+          {
+            printf 'commit %s\n' "$GITHUB_SHA"
+            printf 'program_id %s\n' "$BROKER_PROGRAM_ID"
+            printf 'bytes %s\n' "$(stat --format=%s "$out/broker.so")"
+            printf 'toolchain %s\n' "$(cargo build-sbf --version | tr '\n' ' ')"
+          } > "$out/BUILD"
+          (cd "$out" && sha256sum broker.so > broker.so.sha256 && sha256sum -c broker.so.sha256)
+          cat "$out/BUILD" "$out/broker.so.sha256"
+
+      # Builds into a scratch directory of its own; it does not write target/deploy.
+      - name: Custody policy of the three build configurations
+        working-directory: broker
+        run: bash scripts/check-custody.sh
+
+      - name: The staged binary is still the one that was built and tested
+        working-directory: broker
+        run: |
+          cmp target/deploy/broker.so "$RUNNER_TEMP/broker-program/broker.so"
+          (cd "$RUNNER_TEMP/broker-program" && sha256sum -c broker.so.sha256)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: broker-program
+          path: ${{ runner.temp }}/broker-program
+          if-no-files-found: error

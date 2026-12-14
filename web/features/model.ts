@@ -1,8 +1,9 @@
 /**
  * What the pages show, as pure functions of what the chain, the Worker and
- * the agent returned. No React and no network here, so all of it is tested.
+ * the agents returned (`worker/CONTRACT.md`, `agent/API.md`). No React and
+ * no network here, so all of it is tested.
  */
-import { BidMode, Custody, MandateStatus, PX_SCALE, dumpOut, dumpPx, type Listing, type Mandate } from "../../clients/broker/src/index.ts";
+import { BidMode, Custody, MAX_BIDS, MandateStatus, PX_SCALE, REF_MAX_AGE, dumpOut, dumpPx, type Listing, type Mandate } from "../../clients/broker/src/index.ts";
 
 const USDC_DECIMALS = 6;
 
@@ -26,7 +27,23 @@ export function formatUnits(atoms: bigint, decimals: number, show = 4): string {
   return fraction ? `${whole}.${fraction}` : whole;
 }
 
+/** Mainnet USDC, for the reference panel only. */
 export const formatUsdc = (atoms: bigint) => `$${formatUnits(atoms, USDC_DECIMALS, 2)}`;
+
+/** Devnet's quote token is Orca's devUSDC, a test dollar: it is never written with a dollar sign. */
+export const QUOTE = "devUSDC";
+export function formatQuote(atoms: bigint, show = 4): string {
+  const text = formatUnits(atoms, USDC_DECIMALS, show);
+  return `${text === "0" && atoms > 0n ? formatUnits(atoms, USDC_DECIMALS, USDC_DECIMALS) : text} ${QUOTE}`;
+}
+
+/** A whole number from the agent: 2^53 and above arrive as decimal strings. */
+export type Amount = number | string;
+/** The amount as atoms; `null` for anything that is not a u64. */
+export function atoms(n: unknown): bigint | null {
+  if (typeof n === "number") return Number.isSafeInteger(n) && n >= 0 ? BigInt(n) : null;
+  return typeof n === "string" && /^\d{1,20}$/.test(n) && BigInt(n) < 1n << 64n ? BigInt(n) : null;
+}
 
 /**
  * A price in dollars per whole token as the program's `min_px` (USDC atoms
@@ -45,10 +62,12 @@ export function minPxFromPrice(price: string, decimals: number): bigint | null {
 /** A program price as dollars per whole token, to `show` digits. */
 export function formatPx(px: bigint, decimals: number, show = 6): string {
   // px is USDC atoms per 1e9 token atoms; a whole token is 10^decimals atoms.
-  const atoms = px * 10n ** BigInt(decimals);
-  const text = formatUnits(atoms, 15, show);
-  return `$${text === "0" && atoms > 0n ? formatUnits(atoms, 15, 15) : text}`;
+  const scaled = px * 10n ** BigInt(decimals);
+  const text = formatUnits(scaled, 15, show);
+  return `$${text === "0" && scaled > 0n ? formatUnits(scaled, 15, 15) : text}`;
 }
+/** The same price on devnet, in devUSDC per whole token. */
+export const formatQuotePx = (px: bigint, decimals: number, show = 6) => `${formatPx(px, decimals, show).slice(1)} ${QUOTE}`;
 
 export interface FormInput {
   quantity: string;
@@ -194,12 +213,14 @@ export interface Report {
   dump_qty?: number | string | null;
   difference_bps: number | null;
   fills: { ts: number; kind: string; qty: number | string; usdc: number | string; tx_sig: string | null }[];
+  /** `[unix seconds, mid_px]`: the pool price the agent measured while the mandate ran. */
+  line?: [number, Amount][];
   note: string;
 }
 
 /** The three figures at the top of the report. A figure that is not known is a dash, never a zero. */
 export function reportFigures(report: Report, decimals: number): { achieved: string; estimate: string; difference: string; better: boolean | null } {
-  const px = (value: number | string | null) => (value === null ? "–" : formatPx(BigInt(value), decimals));
+  const px = (value: number | string | null) => (value === null ? "–" : formatQuotePx(BigInt(value), decimals));
   const bps = report.difference_bps;
   return {
     achieved: px(report.achieved_px),
@@ -211,6 +232,8 @@ export function reportFigures(report: Report, decimals: number): { achieved: str
 
 export interface Decision {
   id: number;
+  /** Present on `/v1/activity` rows. */
+  mandate?: string;
   ts: number;
   kind: string;
   inputs: unknown;
@@ -228,6 +251,9 @@ const TITLES: Record<string, string> = {
   settle: "Settled with the winner",
   withdraw: "Returned tokens and proceeds to the vault",
   close_book: "Closed the book",
+  refund: "Refunded a losing bid",
+  refund_failed: "A refund could not be paid",
+  release: "Sent the listing's accounts back again",
   slice: "Sold a slice",
   wait: "Waiting",
   done: "Finished",
@@ -239,17 +265,18 @@ export const decisionTitle = (kind: string) => TITLES[kind] ?? kind;
 
 /** A transaction on the explorer for the cluster in use. */
 export const explorerTx = (signature: string, cluster: string) => `https://explorer.solana.com/tx/${encodeURIComponent(signature)}${cluster === "mainnet" ? "" : `?cluster=${encodeURIComponent(cluster)}`}`;
+/** An account (a pool, a wallet) on the explorer. */
+export const explorerAddress = (address: string, cluster: string) => `https://explorer.solana.com/address/${encodeURIComponent(address)}${cluster === "mainnet" ? "" : `?cluster=${encodeURIComponent(cluster)}`}`;
 
 /**
- * The report's market line: the Worker's `[unix seconds, dollars per whole
- * token]` closes as program prices (USDC atoms per 1e9 token atoms), oldest
- * first, dropping anything that is not a positive price.
+ * The report's pool price line: the agent's `[unix seconds, mid_px]` samples,
+ * already program prices, oldest first, dropping anything that is not a
+ * positive price.
  */
-export function marketLine(points: [number, number][], decimals: number): [number, number][] {
-  const scale = (1_000_000 * Number(PX_SCALE)) / 10 ** decimals;
-  return points
-    .filter(([time, close]) => Number.isFinite(time) && Number.isFinite(close) && close > 0)
-    .map(([time, close]): [number, number] => [time, close * scale])
+export function poolLine(line: unknown): [number, number][] {
+  return (Array.isArray(line) ? line : [])
+    .map((point): [number, number] => [Number(point?.[0]), Number(point?.[1])])
+    .filter(([time, px]) => Number.isFinite(time) && Number.isFinite(px) && px > 0)
     .sort((a, b) => a[0] - b[0]);
 }
 
@@ -271,3 +298,216 @@ export function biddingNote(listing: Pick<Listing, "mode" | "custody">): string 
   }
   return "Bids are in the clear on this ledger: a test configuration, not a sealed auction.";
 }
+
+/** What the UI says of every auction, whatever the listing (plan R9). */
+export const BOOK_NOTE = `A book holds at most ${MAX_BIDS} bids. A bid that is not revealed cannot win and costs nothing.`;
+
+/** "45 s", "12 min", "3 h": a span a person can read at a glance. */
+export function span(seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds));
+  return s < 120 ? `${s} s` : s < 7200 ? `${Math.floor(s / 60)} min` : `${Math.floor(s / 3600)} h`;
+}
+/** `2026-12-14 10:35 UTC`. */
+export const utc = (seconds: number) => `${new Date(seconds * 1000).toISOString().slice(0, 16).replace("T", " ")} UTC`;
+
+/** A devnet market as the seller agent measures it (`agent/API.md`, Market). */
+export interface Market {
+  mint: string;
+  symbol: string;
+  name: string;
+  pool: string;
+  decimals: number | null;
+  /** The last successful measurement; `error` says why a later one failed. */
+  measured_at: number | null;
+  mid_px: Amount | null;
+  r_token: Amount | null;
+  r_usdc: Amount | null;
+  fee_bps: number | null;
+  net_buy_qty: Amount | null;
+  error: string | null;
+}
+
+/** A pool measurement older than this is not priced from. The program refuses a reference that old too (`REF_MAX_AGE`). */
+export const MARKET_LIFETIME = REF_MAX_AGE;
+
+export interface Pool {
+  depth: Depth;
+  /** Buys less sells over the last five minutes, token atoms. */
+  flow: bigint;
+  decimals: number;
+  measuredAt: number;
+}
+
+/** The market as the pool the estimate and the preflight share, or the sentence saying why there is none. */
+export function readMarket(market: Market, now: number): Pool | string {
+  const [rToken, rUsdc, midPx, flow] = [market.r_token, market.r_usdc, market.mid_px, market.net_buy_qty].map(atoms);
+  const { decimals, fee_bps: feeBps, measured_at: at } = market;
+  const why = market.error ? `: ${market.error.replace(/\.$/, "")}.` : ".";
+  if (at === null || !rToken || !rUsdc || !midPx || flow === null || decimals === null || !Number.isInteger(decimals) || decimals < 0 || decimals > 18 ||
+      feeBps === null || !Number.isInteger(feeBps) || feeBps < 0 || feeBps >= 10_000) return `The agent has no measurement of this pool${why}`;
+  if (now - at > MARKET_LIFETIME) return `The last pool measurement is ${span(now - at)} old${why}`;
+  return { depth: { rToken: String(rToken), rUsdc: String(rUsdc), midPx: String(midPx), feeBps }, flow, decimals, measuredAt: at };
+}
+
+interface Key {
+  address: string;
+  lamports: Amount | null;
+  low_sol: boolean;
+}
+interface Holder extends Key {
+  usdc_atoms: Amount | null;
+  tokens: { mint: string; symbol: string; atoms: Amount | null }[];
+}
+
+/** `GET /v1/agent/status`. */
+export interface AgentStatus {
+  program: string;
+  cluster: string;
+  venue_name: string;
+  addresses: { agent: Key; reporter: Key | null };
+  last_tick_at: number | null;
+  tick_seconds: number;
+  mandates_live: number;
+  listings_live: number;
+  caps: {
+    live_listings: { cap: number; used: number };
+    listings_per_day: { cap: number; used: number; resets_at: number };
+    min_mandate_usdc_atoms: Amount;
+    min_sol_lamports: Amount;
+  };
+}
+
+export interface Faucet {
+  token_mint: string;
+  token_symbol: string;
+  kit: { sol_lamports: Amount; token_atoms: Amount; usdc_atoms: Amount };
+  kits: { per_day: { cap: number; used: number; resets_at: number }; per_hour: { cap: number; used: number }; total: number };
+  available: boolean;
+  /** The sentence the faucet would refuse everyone with right now. */
+  unavailable: string | null;
+}
+
+/** `GET /v1/house/status`. */
+export interface HouseStatus {
+  addresses: { house?: Holder; faucet?: Holder | null };
+  last_tick_at: number | null;
+  tick_seconds: number;
+  house: { agent: string; resale: boolean; bids_open: number } | null;
+  faucet: Faucet | null;
+}
+
+/** A mandate is funded only while the agent it names ticked this recently. */
+export const AGENT_SILENT_AFTER = 60;
+
+/** How long ago an agent last ticked, in the words the pages use. `live` is false once it is silent. */
+export function tick(lastTickAt: number | null, now: number, who = "The agent"): { live: boolean; text: string } {
+  if (lastTickAt === null) return { live: false, text: `${who} has not ticked since it started` };
+  const silent = Math.max(0, now - lastTickAt);
+  return silent > AGENT_SILENT_AFTER ? { live: false, text: `${who} has not ticked for ${span(silent)}` } : { live: true, text: `Last tick ${span(silent)} ago` };
+}
+
+/**
+ * Why a new mandate must not be signed now, or `null` when the hosted agent
+ * is the one this build names, serves this program and ticked in the last
+ * minute. A mandate naming a silent or different agent would lock tokens
+ * that nobody works.
+ */
+export function agentRefusal(status: AgentStatus | null, expected: { agent: string; program: string }, now: number): string | null {
+  if (!status) return "The agent's status could not be read, so nobody can say it is running. Nothing will be signed.";
+  const hosted = status.addresses?.agent?.address;
+  if (hosted !== expected.agent) return `The hosted agent is ${hosted ?? "unknown"}, not the ${expected.agent} this page would name. Nothing will be signed.`;
+  if (status.program !== expected.program) return `The hosted agent serves program ${status.program}, not this page's ${expected.program}. Nothing will be signed.`;
+  const { live, text } = tick(status.last_tick_at, now);
+  return live ? null : `${text}. A mandate signed now would lock tokens that nobody works. Nothing will be signed.`;
+}
+
+/** The hosted agent leaves a mandate worth less than its minimum alone: say so before the tokens are locked. */
+export function belowMinimum(status: AgentStatus | null, nominal: bigint | null): string | null {
+  const minimum = atoms(status?.caps?.min_mandate_usdc_atoms);
+  if (minimum === null || nominal === null || nominal >= minimum) return null;
+  return `The hosted agent leaves a mandate worth under ${formatQuote(minimum, 6)} at its floor alone. This one is worth ${formatQuote(nominal, 6)}. Raise the quantity or the floor.`;
+}
+
+interface Beat {
+  reachable: boolean;
+  alive: boolean;
+  status: number | null;
+  last_tick_at: number | null;
+}
+/** `GET /v1/heartbeat`: the Worker's own five-minute checks of both agents, newest first. */
+export interface Heartbeat {
+  interval_seconds: number;
+  rows: { at: number; seller: Beat; house: Beat }[];
+  seller_down_since: number | null;
+  house_down_since: number | null;
+}
+
+/** The heartbeat line of one agent: down since when, alive at the last check, or unknown. Never "up" without a recent check. */
+export function heartbeatLine(heartbeat: Heartbeat | null, who: "seller" | "house", now: number): { tone: "up" | "down" | "unknown"; text: string } {
+  const rows = heartbeat?.rows;
+  if (!heartbeat || !Array.isArray(rows)) return { tone: "unknown", text: "Heartbeat unknown: the record of checks could not be read." };
+  if (rows.length === 0) return { tone: "unknown", text: "Heartbeat unknown: no check has run yet." };
+  // More than two intervals without a row: the check itself has stopped.
+  if (now - rows[0].at > 660) return { tone: "unknown", text: `Heartbeat unknown: the five-minute check last ran ${utc(rows[0].at)}.` };
+  const since = heartbeat[`${who}_down_since`];
+  if (since === null) return { tone: "up", text: `Alive at the last check, ${utc(rows[0].at)}.` };
+  const whole = rows.length >= 12 && since === rows.at(-1)!.at;
+  return { tone: "down", text: whole ? `Down for at least an hour (every check since ${utc(since)}).` : `Down since ${utc(since)}.` };
+}
+
+/** One transaction of a mandate, as the seller agent read it from Solana. */
+export interface TrailEntry {
+  signature: string;
+  slot: number;
+  block_time: number | null;
+  /** The fee payer. */
+  signer: string;
+  ok: boolean;
+  actions: string[];
+}
+export interface Trail {
+  mandate: string;
+  read_at: number;
+  truncated: boolean;
+  /** Transactions found on chain and not read yet: missing from `trail`, wherever they belong in it, until a later answer. */
+  pending?: number;
+  trail: TrailEntry[];
+}
+
+export type SignerLabel = "owner" | "agent" | "house" | "bidder" | "other";
+
+/**
+ * Who signed each transaction of a trail. A bidder is a wallet that paid for
+ * a `place_bid` somewhere in the trail, so its reveal and refund claim carry
+ * the same label; anything else that is not the owner, the mandate's agent
+ * or the house is `other`.
+ */
+export function signerLabels(trail: readonly Pick<TrailEntry, "signer" | "actions">[], known: { owner: string; agent: string; house: string | null }): SignerLabel[] {
+  const bidders = new Set(trail.filter((entry) => entry.actions.includes("place_bid")).map((entry) => entry.signer));
+  return trail.map(({ signer }) => signer === known.owner ? "owner" : signer === known.agent ? "agent" : signer === known.house ? "house" : bidders.has(signer) ? "bidder" : "other");
+}
+
+const ACTIONS: Record<string, string> = {
+  create_mandate: "Create the mandate",
+  cancel_mandate: "Cancel the mandate",
+  close_mandate: "Close and pay out",
+  list_block: "List a block",
+  post_ref: "Post the pool reference",
+  open_auction: "Open the auction",
+  place_bid: "Place a sealed bid",
+  reveal_bid: "Reveal a bid",
+  clear: "Clear the auction",
+  settle: "Settle with the winner",
+  claim_refund: "Refund a bid",
+  withdraw_listing: "Return the listing to the vault",
+  slice_swap: "Swap a slice on Orca",
+  close_book: "Close the book",
+};
+/** What a trail row did, in words; an instruction this page does not know is shown by its name. */
+export const trailActions = (actions: readonly string[]) => actions.length ? actions.map((name) => ACTIONS[name] ?? name).join(", ") : "No Broker instruction (a token transfer)";
+
+/** The starter kit is offered to a wallet that cannot pay for a mandate or has nothing to sell. */
+export const KIT_BELOW_LAMPORTS = 3_000_000n;
+export const needsKit = (lamports: bigint, tokenAtoms: bigint) => lamports < KIT_BELOW_LAMPORTS || tokenAtoms === 0n;
+/** Kits the faucet can still give today, by its own daily count. */
+export const kitsLeft = (faucet: Faucet) => Math.max(0, faucet.kits.per_day.cap - faucet.kits.per_day.used);

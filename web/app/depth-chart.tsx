@@ -1,7 +1,8 @@
-import { dumpNow, formatPx, formatUnits, formatUsdc, type Depth } from "../features/model.ts";
+import { dumpNow, formatPx, formatQuote, formatQuotePx, formatUnits, formatUsdc, type Depth } from "../features/model.ts";
 
-/** One sale at the marked size, on the same reserves as the mandate form. */
-export function DepthChart({ depth, qty, decimals }: { depth: Depth; qty: bigint; decimals: number }) {
+/** One sale at the marked size, on the same reserves as the mandate form. `devnet` writes amounts in devUSDC, the test dollar, not in dollars. */
+export function DepthChart({ depth, qty, decimals, devnet = false }: { depth: Depth; qty: bigint; decimals: number; devnet?: boolean }) {
+  const [amount, price] = devnet ? [formatQuote, formatQuotePx] : [formatUsdc, formatPx];
   const sale = dumpNow(depth, qty);
   if (!sale) return <p>Enter a quantity to see the effect on price.</p>;
   const mid = BigInt(depth.midPx);
@@ -27,12 +28,12 @@ export function DepthChart({ depth, qty, decimals }: { depth: Depth; qty: bigint
     <div className="depth">
       <div className="estimate">
         <span>Immediate sale estimate</span>
-        <strong className="big">{formatUsdc(sale.usdc)}</strong>
+        <strong className="big">{amount(sale.usdc)}</strong>
         <div className="loss">{(sale.belowMidBps / 100).toFixed(2)}% below mid</div>
       </div>
       <div className="plot">
-        <div className="row chart-caption"><span className="grow">{formatPx(sale.px, decimals)} per token</span><span>Mid {formatPx(mid, decimals)}</span></div>
-        <svg className="curve" viewBox="0 0 446 130" role="img" aria-label={`Selling ${qtyLabel} tokens into the pool would average ${formatPx(sale.px, decimals)} each`}>
+        <div className="row chart-caption"><span className="grow">{price(sale.px, decimals)} per token</span><span>Mid {price(mid, decimals)}</span></div>
+        <svg className="curve" viewBox="0 0 446 130" role="img" aria-label={`Selling ${qtyLabel} tokens into the pool would average ${price(sale.px, decimals)} each`}>
         {[15, 50, 85, 120].map((level) => <path key={level} stroke="currentColor" opacity=".17" d={`M8 ${level}h430`} />)}
         <defs><linearGradient id="tint" x2="0" y2="1">
           <stop stopColor="currentColor" stopOpacity=".25" />

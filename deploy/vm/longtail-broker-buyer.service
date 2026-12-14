@@ -1,0 +1,51 @@
+# The hosted house buyer and the faucet on the shared VM, one process: the
+# house bids on the hosted seller's auctions and reveals its bids, the
+# faucet hands out starter kits of test tokens. Its API is on 127.0.0.1:8804
+# (Caddy publishes it, Caddyfile.broker). Installed by install.sh; the steps
+# are in docs/runbook.md, "Hosted services on the VM".
+[Unit]
+Description=Longtail Broker house buyer and faucet
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=longtail
+# Variable names in broker.env.example; the file itself is not in the repository.
+EnvironmentFile=/etc/longtail/broker.env
+Environment=BROKER_BUYER_API_ADDR=127.0.0.1:8804
+# The openings of the house's sealed bids and the faucet's counts. A bid
+# whose opening is lost cannot be revealed and cannot win: this file must
+# survive restarts.
+Environment=BROKER_DB=/var/lib/longtail/broker/buyer.sqlite
+# The key files are root's (0600) and no service user can open them. systemd
+# hands this unit its two, and only these two, in a directory of its own
+# (%d): the seller unit cannot read them, and this unit cannot read the
+# agent's or the reporter's.
+LoadCredential=house:/etc/longtail/broker/house.json
+LoadCredential=faucet:/etc/longtail/broker/faucet.json
+# systemd grants the service user its credentials by an ACL entry, so the
+# files show as mode 0440 owned by root (checked on this VM, systemd 255,
+# 14 Dec 2026), and the agent refuses a key file that group or others can
+# read. So the two credentials are copied into this unit's private /tmp
+# (PrivateTmp: no other unit sees it) with mode 0600, and the variables
+# point at the copies. The better fix is for feed-kit to accept a file under
+# $CREDENTIALS_DIRECTORY; these lines go when it does.
+ExecStartPre=/usr/bin/install -m 0600 %d/house %d/faucet /tmp
+Environment=HOUSE_KEYPAIR_FILE=/tmp/house
+Environment=FAUCET_KEYPAIR_FILE=/tmp/faucet
+ExecStart=/opt/longtail/broker/broker-agent --role house
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+# The SQLite file and its journal: the only place the service writes.
+ReadWritePaths=/var/lib/longtail/broker
+# The VM also hosts unrelated production sites: this service may not take
+# more than 512 MB or half a core from them.
+MemoryMax=512M
+CPUQuota=50%
+
+[Install]
+WantedBy=multi-user.target

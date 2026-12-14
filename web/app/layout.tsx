@@ -4,14 +4,14 @@ import localFont from "next/font/local";
 import "./globals.css";
 import { Attribution } from "./attribution.tsx";
 import { Navigation } from "./navigation.tsx";
-import { Providers } from "./providers.tsx";
-import { SessionButton } from "./session-button.tsx";
+import { Configured, Providers } from "./providers.tsx";
+import { WalletMenu } from "./wallet-menu.tsx";
 
 const heading = localFont({ src: "./type/Montserrat-SemiBold.otf", weight: "600", variable: "--display" });
 
 export const metadata: Metadata = {
   title: "Broker · Block sales on Solana",
-  description: "Sell a thinly traded token without dumping it: a sealed-bid block sale, then slices, inside limits you set.",
+  description: "Sell a thinly traded token without dumping it: a sealed-bid block sale, then slices, inside limits you set. On Solana devnet, with test tokens.",
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
@@ -27,9 +27,10 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
               Broker
             </Link>
             <Navigation />
-            <SessionButton />
+            <WalletMenu />
           </header>
-          <main>{children}</main>
+          <main><Configured>{children}</Configured></main>
+          <p className="network">Solana devnet. Test tokens only: devUSDC is Orca’s devnet test dollar, not Circle USDC. Sales run on Orca Whirlpools (devnet).</p>
           <footer className="site">
             <Attribution />
           </footer>

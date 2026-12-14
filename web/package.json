@@ -9,7 +9,8 @@
     "build": "next build",
     "dev:vinext": "vinext dev --port 3001",
     "build:vinext": "vinext build",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "cd .. && pnpm exec vitest run web/features"
   },
   "dependencies": {
     "@privy-io/react-auth": "3.42.0",

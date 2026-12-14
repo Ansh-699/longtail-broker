@@ -5,20 +5,20 @@ import { describe, expect, it } from "vitest";
 import { ATTRIBUTION } from "../../worker/src/coingecko.ts";
 
 // The hackathon's rule, checked on the source: wherever CoinGecko data is
-// shown, "Data by CoinGecko API" links to CoinGecko's API page and, since
-// all of Broker's market data comes from the onchain endpoints, "On-chain
-// data provided by GeckoTerminal" links to GeckoTerminal. The built pages
-// are checked the same way by the smoke test (README, Verification).
+// shown, "Data by CoinGecko API" links to CoinGecko's API page and, since it
+// comes from the onchain endpoints, "On-chain data provided by GeckoTerminal"
+// links to GeckoTerminal. Only the mainnet reference panel shows CoinGecko
+// data: every devnet figure is the seller agent's own measurement of a pool.
 const APP = new URL("../app/", import.meta.url).pathname;
 const read = (path: string) => readFileSync(join(APP, path), "utf8");
-/** Every `page.tsx` under `app/`, relative to it. */
-function pages(dir = ""): string[] {
+/** Every `.tsx` under `app/`, relative to it. */
+function sources(dir = ""): string[] {
   return readdirSync(join(APP, dir), { withFileTypes: true }).flatMap((entry) =>
-    entry.isDirectory() ? pages(join(dir, entry.name)) : entry.name === "page.tsx" ? [join(dir, entry.name)] : [],
+    entry.isDirectory() ? sources(join(dir, entry.name)) : entry.name.endsWith(".tsx") ? [join(dir, entry.name)] : [],
   );
 }
-/** The hooks that bring CoinGecko data, or figures derived from it, onto a page. */
-const COINGECKO_DATA = /\b(useToken|useDepth|useChart|useReport|useDecisions)\(/;
+/** What brings CoinGecko data onto a page. */
+const COINGECKO_DATA = /\b(useReference|fetchReference)\(/;
 
 describe("CoinGecko attribution", () => {
   it("says both lines, each linked to its source", () => {
@@ -33,10 +33,13 @@ describe("CoinGecko attribution", () => {
     expect(read("layout.tsx")).toMatch(/<footer[^>]*>\s*<Attribution \/>\s*<\/footer>/);
   });
 
-  it("is beside the data on every page that shows CoinGecko data", () => {
-    const shown = pages().filter((page) => COINGECKO_DATA.test(read(page)));
-    expect(shown.length).toBeGreaterThanOrEqual(3);
-    for (const page of shown) expect(read(page), page).toContain("<Attribution />");
+  it("is beside the data in every component that shows CoinGecko data, and that data is marked as not used", () => {
+    const shown = sources().filter((file) => COINGECKO_DATA.test(read(file)));
+    expect(shown).toEqual(["market.tsx"]);
+    for (const file of shown) expect(read(file), file).toContain("<Attribution />");
+    expect(read("market.tsx")).toContain("Mainnet data from CoinGecko. Not used for execution.");
+    // The panel is on the overview and nowhere it could be taken for a devnet price.
+    expect(sources().filter((file) => read(file).includes("<Reference />"))).toEqual(["page.tsx"]);
   });
 
   it("travels with every display answer of the Worker", () => {

@@ -75,8 +75,6 @@ const [DATA_PORT, API_PORT] = [18791, 18790];
 
 const o = options({ program: process.env.BROKER_PROGRAM_ID, swap: "", "agent-bin": "", "data-dir": "", authority: "", door: "http://127.0.0.1:6699" });
 const priv = o.has("private");
-const browser = o.has("browser");
-if (browser && (priv || o.l1 !== "http://127.0.0.1:19999")) throw new Error("Use scripts/browser-validator.sh for Chrome");
 o.er = o.get("er") ?? "http://127.0.0.1:7799";
 const VALIDATOR = "mAGicPQYBMvcYveUZA5F5UNNwyHvfYh5xkLS2Fr1mev";
 if (![o.l1, ...(priv ? [o.er, o.door] : [])].every(url => ["127.0.0.1", "localhost", "[::1]"].includes(new URL(url).hostname))) throw new Error("this script is for a local validator only: --l1 localnet");
@@ -101,9 +99,7 @@ async function wallet(seed = crypto.getRandomValues(new Uint8Array(32))) {
 // The upgrade authority's throwaway keypair file: its first 32 bytes are the seed.
 const admin = await wallet(Uint8Array.from(JSON.parse(readFileSync(o.authority, "utf8")).slice(0, 32)));
 const [owner, keen, cautious] = await Promise.all([wallet(), wallet(), wallet()]);
-const [agent, tokenMint, usdcMint] = await Promise.all(["agent", "tokenMint", "usdcMint"].map(role =>
-  browser ? wallet(Uint8Array.from(JSON.parse(readFileSync(`${o["data-dir"]}/${role}.json`, "utf8")).slice(0, 32))) : wallet()
-));
+const [agent, tokenMint, usdcMint] = await Promise.all([wallet(), wallet(), wallet()]);
 const [T, U] = [tokenMint.address, usdcMint.address];
 const pool = await pda(swap, ["pool"]);
 
@@ -175,7 +171,6 @@ const server = createServer(async (request, response) => {
 });
 await new Promise((resolve) => server.listen(DATA_PORT, "127.0.0.1", resolve));
 
-let ui;
 const children = [];
 function run(role, env) {
   const child = spawn(o["agent-bin"], ["--role", role], { env: { PATH: process.env.PATH, RUST_LOG: "info", BROKER_PROGRAM_ID: program, L1_RPC_URL: o.l1, ...env }, stdio: ["ignore", "pipe", "pipe"] });
@@ -238,23 +233,20 @@ try {
 
   const slot = await rpc.getSlot({ commitment: "confirmed" }).send();
   const now = BigInt(await rpc.getBlockTime(slot).send());
-  let mandate = await broker.mandatePda(program, owner.address, 0);
+  const mandate = await broker.mandatePda(program, owner.address, 0);
   // Ten minutes: the default 15-minute auction does not fit, so the rules pick the 5-minute one.
-  if (!browser) await step("create_mandate", [await broker.createMandate(program, { owner: owner.address, id: 0, agent: agent.address, mint: T, usdcMint: U, qtyTotal: 1_000n * TOKEN, minPx: 800_000, maxSliceQty: 50n * TOKEN, minGap: 20, expiry: now + 600n })], owner.signer);
+  await step("create_mandate", [await broker.createMandate(program, { owner: owner.address, id: 0, agent: agent.address, mint: T, usdcMint: U, qtyTotal: 1_000n * TOKEN, minPx: 800_000, maxSliceQty: 50n * TOKEN, minGap: 20, expiry: now + 600n })], owner.signer);
 
   // --- the agents ------------------------------------------------------------
   console.log("starting the seller and two buyers");
   const worker = `http://127.0.0.1:${DATA_PORT}`;
   const door = priv ? { TEE_RPC_URL: o.door } : {};
-  run("seller", { ...door, AGENT_KEYPAIR_JSON: agent.json, REPORTER_KEYPAIR_JSON: admin.json, WORKER_URL: worker, WORKER_SERVICE_TOKEN: SERVICE_TOKEN, JUPITER_API_URL: `${worker}/jup`, BROKER_DB: `${o["data-dir"]}/decisions.sqlite`, BROKER_API_ADDR: `127.0.0.1:${API_PORT}` });
+  // On a single ledger the seller refuses to start without a venue: this server's /v1/fixtures.
+  // The private rollup run leaves it unset and reads /v1/cg, as a rollup does.
+  const venue = priv ? {} : { BROKER_VENUE: "fixture" };
+  run("seller", { ...door, ...venue, AGENT_KEYPAIR_JSON: agent.json, REPORTER_KEYPAIR_JSON: admin.json, WORKER_URL: worker, WORKER_SERVICE_TOKEN: SERVICE_TOKEN, JUPITER_API_URL: `${worker}/jup`, BROKER_DB: `${o["data-dir"]}/decisions.sqlite`, BROKER_API_ADDR: `127.0.0.1:${API_PORT}` });
   run("buyer", { ...door, BROKER_DB: `${o["data-dir"]}/bids.sqlite`, BUYER_KEYPAIRS_JSON: `[${keen.json},${cautious.json}]` });
 
-  if (browser) {
-    const { validatorBrowser } = await import("./validator-browser.mjs");
-    ui = await validatorBrowser({run: o["data-dir"], rpc: o.l1, signer: owner.signer, mint: T, program,
-      market: worker, api: `http://127.0.0.1:${API_PORT}`, service: SERVICE_TOKEN });
-    mandate = ui.mandate;
-  }
   const { listing, book } = await broker.listingAccounts(program, mandate, 0);
   const read = async (account, decode) => {
     const found = await accountBytes(rpc, account);
@@ -282,10 +274,6 @@ try {
   // The agent's own account of it, through its API, while it is still running. The pause lets it
   // finish writing the row of the slice that has just landed.
   await wait(2500);
-  if (ui) {
-    const { finish } = await import("./validator-browser.mjs");
-    await finish(ui, { program, agent, owner, T, U, step, rpc, read, balance });
-  }
   const api = (path, token) => fetch(`http://127.0.0.1:${API_PORT}${path}`, { headers: token ? { "x-service-token": token } : {} });
   const refusals = [(await api(`/mandates/${mandate}/decisions`)).status, (await api(`/mandates/${mandate}/report`, "wrong")).status];
   const { decisions } = await (await api(`/mandates/${mandate}/decisions`, SERVICE_TOKEN)).json();
@@ -361,5 +349,4 @@ try {
   }
 } finally {
   stop();
-  await ui?.stop();
 }

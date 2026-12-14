@@ -3,7 +3,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Address, Instruction } from "@solana/kit";
 import type { SigningWallet } from "rollup-kit-web";
-import { fetchChart, fetchDecisions, fetchDepth, fetchMandate, fetchMandates, fetchReport, fetchToken, send } from "./chain.ts";
+import type { MarketSymbol } from "../../worker/src/coingecko.ts";
+import { fetchActivity, fetchAgentStatus, fetchDecisions, fetchHeartbeat, fetchHoldings, fetchHouseStatus, fetchMandate, fetchMandates, fetchMarkets, fetchOpenAuctions, fetchReference, fetchReport, fetchTrail, send } from "./chain.ts";
 
 /** Calls `read` now and every `intervalMs`; a change of `key` drops the old value. */
 export function usePolled<T>(read: () => Promise<T>, intervalMs: number, key: string) {
@@ -49,12 +50,26 @@ export function useNow(): number {
 
 export const useMandates = (owner: Address | null) => usePolled(async () => (owner ? fetchMandates(owner) : []), 10_000, owner ?? "");
 export const useMandate = (key: Address) => usePolled(() => fetchMandate(key), 5_000, key);
-export const useDecisions = (mandate: string) => usePolled(() => fetchDecisions(mandate), 5_000, mandate);
+export const useAuctions = () => usePolled(fetchOpenAuctions, 15_000, "auctions");
+/** `null` while no wallet or token is chosen. */
+export const useHoldings = (owner: Address | null, mint: Address | null) => usePolled(async () => (owner && mint ? fetchHoldings(owner, mint) : null), 10_000, `${owner ?? ""}:${mint ?? ""}`);
+// The Worker keeps these answers for 10 to 30 seconds, so asking sooner brings nothing new.
+export const useDecisions = (mandate: string) => usePolled(() => fetchDecisions(mandate), 10_000, mandate);
 export const useReport = (mandate: string) => usePolled(() => fetchReport(mandate), 15_000, mandate);
-/** `null` while no token is chosen. Asked every 30 seconds, which is how long the Worker keeps an answer. */
-export const useToken = (mint: string | null) => usePolled(async () => (mint ? fetchToken(mint) : null), 30_000, mint ?? "");
-export const useChart = (mint: string | null) => usePolled(async () => (mint ? fetchChart(mint) : null), 60_000, mint ?? "");
-export const useDepth = (mint: string | null, decimals: number | null) => usePolled(async () => (mint && decimals !== null ? fetchDepth(mint, decimals) : null), 30_000, `${mint ?? ""}:${decimals ?? ""}`);
+/** The agent reads a long trail a few transactions per answer: ask again soon while some are `pending`. */
+export function useTrail(mandate: string) {
+  const [pending, setPending] = useState(false);
+  const trail = usePolled(() => fetchTrail(mandate), pending ? 5_000 : 30_000, mandate);
+  const more = (trail.data?.pending ?? 0) > 0;
+  useEffect(() => setPending(more), [more]);
+  return trail;
+}
+export const useMarkets = () => usePolled(fetchMarkets, 15_000, "markets");
+export const useAgentStatus = () => usePolled(fetchAgentStatus, 15_000, "agent");
+export const useHouseStatus = () => usePolled(fetchHouseStatus, 30_000, "house");
+export const useHeartbeat = () => usePolled(fetchHeartbeat, 60_000, "heartbeat");
+export const useActivity = () => usePolled(() => fetchActivity(50), 20_000, "activity");
+export const useReference = (symbol: MarketSymbol) => usePolled(() => fetchReference(symbol), 60_000, symbol);
 
 export interface ActionState {
   busy: boolean;
@@ -70,7 +85,7 @@ export function useAction(wallet: SigningWallet, afterwards?: () => void) {
     async (build: () => Promise<Instruction[]> | Instruction[]): Promise<string | null> => {
       if (sending.current) return null;
       if (!wallet.address) {
-        setState({ busy: false, error: "Log in first: the wallet is not ready to sign.", signature: null });
+        setState({ busy: false, error: "Connect a wallet first: nothing here can sign.", signature: null });
         return null;
       }
       sending.current = true;

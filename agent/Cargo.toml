@@ -31,8 +31,8 @@ base64 = "0.22"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2"] }
 # Already used by rustls. Privy request authorization and wallet signatures.
 ring = "0.17"
-# Links the system libsqlite3. Add the `bundled` feature to build it in.
-rusqlite = "0.32"
+# SQLite is built in (`bundled`), so the VM needs no libsqlite3.
+rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync", "signal", "net"] }

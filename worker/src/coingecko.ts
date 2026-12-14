@@ -1,28 +1,18 @@
 /**
- * CoinGecko for the Worker: the proxy the agent polls through, and the two
- * display reads the app makes. The API key lives here and nowhere else.
- *
- * Nothing is stored: answers are kept in this isolate's memory for at most
- * 30 seconds, and every display answer carries the attribution line.
+ * CoinGecko for the Worker: the mainnet JUP and PRCL reference shown beside
+ * the devnet markets. Nothing on devnet is priced or executed from it. The
+ * API key lives in the Worker and nowhere else, and every answer carries the
+ * attribution line.
  */
 
 /** CoinGecko's attribution, on every display answer. All of it comes from the onchain endpoints, hence both lines. */
 export const ATTRIBUTION = "Data by CoinGecko API (https://www.coingecko.com/en/api). On-chain data provided by GeckoTerminal (https://www.geckoterminal.com)";
 export const PRO_BASE = "https://pro-api.coingecko.com/api/v3/";
-/** How long a display answer is reused, in milliseconds. */
-export const DISPLAY_TTL_MS = 30_000;
 /** Pools taken into the depth estimate: the deepest five, as the agent does. */
 export const MAX_POOLS = 5;
 /** Used for a pool that does not state its fee: 0.30%. */
 export const DEFAULT_FEE_BPS = 30;
 const PX_SCALE = 1_000_000_000n;
-
-/** The agent may read only what it needs: the onchain endpoints. */
-export function proxyPath(pathname: string): string | null {
-  const path = pathname.replace(/^\/v1\/cg\//, "");
-  if (path === pathname || path.includes("..") || path.includes("//")) return null;
-  return /^onchain\/networks\/[a-z0-9-]+\/(tokens|pools)\/[A-Za-z0-9,_/-]+$/.test(path) ? path : null;
-}
 
 /** A Solana address, by shape. */
 export const isMint = (text: string) => /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(text);
@@ -40,30 +30,6 @@ const related = (resource: Json, name: string): string | null => {
   return typeof id === "string" ? id.slice(id.indexOf("_") + 1) : null;
 };
 
-export interface TokenDisplay {
-  mint: string;
-  name: string | null;
-  symbol: string | null;
-  decimals: number | null;
-  priceUsd: number | null;
-  image: string | null;
-  attribution: string;
-}
-
-/** `/onchain/networks/solana/tokens/{mint}` as what the form shows. */
-export function tokenDisplay(mint: string, body: Json): TokenDisplay {
-  const a = body?.data?.attributes ?? {};
-  return {
-    mint,
-    name: typeof a.name === "string" ? a.name : null,
-    symbol: typeof a.symbol === "string" ? a.symbol : null,
-    decimals: Number.isInteger(a.decimals) ? a.decimals : null,
-    priceUsd: number(a.price_usd),
-    image: typeof a.image_url === "string" && a.image_url.startsWith("https://") ? a.image_url : null,
-    attribution: ATTRIBUTION,
-  };
-}
-
 export interface Depth {
   /** Token atoms, as a decimal string. */
   rToken: string;
@@ -75,22 +41,6 @@ export interface Depth {
   /** The pools that went in: the dollars on their other side and their own price for the token. */
   pools: { address: string; name: string | null; dex: string | null; dollars: number; priceUsd: number; feeBps: number }[];
   attribution: string;
-}
-
-/** Pools whose composition is asked for: as `agent/src/depth.rs`. */
-export const CANDIDATES = 10;
-
-/**
- * The addresses to ask `pools/multi` for, largest reserve first, from a
- * token's pool list (`tokens/{mint}/pools`). That list carries no
- * composition, whatever the query says (live test, 10 Dec 2026).
- */
-export function candidates(body: Json): string[] {
-  const listed = (Array.isArray(body?.data) ? body.data : [])
-    .map((resource: Json) => ({ address: resource?.attributes?.address, reserve: number(resource?.attributes?.reserve_in_usd) ?? 0 }))
-    .filter((pool: { address: unknown }) => typeof pool.address === "string" && pool.address !== "");
-  listed.sort((x: { reserve: number }, y: { reserve: number }) => y.reserve - x.reserve);
-  return listed.slice(0, CANDIDATES).map((pool: { address: string }) => pool.address);
 }
 
 /**
@@ -134,30 +84,6 @@ export function depth(mint: string, decimals: number, body: Json): Depth | null 
     pools,
     attribution: ATTRIBUTION,
   };
-}
-
-export interface Chart {
-  /** The pool the candles are from: the largest reserve in the token's pool list. */
-  pool: string;
-  /** `[unix seconds, close in dollars]`, oldest first. */
-  points: [number, number][];
-  attribution: string;
-}
-
-/**
- * A pool's OHLCV answer (`pools/{pool}/ohlcv/{timeframe}`,
- * `data.attributes.ohlcv_list` rows of `[time, open, high, low, close,
- * volume]`, newest first) as the report's market line.
- */
-export function chart(pool: string, body: Json): Chart {
-  const rows = body?.data?.attributes?.ohlcv_list;
-  const points: [number, number][] = [];
-  for (const row of Array.isArray(rows) ? rows : []) {
-    const [time, close] = [number(row?.[0]), number(row?.[4])];
-    if (time !== null && close !== null && close > 0) points.push([time, close]);
-  }
-  points.sort((x, y) => x[0] - y[0]);
-  return { pool, points, attribution: ATTRIBUTION };
 }
 
 /** Fixed, six-decimal Solana mints and direct USDC pools. No user-defined upstream URLs. */

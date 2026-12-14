@@ -50,6 +50,10 @@ pub struct Report {
     /// Achieved over the estimate, in bps of the estimate.
     pub difference_bps: Option<i64>,
     pub fills: Vec<Fill>,
+    /// The token's pool price while the mandate ran, `[ts, mid_px]` oldest
+    /// first, from the agent's own measurements (`market_samples`). Filled
+    /// in by the API; empty when nothing was sampled.
+    pub line: Vec<(i64, u64)>,
     pub note: &'static str,
 }
 
@@ -109,6 +113,7 @@ pub fn report(totals: &Totals, decisions: &[Decision]) -> Report {
         dump_qty,
         difference_bps,
         fills,
+        line: vec![],
         note: ESTIMATE_NOTE,
     }
 }
@@ -174,6 +179,11 @@ mod tests {
         );
         assert_eq!(r.fills[2].qty, 20 * TOKEN, "amounts written as strings count too");
         assert!(r.note.contains("understates"));
+        // The price line travels as pairs.
+        let mut with_line = r.clone();
+        with_line.line = vec![(1_000, 10_038), (1_060, 10_040)];
+        assert_eq!(serde_json::to_value(&with_line).unwrap()["line"], json!([[1_000, 10_038], [1_060, 10_040]]));
+        assert_eq!(serde_json::to_value(&r).unwrap()["line"], json!([]));
     }
 
     /// In rollup mode `withdraw_listing` runs as the action `settle`

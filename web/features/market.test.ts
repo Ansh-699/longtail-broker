@@ -1,80 +1,148 @@
-import { inspectSlice, observe } from "../../worker/src/watch.ts";
-import { afterAll, describe, expect, it, vi } from "vitest";
-import { ATTRIBUTION, JUP, JUP_POOLS, PRCL, PRCL_POOLS, QUOTE_LIFETIME, type Snapshot } from "../../worker/src/coingecko.ts";
-import { dumpNow } from "./model.ts";
+import { describe, expect, it } from "vitest";
+import { inspectSlice } from "../../worker/src/watch.ts";
+import { agentRefusal, belowMinimum, heartbeatLine, kitsLeft, needsKit, readMarket, signerLabels, span, tick, trailActions, utc, type AgentStatus, type Faucet, type Heartbeat, type Market } from "./model.ts";
 
-vi.stubEnv("NEXT_PUBLIC_BROKER_REHEARSAL", "1");
-vi.stubEnv("NEXT_PUBLIC_BROKER_SAME_ORIGIN", "1");
-afterAll(() => vi.unstubAllEnvs());
-const { DEFAULT_TERMS, REPLAY_LIFETIME, loadPractice, readShorthand, rehearse, validQuote } = await import("./rehearsal.ts");
-
-const started = 1_800_000_000;
-const quote: Snapshot = {
-  ...JUP, attribution: ATTRIBUTION, asOf: started, midPx: "250000000", feeBps: 30,
-  rToken: "400000000000", rUsdc: "100000000000", netBuyUsd: -10, flow: "0",
-  pools: [{address: JUP_POOLS[0], dex: "dex", priceUsd: 0.25, dollars: 100000, feeBps: 30, name: "JUP / USDC"}],
+const NOW = 1_797_243_000;
+/** devSAMO as the seller agent reports it (`agent/API.md`). */
+const market: Market = {
+  mint: "Mint1", symbol: "devSAMO", name: "Orca devnet SAMO", pool: "Pool1", decimals: 9, measured_at: NOW - 10,
+  mid_px: 10_038, r_token: "31290000000000000", r_usdc: 314_089_020_000, fee_bps: 20, net_buy_qty: 0, error: null,
 };
-const plan = { quote, started, input: { ...DEFAULT_TERMS, minPrice: "0.2375" }, steps: [] };
 
-describe("market-backed simulations", () => {
-  it("prices JUP with the opening reserves and pauses slicing when five-minute net demand is negative", () => {
-    expect(readShorthand("Sell 1,000 FIXT over 48 hours at $0.20 or higher")).toBeNull();
-    expect(readShorthand("Sell 1,000 JUP over 48 hours at $0.20 or higher")).toBeTruthy();
-    const held = rehearse(plan, "observed");
-    expect(held.line[0]).toEqual([started, 0.25]);
-    expect(held.terms.qtyTotal).toBe(1_000_000_000n);
-    expect(held.report.dump_px).toBe(String(dumpNow(quote, held.terms.qtyTotal)?.px));
-    expect(held.report.sold_in_slices).toBe("0");
-    expect(held.decisions.at(-1)?.text).toContain("No net buying");
-    const replay = loadPractice(JSON.stringify({ ...plan, steps: held.replay }), started + 900);
-    expect(rehearse(replay!)).toEqual(held);
-    expect(rehearse(replay!, "normal").phase).toBe("Sold");
+describe("a devnet market", () => {
+  it("is the pool the estimate and the preflight share while its measurement is fresh", () => {
+    expect(readMarket(market, NOW)).toEqual({ depth: { rToken: "31290000000000000", rUsdc: "314089020000", midPx: "10038", feeBps: 20 }, flow: 0n, decimals: 9, measuredAt: NOW - 10 });
+    // The program refuses a reference older than 120 seconds; so does the form.
+    expect(readMarket({ ...market, measured_at: NOW - 120 }, NOW)).toHaveProperty("depth");
+    expect(readMarket({ ...market, measured_at: NOW - 121 }, NOW)).toBe("The last pool measurement is 2 min old.");
   });
 
-  it("keeps a PRCL order in its own market through replay, payout and reporting", () => {
-    const prcl: Snapshot = {
-      ...quote, ...PRCL, midPx: "5000000", rToken: "2000000000000", rUsdc: "10000000000",
-      pools: [{...quote.pools[0], address: PRCL_POOLS[0], priceUsd: 0.005, dollars: 10000, name: "PRCL / USDC"}],
-    };
-    expect(validQuote(prcl, started)).toBe(true);
-    expect(validQuote({ ...prcl, pools: quote.pools }, started)).toBe(false);
-    expect(validQuote({ ...prcl, mint: JUP.mint }, started)).toBe(false);
-    expect(validQuote({ ...quote, pools: [quote.pools[0], quote.pools[0]] }, started)).toBe(false);
-    expect(readShorthand("Sell 1,000 JUP over 48 hours at $0.004 or higher", PRCL.symbol)).toBeNull();
-    const input = readShorthand("Sell 1,000 PRCL over 48 hours at $0.004 or higher", PRCL.symbol)!;
-    const sale = { ...plan, quote: prcl, input };
-    const result = rehearse(sale, "normal");
-    expect(result.phase).toBe("Sold");
-    expect(result.report.dump_px).toBe(String(dumpNow(prcl, result.terms.qtyTotal)?.px));
-    const replay = loadPractice(JSON.stringify({ ...sale, steps: [...result.replay, "close"] }), started + 900);
-    expect(replay?.quote?.mint).toBe(PRCL.mint);
-    const paid = rehearse(replay!);
-    expect(paid.phase).toBe("Closed");
-    expect(paid.decisions.at(-1)?.text).toContain("PRCL");
-    expect(JSON.stringify(paid.decisions)).not.toContain("JUP");
-    expect(paid.report).toEqual(result.report);
+  it("says why there is no price instead of pricing from a failed or missing measurement", () => {
+    expect(readMarket({ ...market, measured_at: NOW - 400, error: "the RPC is rate limiting the agent (HTTP 429)" }, NOW)).toBe("The last pool measurement is 6 min old: the RPC is rate limiting the agent (HTTP 429).");
+    const never = { ...market, measured_at: null, mid_px: null, r_token: null, r_usdc: null, fee_bps: null, net_buy_qty: null };
+    expect(readMarket(never, NOW)).toBe("The agent has no measurement of this pool.");
+    expect(readMarket({ ...never, error: "the pool account is missing." }, NOW)).toBe("The agent has no measurement of this pool: the pool account is missing.");
+    for (const change of [{ r_token: 0 }, { r_usdc: "0" }, { mid_px: 0 }, { fee_bps: 10_000 }, { fee_bps: 0.5 }, { decimals: null }, { decimals: 19 }, { net_buy_qty: -1 }, { r_token: "many" }]) {
+      expect(readMarket({ ...market, ...change }, NOW), JSON.stringify(change)).toBe("The agent has no measurement of this pool.");
+    }
   });
 
-  it("sells at most ten percent of measured volume in a slice", () => {
-    const result = rehearse({ ...plan, quote: { ...quote, netBuyUsd: 10, flow: "40000000" }, steps: ["observed", "observed"] });
-    expect(result.report.sold_in_slices).toBe("4000000");
-  });
-
-  it("requires a current quote when opening, then expires the saved snapshot", () => {
-    expect(validQuote(quote, started + QUOTE_LIFETIME)).toBe(false);
-    expect(validQuote({ ...quote, mint: "FIXT" }, started)).toBe(false);
-    expect(validQuote({ ...quote, pools: [{ address: "unrelated" }] }, started)).toBe(false);
-    expect(validQuote({ ...quote, rToken: "0" }, started)).toBe(false);
-    expect(loadPractice(JSON.stringify({ ...plan, quote: null }), started)).toBeNull();
-    expect(loadPractice(JSON.stringify({ ...plan, started: started + QUOTE_LIFETIME }), started + 900)).toBeNull();
-    expect(loadPractice(JSON.stringify(plan), started + REPLAY_LIFETIME)).toBeNull();
+  it("runs the agent's slice rules on that pool: a tenth of net buying, the cap, 50 bps of impact, the floor", () => {
+    const pool = readMarket({ ...market, net_buy_qty: 600_000_000_000 }, NOW);
+    if (typeof pool === "string") throw new Error(pool);
+    const [left, cap, floor] = [1_000_000_000_000n, 50_000_000_000n, 9_536n];
+    expect(inspectSlice(left, cap, pool.flow, pool.depth, floor)).toMatchObject({ reason: "eligible", qty: 50_000_000_000n, impact: 1 });
+    expect(inspectSlice(left, cap, 0n, pool.depth, floor)).toMatchObject({ reason: "flow", qty: 0n, out: null });
+    expect(inspectSlice(left, 0n, pool.flow, pool.depth, floor).reason).toBe("disabled");
+    expect(inspectSlice(left, cap, pool.flow, { ...pool.depth, rToken: "5000000000000" }, floor).reason).toBe("impact");
+    expect(inspectSlice(left, cap, pool.flow, pool.depth, 10_039n).reason).toBe("floor");
   });
 });
 
-it("audits both sides of the scheduled slice decision without advancing the mandate", () => {
-  expect(observe(quote)).toMatchObject({reason:"flow",qty:"0",out:null});
-  expect(observe({...quote,flow:"600000000"})).toMatchObject({qty:"50000000",reason:"eligible",impact:2});
-  expect(inspectSlice(1000n,0n,1000n,quote,1n).reason).toBe("disabled");
-  expect(inspectSlice(1000n,100n,1000n,{...quote,rToken:"5000"},1n).reason).toBe("impact");
-  expect(inspectSlice(1000n,100n,1000n,quote,9999999999n).reason).toBe("floor");
+const status = (change: Partial<AgentStatus> = {}): AgentStatus => ({
+  program: "Program1", cluster: "devnet", venue_name: "Orca Whirlpools",
+  addresses: { agent: { address: "Agent1", lamports: 812_345_678, low_sol: false }, reporter: null },
+  last_tick_at: NOW - 5, tick_seconds: 15, mandates_live: 2, listings_live: 1,
+  caps: { live_listings: { cap: 6, used: 1 }, listings_per_day: { cap: 20, used: 3, resets_at: NOW + 3600 }, min_mandate_usdc_atoms: 50_000, min_sol_lamports: 50_000_000 },
+  ...change,
+});
+const expected = { agent: "Agent1", program: "Program1" };
+
+describe("the hosted agent", () => {
+  it("is live for a minute after a tick, and silent in so many words after that", () => {
+    expect(tick(NOW - 8, NOW)).toEqual({ live: true, text: "Last tick 8 s ago" });
+    expect(tick(NOW - 60, NOW).live).toBe(true);
+    expect(tick(NOW - 61, NOW)).toEqual({ live: false, text: "The agent has not ticked for 61 s" });
+    expect(tick(NOW - 900, NOW, "The house agent")).toEqual({ live: false, text: "The house agent has not ticked for 15 min" });
+    expect(tick(null, NOW)).toEqual({ live: false, text: "The agent has not ticked since it started" });
+    // A clock a little ahead of the agent's is not a negative silence.
+    expect(tick(NOW + 3, NOW)).toEqual({ live: true, text: "Last tick 0 s ago" });
+    expect([span(119), span(120), span(7199), span(7200)]).toEqual(["119 s", "2 min", "119 min", "2 h"]);
+  });
+
+  it("lets a mandate be signed only for the agent this build names, on this program, ticking now", () => {
+    expect(agentRefusal(status(), expected, NOW)).toBeNull();
+    expect(agentRefusal(null, expected, NOW)).toMatch(/could not be read.*Nothing will be signed/);
+    expect(agentRefusal(status({ last_tick_at: NOW - 75 }), expected, NOW)).toBe("The agent has not ticked for 75 s. A mandate signed now would lock tokens that nobody works. Nothing will be signed.");
+    expect(agentRefusal(status({ last_tick_at: null }), expected, NOW)).toMatch(/^The agent has not ticked since it started\./);
+    expect(agentRefusal(status(), { ...expected, agent: "Agent2" }, NOW)).toBe("The hosted agent is Agent1, not the Agent2 this page would name. Nothing will be signed.");
+    expect(agentRefusal(status(), { ...expected, program: "Program2" }, NOW)).toMatch(/serves program Program1, not this page's Program2/);
+    // A status with no agent in it names nobody: refuse.
+    expect(agentRefusal({ ...status(), addresses: {} } as never, expected, NOW)).toMatch(/^The hosted agent is unknown/);
+  });
+
+  it("says before the tokens are locked that it leaves a mandate under its minimum alone", () => {
+    expect(belowMinimum(status(), 50_000n)).toBeNull();
+    expect(belowMinimum(status(), 47_680n)).toBe("The hosted agent leaves a mandate worth under 0.05 devUSDC at its floor alone. This one is worth 0.04768 devUSDC. Raise the quantity or the floor.");
+    expect(belowMinimum(null, 1n)).toBeNull();
+    expect(belowMinimum(status(), null)).toBeNull();
+  });
+});
+
+describe("the heartbeat", () => {
+  const beat = (alive: boolean) => ({ reachable: alive, alive, status: alive ? 200 : null, last_tick_at: alive ? NOW - 20 : null });
+  const row = (ago: number, seller: boolean, house = true) => ({ at: NOW - ago, seller: beat(seller), house: beat(house) });
+  const heartbeat = (rows: Heartbeat["rows"], seller: number | null = null, house: number | null = null): Heartbeat => ({ interval_seconds: 300, rows, seller_down_since: seller, house_down_since: house });
+
+  it("says since when an agent has been down, from the Worker's own checks", () => {
+    const rows = [row(30, false), row(330, false), row(630, true)];
+    expect(heartbeatLine(heartbeat(rows, NOW - 330), "seller", NOW)).toEqual({ tone: "down", text: `Down since ${utc(NOW - 330)}.` });
+    expect(heartbeatLine(heartbeat(rows, NOW - 330), "house", NOW)).toEqual({ tone: "up", text: `Alive at the last check, ${utc(NOW - 30)}.` });
+    expect(utc(NOW - 330)).toBe("2026-12-14 10:04 UTC");
+  });
+
+  it("says at least an hour when every one of the twelve checks found it down", () => {
+    const rows = Array.from({ length: 12 }, (_, i) => row(30 + i * 300, true, false));
+    expect(heartbeatLine(heartbeat(rows, null, rows[11].at), "house", NOW).text).toBe(`Down for at least an hour (every check since ${utc(rows[11].at)}).`);
+    // Eleven down after one alive is a known start, not "at least".
+    expect(heartbeatLine(heartbeat(rows, null, rows[10].at), "house", NOW).text).toBe(`Down since ${utc(rows[10].at)}.`);
+  });
+
+  it("is unknown, never up, when there is no recent check to go by", () => {
+    expect(heartbeatLine(null, "seller", NOW).tone).toBe("unknown");
+    expect(heartbeatLine(heartbeat([]), "seller", NOW)).toEqual({ tone: "unknown", text: "Heartbeat unknown: no check has run yet." });
+    // The newest row is older than eleven minutes: the cron itself has stopped.
+    expect(heartbeatLine(heartbeat([row(660, true)]), "seller", NOW).tone).toBe("up");
+    expect(heartbeatLine(heartbeat([row(661, true)]), "seller", NOW)).toEqual({ tone: "unknown", text: `Heartbeat unknown: the five-minute check last ran ${utc(NOW - 661)}.` });
+    expect(heartbeatLine({ error: "x" } as never, "seller", NOW).tone).toBe("unknown");
+  });
+});
+
+describe("the trail", () => {
+  const known = { owner: "Owner1", agent: "Agent1", house: "House1" };
+  const entry = (signer: string, ...actions: string[]) => ({ signer, actions });
+
+  it("labels each signer owner, agent, house, bidder or other", () => {
+    const trail = [
+      entry("Owner1", "create_mandate"), entry("Agent1", "list_block"), entry("Agent1", "open_auction"),
+      entry("BidderA", "place_bid"), entry("House1", "place_bid"), entry("BidderA", "reveal_bid"), entry("House1", "reveal_bid"),
+      entry("Agent1", "clear"), entry("Agent1", "settle"), entry("Agent1", "claim_refund"), entry("Stranger", "claim_refund"),
+      entry("Stranger"), entry("Owner1", "close_mandate"),
+    ];
+    expect(signerLabels(trail, known)).toEqual(["owner", "agent", "agent", "bidder", "house", "bidder", "house", "agent", "agent", "agent", "other", "other", "owner"]);
+    // Without a known house address its wallet is a bidder like any other: it did place a bid.
+    expect(signerLabels(trail, { ...known, house: null })[4]).toBe("bidder");
+  });
+
+  it("names what each transaction did, and says when it carried no Broker instruction", () => {
+    expect(trailActions(["settle"])).toBe("Settle with the winner");
+    expect(trailActions(["post_ref", "open_auction"])).toBe("Post the pool reference, Open the auction");
+    expect(trailActions(["slice_swap"])).toBe("Swap a slice on Orca");
+    expect(trailActions(["unknown_42"])).toBe("unknown_42");
+    expect(trailActions([])).toBe("No Broker instruction (a token transfer)");
+  });
+});
+
+describe("the starter kit", () => {
+  it("is offered under 0.003 SOL or with none of the token, and not otherwise", () => {
+    expect(needsKit(0n, 0n)).toBe(true);
+    expect(needsKit(2_999_999n, 5_000_000_000n)).toBe(true);
+    expect(needsKit(3_000_000n, 0n)).toBe(true);
+    expect(needsKit(3_000_000n, 1n)).toBe(false);
+  });
+
+  it("counts the kits left today from the faucet's own numbers", () => {
+    const faucet = (used: number) => ({ kits: { per_day: { cap: 8, used, resets_at: 0 }, per_hour: { cap: 2, used: 0 }, total: 12 } }) as Faucet;
+    expect([kitsLeft(faucet(1)), kitsLeft(faucet(8)), kitsLeft(faucet(9))]).toEqual([7, 0, 0]);
+  });
 });

@@ -1,5 +1,4 @@
 import { dumpOut, meetsMin } from "../../clients/broker/src/math.ts";
-import type { Snapshot } from "./coingecko.ts";
 
 type Book = { rToken: string | bigint; rUsdc: string | bigint; feeBps: number };
 
@@ -14,12 +13,3 @@ export function inspectSlice(left: bigint, max: bigint, flow: bigint, depth: Boo
     out === null || !meetsMin(qty,out,floor) ? "floor" : "eligible";
   return { reason, qty, impact, out } as const;
 }
-
-export function observe(q: Snapshot) {
-  const unit = 10n ** BigInt(q.decimals);
-  const floor = BigInt(q.midPx) * 95n / 100n;
-  const { reason, qty, impact, out } = inspectSlice(1000n*unit,50n*unit,BigInt(q.flow),q,floor);
-  return { symbol:q.symbol, asOf:q.asOf, floor:String(floor), flow:q.flow, reason,
-    qty:String(qty), impact, out:out === null ? null : String(out) };
-}
-export type Observation = ReturnType<typeof observe>;

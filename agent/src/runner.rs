@@ -7,13 +7,23 @@
 //! read and swapped on chain ([`orca`]); on a rollup the market is CoinGecko
 //! and the venue Jupiter; the local test scripts use synthetic fixtures.
 //!
+//! Anyone can name the agent in a mandate, so what it will spend is bounded
+//! ([`caps`]): listings out, listings a day, a least mandate size, and a
+//! reserve of SOL that only winding down may touch. A step that fails waits
+//! longer each time before it is tried again ([`Backoff`]), and every
+//! transaction is simulated by the RPC before it is sent (`net::solana_rpc`).
+//!
 //! **Unverified**: the loop has never run against a cluster, CoinGecko's
 //! onchain endpoints, Jupiter or Privy. The decisions it executes and the
-//! instructions it sends are tested in `seller.rs`, `rules.rs`, `chain.rs`
-//! and `orca.rs`; the Whirlpool route is the one the program's LiteSVM test
-//! runs against the real Whirlpool program.
+//! instructions it sends are tested in `seller.rs`, `rules.rs`, `chain.rs`,
+//! `caps.rs` and `orca.rs`; the Whirlpool route is the one the program's
+//! LiteSVM test runs against the real Whirlpool program.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use anyhow::{anyhow, bail, Result};
 use broker::state::{custody_kind, Book, Listing, Mandate, COMMIT_RETRY_SECONDS, REF_MAX_AGE};
@@ -29,6 +39,8 @@ use rollup_kit::{account::Layout, magicblock::DELEGATION_PROGRAM_ID};
 use serde_json::{json, Value};
 
 use crate::{
+    backoff::Backoff,
+    caps::{self, SellerCaps, Usage},
     chain::{self, listing_view, mandate_view, read, Chain, Nonce},
     depth::{self, Measurement},
     jupiter::{self, Jupiter},
@@ -37,7 +49,7 @@ use crate::{
     net, orca,
     privy::Wallet,
     rules,
-    seller::{decide, Action, Market, View},
+    seller::{decide, Action, Market, View, Wait},
 };
 
 pub const TICK: Duration = Duration::from_secs(15);
@@ -108,6 +120,42 @@ pub fn venue_kind(value: Option<&str>, rollup: bool) -> Result<VenueKind> {
     }
 }
 
+impl VenueKind {
+    /// As `BROKER_VENUE` spells it, and `/status` reports it.
+    pub fn name(self) -> &'static str {
+        match self {
+            VenueKind::Orca => "orca",
+            VenueKind::Fixture => "fixture",
+            VenueKind::CoinGecko => "coingecko",
+        }
+    }
+}
+
+/// One market as `/status` and `/markets` show it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MarketView {
+    pub decimals: Option<u32>,
+    /// The last measurement that succeeded: the pool, the net buying, when.
+    pub last: Option<(Measurement, u64, i64)>,
+    /// Why the latest attempt failed; `None` when it succeeded.
+    pub error: Option<&'static str>,
+}
+
+/// What the loop last read, for the API: nothing here is asked of the RPC
+/// when `/status` is.
+#[derive(Debug, Default)]
+pub struct SellerState {
+    /// When the last tick that read the chain finished.
+    pub last_tick_at: Option<i64>,
+    pub agent_lamports: Option<u64>,
+    pub reporter_lamports: Option<u64>,
+    /// Mandates naming the agent that the last tick did not find finished.
+    pub mandates_live: u64,
+    pub markets: HashMap<Pubkey, MarketView>,
+}
+
+pub type SharedState = Arc<Mutex<SellerState>>;
+
 pub struct Seller {
     pub chain: Chain,
     pub l1: Arc<Rpc>,
@@ -129,6 +177,11 @@ pub struct Seller {
     pub decimals: Cache<Pubkey, u32>,
     /// The pools to ask `pools/multi` for, per token.
     pub pools: Cache<Pubkey, Vec<String>>,
+    /// What each recent pool transaction did, so none is fetched twice.
+    pub flow: Cache<String, i128>,
+    pub caps: SellerCaps,
+    pub backoff: Backoff,
+    pub state: SharedState,
 }
 
 /// What one step did, for the log.
@@ -156,20 +209,58 @@ impl Seller {
         }
     }
 
+    fn with_state<T>(&self, change: impl FnOnce(&mut SellerState) -> T) -> T {
+        change(&mut self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
+    }
+
     pub async fn tick(&self) -> Result<()> {
         self.log.purge(now_s() as i64)?;
         self.measured.purge();
         self.pools.purge();
         self.decimals.purge();
+        self.flow.purge();
         let agent = self.wallet.pubkey();
-        let offset = core::mem::offset_of!(Mandate, agent);
-        let mandates = net::scan(&self.l1, &self.chain.program, &Mandate::DISC, Mandate::LEN, Some((offset, &agent))).await?;
-        for (key, data) in mandates {
-            let step = async { self.step(&key, &read::<Mandate>(&data)?).await };
-            if let Err(error) = step.await {
-                tracing::warn!("mandate {}: {error:#}", b58(&key));
+        // What the agent holds decides whether it may start anything new.
+        let lamports = net::balance(&self.l1, &agent).await?;
+        let reporter_lamports = match &self.reporter {
+            Some((wallet, _)) => net::balance(&self.l1, &wallet.pubkey()).await.ok(),
+            None => None,
+        };
+        // Every configured market is measured whether a mandate needs it or
+        // not: `/status`, `/markets` and the report's price line read it.
+        if let MarketSource::Orca(markets) = &self.market {
+            for market in markets {
+                if let Ok(decimals) = self.token_decimals(&market.mint).await {
+                    self.with_state(|state| state.markets.entry(market.mint).or_default().decimals = Some(decimals));
+                }
+                if let Err(error) = self.measure(&market.mint).await {
+                    tracing::warn!("market {}: {error:#}", market.symbol);
+                }
             }
         }
+        let offset = core::mem::offset_of!(Mandate, agent);
+        let mandates = net::scan(&self.l1, &self.chain.program, &Mandate::DISC, Mandate::LEN, Some((offset, &agent))).await?;
+        let (mut live, mut ids) = (0u64, HashSet::new());
+        for (key, data) in mandates {
+            ids.insert(b58(&key));
+            let step = async { self.step(&key, &read::<Mandate>(&data)?, lamports).await };
+            match step.await {
+                Ok(true) => {}
+                Ok(false) => live += 1,
+                Err(error) => {
+                    live += 1;
+                    tracing::warn!("mandate {}: {error:#}", b58(&key));
+                }
+            }
+        }
+        // A backoff's subject starts with its mandate.
+        self.backoff.retain(|subject| ids.contains(subject.split(':').next().unwrap_or(subject)));
+        self.with_state(|state| {
+            state.last_tick_at = Some(now_s() as i64);
+            state.agent_lamports = Some(lamports);
+            state.reporter_lamports = reporter_lamports;
+            state.mandates_live = live;
+        });
         Ok(())
     }
 
@@ -183,25 +274,58 @@ impl Seller {
         Ok(decimals)
     }
 
-    /// The token's market and its net buying, at most 30 seconds old.
+    /// The token's market and its net buying, at most 30 seconds old. While
+    /// the RPC is rate limiting, the last measurement stands in for up to a
+    /// minute ([`orca::usable_after`]); any other failure, or a longer one,
+    /// is an error and the mandate waits.
     async fn measure(&self, mint: &Pubkey) -> Result<(Measurement, u64)> {
         if let Some(cached) = self.measured.get(mint) {
             return Ok(cached);
         }
-        let found = match &self.market {
+        let now = now_s() as i64;
+        match self.measure_now(mint, now).await {
+            Ok(found) => {
+                self.measured.insert(*mint, found);
+                self.with_state(|state| {
+                    let view = state.markets.entry(*mint).or_default();
+                    (view.last, view.error) = (Some((found.0, found.1, now)), None);
+                });
+                // The report's price line.
+                if let Err(error) = self.log.sample(&b58(mint), now, found.0.mid_px) {
+                    tracing::warn!("price sample: {error:#}");
+                }
+                Ok(found)
+            }
+            Err(error) => {
+                let last = self.with_state(|state| {
+                    let view = state.markets.entry(*mint).or_default();
+                    view.error = Some(orca::failure_note(&error));
+                    view.last
+                });
+                match last {
+                    Some((measurement, net_buy, at)) if orca::usable_after(&error, at, now) => {
+                        tracing::warn!("{}: rate limited; using the measurement made {} s ago", b58(mint), now - at);
+                        Ok((measurement, net_buy))
+                    }
+                    _ => Err(error),
+                }
+            }
+        }
+    }
+
+    async fn measure_now(&self, mint: &Pubkey, now: i64) -> Result<(Measurement, u64)> {
+        Ok(match &self.market {
             MarketSource::Orca(markets) => {
                 let market = orca::market_of(markets, mint)?;
                 let state = self.pool_state(&market.pool).await?;
                 let measurement = orca::measure(&state, mint, &self.chain.usdc_mint)?;
-                let net_buy = orca::net_buy_qty(&self.l1, &market.pool, &state, mint, now_s() as i64).await?;
+                let net_buy = orca::net_buy_qty(&self.l1, &market.pool, &state, mint, now, &self.flow).await?;
                 (measurement, net_buy)
             }
             MarketSource::CoinGecko { client, network } | MarketSource::Fixture { client, network } => {
                 self.measure_listed(client, network, mint).await?
             }
-        };
-        self.measured.insert(*mint, found);
-        Ok(found)
+        })
     }
 
     /// A Whirlpool pool as the chain holds it now.
@@ -241,9 +365,41 @@ impl Seller {
     }
 
     async fn submit(&self, rpc: &Rpc, wallet: &Wallet, instruction: Instruction) -> Result<String> {
-        let instructions = [set_compute_unit_limit(COMPUTE_UNITS), instruction];
+        self.submit_all(rpc, wallet, vec![instruction]).await
+    }
+
+    /// One transaction of `instructions`, in order, after the compute limit.
+    async fn submit_all(&self, rpc: &Rpc, wallet: &Wallet, mut instructions: Vec<Instruction>) -> Result<String> {
+        instructions.insert(0, set_compute_unit_limit(COMPUTE_UNITS));
         let wire = wallet.sign(&self.chain.program, &instructions, &rpc.latest_blockhash().await?).await?;
         net::send(rpc, &wire).await
+    }
+
+    /// Writes a row. One without a transaction that repeats the mandate's
+    /// last row (the same wait, the same failure) is not written again.
+    async fn record(&self, id: &str, now: i64, inputs: &Value, outcome: Outcome, reasoned: bool) -> Result<()> {
+        if outcome.signature.is_none() && self.log.last(id)?.is_some_and(|d| d.kind == outcome.kind && d.output == outcome.output) {
+            return Ok(());
+        }
+        // A step's reason may be the model's; a refund's is the rule's own sentence.
+        let text = if reasoned {
+            llm::reason(self.model.as_deref(), outcome.rule, &outcome.facts).await
+        } else {
+            llm::plain_reason(outcome.rule, &outcome.facts)
+        };
+        let row = self.log.record(&NewDecision {
+            mandate: id,
+            ts: now,
+            kind: outcome.kind,
+            inputs,
+            rule: outcome.rule,
+            output: &outcome.output,
+            text: &text,
+        })?;
+        if let Some(signature) = outcome.signature {
+            self.log.set_signature(row, &signature)?;
+        }
+        Ok(())
     }
 
     /// Makes sure the board holds a reference for `mint` young enough to
@@ -297,11 +453,32 @@ impl Seller {
         Ok((index, nonce))
     }
 
-    async fn step(&self, key: &Pubkey, m: &Mandate) -> Result<()> {
+    /// The mandate's next step, with `lamports` in the agent's wallet.
+    /// `Ok(true)` when nothing is left for the agent to do on it.
+    async fn step(&self, key: &Pubkey, m: &Mandate, lamports: u64) -> Result<bool> {
         let now = now_s() as i64;
         let id = b58(key);
         let agent = self.wallet.pubkey();
         let dlp = DELEGATION_PROGRAM_ID.to_bytes();
+
+        // What the hosted agent does not take on. Only before anything is
+        // listed: a mandate with a block out is always wound down.
+        if m.listings == 0 && m.status != broker::state::mandate_status::CLOSED {
+            let no_market = matches!(&self.market, MarketSource::Orca(markets) if orca::market_of(markets, &m.mint).is_err());
+            let held = if no_market {
+                Some(Wait::NoMarket)
+            } else {
+                self.caps.too_small(m.qty_total, m.min_px).map(|usdc| Wait::BelowMinimumSize {
+                    usdc,
+                    minimum: self.caps.min_mandate_usdc_atoms,
+                })
+            };
+            if let Some(why) = held {
+                let inputs = json!({"mandate": mandate_view(m)});
+                self.record(&id, now, &inputs, waiting(why), false).await?;
+                return Ok(true);
+            }
+        }
 
         // The mandate's latest listing, read where it lives.
         let mut listing: Option<(Pubkey, Listing, bool, Option<Pubkey>)> = None;
@@ -312,6 +489,14 @@ impl Seller {
                 let data = if on_mainnet { data } else { self.rollup.account(&l_key).await?.unwrap_or(data) };
                 let book_owner = net::info(&self.l1, &self.chain.book(&l_key)).await?.map(|(owner, _)| owner);
                 listing = Some((l_key, read::<Listing>(&data)?, on_mainnet, book_owner));
+            }
+        }
+        // What the listing caps count: a listing is out until its book is closed.
+        if let Some((l_key, _, _, book_owner)) = &listing {
+            if book_owner.is_some() {
+                self.log.listing_seen(&b58(l_key), &id, now)?;
+            } else {
+                self.log.listing_closed(&b58(l_key))?;
             }
         }
         let listing_tag = |l_key: &Pubkey| json!({"action": "open", "listing": b58(l_key)});
@@ -337,11 +522,15 @@ impl Seller {
             listing: listing_view,
             market: None,
         };
+        // Why there is no measurement, when there is none: the seller sees
+        // it on the `wait` row.
+        let mut unmeasured = None;
         let market = if crate::seller::needs_market(&view) {
             match self.measure(&m.mint).await {
                 Ok(found) => Some(found),
                 Err(error) => {
                     tracing::warn!("mandate {id}: no market data: {error:#}");
+                    unmeasured = Some(orca::failure_note(&error));
                     None
                 }
             }
@@ -349,55 +538,54 @@ impl Seller {
             None
         };
         view.market = market.map(|(measurement, net_buy_qty)| Market { pool: measurement.pool, net_buy_qty });
-        let action = decide(&view);
+        let usage = Usage {
+            live_listings: self.log.live_listings()?,
+            listings_today: self.log.listings_since(caps::day_start(now))?,
+            lamports,
+        };
+        // The rules' step, or the wait a spending limit puts in its place.
+        let action = caps::gate(decide(&view), &self.caps, &usage);
+        let finished = matches!(action, Action::Done(_));
+        // A step that failed is not tried again until its wait is over.
+        if !self.backoff.ready(&id, action.kind(), now) {
+            return Ok(finished);
+        }
         let inputs = json!({
             "view": view,
             "mid_px": market.map(|(measurement, _)| measurement.mid_px),
             "dump_px": market.and_then(|(measurement, _)| measurement.pool.dump_px(m.remaining())),
         });
 
-        let outcome = match self.act(key, m, &listing, market, action, now, &agent, &dlp).await {
-            Ok(outcome) => outcome,
+        let outcome = match self.act(key, &id, m, &listing, market, action, now, &agent, &dlp).await {
+            Ok(mut outcome) => {
+                self.backoff.succeeded(&id, action.kind());
+                if let (Action::Wait(Wait::NoMarketData), Some(note)) = (action, unmeasured) {
+                    outcome.output["detail"] = json!(note);
+                    outcome.facts.push(("the measurement failed because", note.to_string()));
+                }
+                outcome
+            }
             Err(error) => {
-                tracing::warn!("mandate {id}: {action:?} failed: {error:#}");
+                let retry_in = self.backoff.failed(&id, action.kind(), now);
+                tracing::warn!("mandate {id}: {action:?} failed, next try in {retry_in} s: {error:#}");
                 Outcome {
                     kind: "failed",
-                    rule: "The step could not be completed; it is tried again",
-                    output: json!({"attempted": action}),
-                    facts: vec![],
+                    rule: "The step could not be completed; it is tried again after a wait that doubles each time",
+                    output: json!({"attempted": action, "retry_in": retry_in}),
+                    facts: vec![("tried again in", format!("{retry_in} seconds"))],
                     signature: None,
                 }
             }
         };
-        // Repeated waits and completed mandates need neither a new row nor a billable model call.
-        if outcome.signature.is_none() && self.log.last(&id)?.is_some_and(|d| d.kind == outcome.kind && d.output == outcome.output) {
-            return Ok(());
-        }
-        let text = llm::reason(self.model.as_deref(), outcome.rule, &outcome.facts).await;
-        let decision = NewDecision {
-            mandate: &id,
-            ts: now,
-            kind: outcome.kind,
-            inputs: &inputs,
-            rule: outcome.rule,
-            output: &outcome.output,
-            text: &text,
-        };
-        // Steps that sent a transaction are always written; waiting for
-        // the same reason is written once.
-        match outcome.signature {
-            Some(signature) => self.log.set_signature(self.log.record(&decision)?, &signature)?,
-            None => {
-                self.log.record(&decision)?;
-            }
-        }
-        Ok(())
+        self.record(&id, now, &inputs, outcome, true).await?;
+        Ok(finished)
     }
 
     #[allow(clippy::too_many_arguments)]
     async fn act(
         &self,
         key: &Pubkey,
+        id: &str,
         m: &Mandate,
         listing: &Option<(Pubkey, Listing, bool, Option<Pubkey>)>,
         market: Option<(Measurement, u64)>,
@@ -451,6 +639,8 @@ impl Seller {
                     c.list_block(agent, key, m.listings, &m.mint, block_qty, deadline, 0, &nonce)
                 };
                 let signature = self.submit(&self.l1, &self.wallet, list).await?;
+                // Counted from the moment it exists.
+                self.log.listing_seen(&b58(&c.listing(key, m.listings)), id, now)?;
                 let mut facts = facts;
                 facts.push(("chosen auction length in minutes", minutes.to_string()));
                 if private {
@@ -489,18 +679,27 @@ impl Seller {
             }
             Action::Settle => {
                 let (l_key, l, on_mainnet, _) = on_listing()?;
+                // On the base ledger in SPL custody the same transaction
+                // first makes sure the winner's two token accounts exist,
+                // at the agent's cost. Never for a loser.
+                let pays_winner = !private(l) && *on_mainnet && self.wallet.creates_accounts() && l.winner != [0; 32];
                 let settle = if private(l) {
-                    c.settle_private(key, l_key, &l.winner, &m.mint, &chain::book_nonce(&self.rollup, c, l_key).await?, &l.custody_nonce, 0)
+                    vec![c.settle_private(key, l_key, &l.winner, &m.mint, &chain::book_nonce(&self.rollup, c, l_key).await?, &l.custody_nonce, 0)]
+                } else if pays_winner {
+                    c.settle_paying_winner(agent, key, l_key, &l.winner, &m.mint, l.delegated != 0)
                 } else {
-                    c.settle(key, l_key, &l.winner, &m.mint, l.delegated != 0)
+                    vec![c.settle(key, l_key, &l.winner, &m.mint, l.delegated != 0)]
                 };
-                let signature = self.submit(venue(*on_mainnet), &self.wallet, settle).await?;
+                let signature = self.submit_all(venue(*on_mainnet), &self.wallet, settle).await?;
                 let rule = if private(l) {
                     "Settle: the winner's lock pays for the block and the listing goes back to mainnet, where the winner is paid"
+                } else if pays_winner {
+                    "Settle: tokens to the winner and its payment to the listing; the winner's token accounts are created first if they are missing, paid by the agent"
                 } else {
                     "Settle: tokens to the winner and its payment to the listing; a listing in the rollup is sent back to mainnet"
                 };
-                done("settle", rule, json!({"action": "settle", "listing": b58(l_key)}), vec![], signature)
+                let winner = (l.winner != [0; 32]).then(|| b58(&l.winner));
+                done("settle", rule, json!({"action": "settle", "listing": b58(l_key), "winner": winner}), vec![], signature)
             }
             Action::Withdraw => {
                 let (l_key, l, ..) = on_listing()?;
@@ -571,12 +770,59 @@ impl Seller {
                         _ => c.close_book_private(key, l_key, &sink, agent, in_rollup, &l.custody_nonce, 0),
                     }
                 } else {
+                    // Each refund is its own transaction and its own row. One
+                    // that cannot be paid (the bidder closed its USDC
+                    // account: auction.rs:593) is noted once and skipped, so
+                    // the others are still paid; the agent never creates a
+                    // loser's account.
+                    let mut unpaid = 0u64;
                     for bidder in open_locks(rpc, c, l_key).await.unwrap_or_default() {
-                        self.submit(rpc, &self.wallet, c.claim_refund(l_key, &bidder)).await?;
+                        let (listing_id, who) = (b58(l_key), b58(&bidder));
+                        let subject = format!("{id}:{listing_id}:{who}");
+                        if !self.backoff.ready(&subject, "refund", now) {
+                            unpaid += 1;
+                            continue;
+                        }
+                        let facts = vec![("bidder", who.clone()), ("listing", listing_id.clone())];
+                        let row = match self.submit(rpc, &self.wallet, c.claim_refund(l_key, &bidder)).await {
+                            Ok(signature) => {
+                                self.backoff.succeeded(&subject, "refund");
+                                Outcome {
+                                    kind: "refund",
+                                    rule: "Refund: a bid that did not win gets its whole lock back",
+                                    output: json!({"action": "refund", "listing": listing_id, "bidder": who}),
+                                    facts,
+                                    signature: Some(signature),
+                                }
+                            }
+                            Err(error) => {
+                                let retry_in = self.backoff.failed(&subject, "refund", now);
+                                tracing::warn!("mandate {id}: refund to {who} failed, next try in {retry_in} s: {error:#}");
+                                unpaid += 1;
+                                Outcome {
+                                    kind: "refund_failed",
+                                    rule: "A bidder's refund could not be paid, most likely because its USDC account is gone; the other refunds go on, and this one is tried again",
+                                    output: json!({"action": "refund", "listing": listing_id, "bidder": who, "failed": true}),
+                                    facts,
+                                    signature: None,
+                                }
+                            }
+                        };
+                        // Written once per bidder, however often it is tried.
+                        if row.signature.is_some() || !self.log.exists(id, row.kind, &row.output)? {
+                            self.record(id, now, &json!({}), row, false).await?;
+                        }
+                    }
+                    if unpaid > 0 {
+                        return Ok(waiting(Wait::RefundUnpaid { unpaid }));
                     }
                     c.close_book(key, l_key, &sink, agent, in_rollup)
                 };
                 let signature = self.submit(rpc, &self.wallet, close).await?;
+                // A book closed on the base ledger is gone: the listing no longer counts as out.
+                if !in_rollup {
+                    self.log.listing_closed(&b58(l_key))?;
+                }
                 done("close_book", "Close the empty book", json!({"action": "close_book", "listing": b58(l_key), "in_rollup": in_rollup}), vec![], signature)
             }
             Action::Slice { qty } => {
@@ -595,12 +841,15 @@ impl Seller {
                             bail!("the Orca venue needs the Orca market source");
                         };
                         // Read again, so the quote, the tick arrays and the
-                        // swap all describe the pool as it is now.
+                        // swap all describe the pool as it is now. The quote
+                        // is the program's own arithmetic walked over those
+                        // arrays: the constant-product estimate is too high
+                        // once a slice crosses a tick where liquidity ends.
                         let pool = orca::market_of(markets, &m.mint)?.pool;
                         let state = self.pool_state(&pool).await?;
-                        let fresh = orca::measure(&state, &m.mint, &c.usdc_mint)?;
-                        let min_out = orca::after_slippage(orca::quote(&fresh.pool, qty)?);
-                        (min_out, Quoted::Orca { pool, state })
+                        let arrays = orca::live_tick_arrays(&self.l1, &pool, &state, state.sells_a(&m.mint)?).await?;
+                        let min_out = orca::after_slippage(orca::quote_walked(&state, &arrays, &m.mint, qty)?);
+                        (min_out, Quoted::Orca { pool, state: Box::new(state), arrays })
                     }
                 };
                 let mut facts = vec![
@@ -630,11 +879,10 @@ impl Seller {
                         let swap = jupiter.swap_instruction(&quote, key).await?;
                         jupiter::route(&swap, key, &m.mint, &c.usdc_mint, &vault_t, &vault_usdc)?
                     }
-                    (_, Quoted::Orca { pool, state }) => {
-                        let arrays = orca::live_tick_arrays(&self.l1, &pool, &state, state.sells_a(&m.mint)?).await?;
+                    (_, Quoted::Orca { pool, state, arrays }) => {
                         let threshold = orca::threshold(min_out, qty, m.min_px);
                         facts.push(("least the swap may pay", format!("{threshold} USDC atoms")));
-                        orca::route(&pool, &state, &m.mint, key, &vault_t, &vault_usdc, &arrays, qty, threshold)?
+                        orca::route(&pool, &state, &m.mint, key, &vault_t, &vault_usdc, &arrays.keys, qty, threshold)?
                     }
                     _ => bail!("the quote does not belong to the configured venue"),
                 };
@@ -647,13 +895,7 @@ impl Seller {
                 facts.push(("received", format!("{received} USDC atoms")));
                 done("slice", "Slice: a tenth of net buying, capped by the owner's maximum, only under 50 bps of impact and at or above the minimum price", json!({"action": "slice", "qty": qty, "usdc": received}), facts, signature)
             }
-            Action::Wait(why) => Outcome {
-                kind: "wait",
-                rule: "Wait: no rule allows a step now",
-                output: json!({"action": "wait", "why": why}),
-                facts: vec![("because", why.describe())],
-                signature: None,
-            },
+            Action::Wait(why) => waiting(why),
             Action::Done(why) => Outcome {
                 kind: "done",
                 rule: "Done: nothing is left for the agent to do on this mandate",
@@ -665,10 +907,21 @@ impl Seller {
     }
 }
 
+/// The row of a wait, with its reason in words.
+fn waiting(why: Wait) -> Outcome {
+    Outcome {
+        kind: "wait",
+        rule: "Wait: no rule allows a step now",
+        output: json!({"action": "wait", "why": why}),
+        facts: vec![("because", why.describe())],
+        signature: None,
+    }
+}
+
 /// A venue's answer for a slice, kept until the rules accept its price.
 enum Quoted {
     Jupiter(Value),
-    Orca { pool: Pubkey, state: orca::PoolState },
+    Orca { pool: Pubkey, state: Box<orca::PoolState>, arrays: orca::SwapArrays },
 }
 
 /// The listing is in the private rollup: ephemeral token custody.
@@ -704,6 +957,365 @@ mod tests {
             assert!(venue_kind(Some(unknown), false).is_err(), "{unknown}");
             assert!(venue_kind(Some(unknown), true).is_err(), "{unknown}");
         }
+    }
+
+    const FIXTURE: &str = include_str!("../../clients/broker/fixtures/broker.json");
+    const FUNDED: u64 = 1_000_000_000;
+
+    fn unhex(text: &str) -> Vec<u8> {
+        (0..text.len()).step_by(2).map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap()).collect()
+    }
+
+    /// An account the program's own LiteSVM run wrote, as bytes.
+    fn sample(name: &str) -> Vec<u8> {
+        let fixture: Value = serde_json::from_str(FIXTURE).unwrap();
+        unhex(fixture["samples"][name]["hex"].as_str().unwrap())
+    }
+
+    /// The sample mandate as a fresh one: open, nothing listed or sold, a day to run.
+    fn fresh_mandate() -> Mandate {
+        let mut m: Mandate = read(&sample("mandate")).unwrap();
+        (m.status, m.live, m.listings, m.qty_sold, m.proceeds) = (broker::state::mandate_status::OPEN, 0, 0, 0, 0);
+        m.expiry = now_s() as i64 + 86_400;
+        m
+    }
+
+    /// The sample book, cleared, holding one lock for each of `bidders`.
+    fn book_with(bidders: &[Pubkey]) -> Vec<u8> {
+        use broker::state::Entry;
+        use core::mem::{offset_of, size_of};
+        let mut data = sample("book");
+        let entries = offset_of!(Book, entries);
+        data[entries..].fill(0);
+        for (slot, bidder) in bidders.iter().enumerate() {
+            let at = entries + slot * size_of::<Entry>();
+            data[at + offset_of!(Entry, bidder)..][..32].copy_from_slice(bidder);
+            data[at + offset_of!(Entry, locked)..][..8].copy_from_slice(&1_000u64.to_le_bytes());
+        }
+        data[offset_of!(Book, count)] = bidders.len() as u8;
+        data[offset_of!(Book, phase)] = 1;
+        data
+    }
+
+    fn seller(url: &str, markets: Vec<orca::Market>, caps: SellerCaps) -> Seller {
+        let l1 = Arc::new(net::solana_rpc(url, None).unwrap());
+        let (measured, decimals, pools) = Seller::new_caches();
+        Seller {
+            chain: Chain {
+                program: [7; 32],
+                validator: None,
+                usdc_mint: [6; 32],
+            },
+            l1: l1.clone(),
+            rollup: l1,
+            wallet: Wallet::Local(feed_kit::solana::Keypair::from_seed(&[5; 32])),
+            reporter: None,
+            market: MarketSource::Orca(markets),
+            venue: Venue::Orca,
+            model: None,
+            log: Arc::new(Log::in_memory().unwrap()),
+            swap_program: orca::WHIRLPOOL_PROGRAM,
+            reveal_secs: 0,
+            measured,
+            decimals,
+            pools,
+            flow: orca::flow_memory(),
+            caps,
+            backoff: Backoff::new(),
+            state: SharedState::default(),
+        }
+    }
+
+    fn market(mint: Pubkey) -> orca::Market {
+        orca::Market {
+            mint,
+            symbol: "devSAMO".into(),
+            name: "Orca devnet SAMO".into(),
+            pool: [4; 32],
+        }
+    }
+
+    fn sends(seen: &Arc<Mutex<Vec<Value>>>) -> Vec<Vec<u8>> {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|body| body["method"] == "sendTransaction")
+            .map(|body| STANDARD.decode(body["params"][0].as_str().unwrap()).unwrap())
+            .collect()
+    }
+
+    fn holds(wire: &[u8], needle: &[u8]) -> bool {
+        wire.windows(needle.len()).any(|window| window == needle)
+    }
+
+    /// Two losing bidders, one of whom closed its USDC account: the first is
+    /// refunded with a row of its own, the second is noted once and skipped,
+    /// the book waits, and once the second can be paid the book closes.
+    #[tokio::test]
+    async fn each_refund_is_a_row_and_one_that_fails_is_skipped_until_it_can_be_paid() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (paid, unpayable): (Pubkey, Pubkey) = ([21; 32], [22; 32]);
+        let locked = Arc::new(Mutex::new(vec![paid, unpayable]));
+        let payable = Arc::new(AtomicBool::new(false));
+        let (book, can_pay) = (locked.clone(), payable.clone());
+        let (url, seen) = net::tests::mock_rpc(move |method, params| match method {
+            "getMultipleAccounts" => Ok(json!({"value": [{"data": [STANDARD.encode(book_with(&book.lock().unwrap())), "base64"]}]})),
+            "getLatestBlockhash" => Ok(json!({"value": {"blockhash": b58(&[9; 32])}})),
+            "sendTransaction" => {
+                let wire = STANDARD.decode(params[0].as_str().unwrap()).unwrap();
+                // A refund's data is the opcode, then the bidder.
+                let refund = |bidder: &Pubkey| holds(&wire, &[&[broker::opcode::CLAIM_REFUND][..], &bidder[..]].concat());
+                let mut book = book.lock().unwrap();
+                match book.iter().position(refund) {
+                    Some(slot) if book[slot] == unpayable && !can_pay.load(Ordering::SeqCst) => {
+                        Err(json!({"code": -32002, "message": "Transaction simulation failed: InvalidAccountData"}))
+                    }
+                    Some(slot) => Ok(json!(format!("refund-{}", book.remove(slot)[0]))),
+                    None => Ok(json!("close")),
+                }
+            }
+            "getSignatureStatuses" => Ok(json!({"value": [{"err": null}]})),
+            _ => Err(json!({"code": -32601, "message": "not here"})),
+        })
+        .await;
+        let seller = seller(&url, vec![], SellerCaps::default());
+        let (key, id): (Pubkey, &str) = ([2; 32], "mandate");
+        let m = fresh_mandate();
+        let l_key = seller.chain.listing(&key, 0);
+        let l: Listing = read(&sample("listingSettled")).unwrap();
+        assert!(!private(&l));
+        let listing = Some((l_key, l, true, Some(seller.chain.program)));
+        let (agent, dlp) = (seller.wallet.pubkey(), DELEGATION_PROGRAM_ID.to_bytes());
+        seller.log.listing_seen(&b58(&l_key), id, 1_000).unwrap();
+        let close = |now: i64| seller.act(&key, id, &m, &listing, None, Action::CloseBook, now, &agent, &dlp);
+        let rows = || seller.log.for_mandate(id, 2_000).unwrap();
+        let refund = |bidder: &Pubkey| json!({"action": "refund", "listing": b58(&l_key), "bidder": b58(bidder)});
+
+        // The first refund lands; the second is refused; the book is not closed.
+        let outcome = close(1_000).await.unwrap();
+        assert_eq!((outcome.kind, outcome.signature.clone()), ("wait", None));
+        assert_eq!(outcome.output, json!({"action": "wait", "why": {"why": "refund_unpaid", "unpaid": 1}}));
+        assert_eq!(sends(&seen).len(), 2, "no close_book was sent");
+        let written = rows();
+        assert_eq!(written.len(), 2);
+        assert_eq!((written[0].kind.as_str(), written[0].tx_sig.as_deref()), ("refund", Some("refund-21")));
+        assert_eq!(written[0].output, refund(&paid));
+        assert_eq!((written[1].kind.as_str(), written[1].tx_sig.as_deref()), ("refund_failed", None));
+        assert_eq!(written[1].output, json!({"action": "refund", "listing": b58(&l_key), "bidder": b58(&unpayable), "failed": true}));
+        assert_eq!(seller.log.live_listings().unwrap(), 1, "the listing still counts as out");
+
+        // Next tick: the failed refund is waiting, nothing is sent, nothing is written.
+        assert_eq!(close(1_001).await.unwrap().kind, "wait");
+        assert_eq!((sends(&seen).len(), rows().len()), (2, 2));
+        // After its wait it is tried again, refused again, and not noted twice.
+        assert_eq!(close(1_015).await.unwrap().kind, "wait");
+        assert_eq!((sends(&seen).len(), rows().len()), (3, 2));
+        // 30 seconds now: not yet at +29.
+        assert_eq!(close(1_044).await.unwrap().kind, "wait");
+        assert_eq!(sends(&seen).len(), 3);
+
+        // The bidder has an account again: the refund lands, then the book closes.
+        payable.store(true, Ordering::SeqCst);
+        let outcome = close(1_045).await.unwrap();
+        assert_eq!((outcome.kind, outcome.signature.as_deref()), ("close_book", Some("close")));
+        let written = rows();
+        assert_eq!(written.len(), 3);
+        assert_eq!((written[2].kind.as_str(), written[2].tx_sig.as_deref(), &written[2].output), ("refund", Some("refund-22"), &refund(&unpayable)));
+        let wires = sends(&seen);
+        assert_eq!(wires.len(), 5);
+        assert!(holds(&wires[4], &[broker::opcode::CLOSE_BOOK]) && !holds(&wires[4], &unpayable));
+        assert_eq!(seller.log.live_listings().unwrap(), 0);
+        // No transaction created an account for a loser.
+        assert!(wires.iter().all(|wire| !holds(wire, &broker::token::ATA_PROGRAM_ID.to_bytes())));
+    }
+
+    /// The settle transaction pays for the winner's two accounts, and for
+    /// nobody's when the listing sold nothing.
+    #[tokio::test]
+    async fn the_settle_transaction_creates_the_winner_accounts() {
+        let (url, seen) = net::tests::mock_rpc(|method, _| match method {
+            "getLatestBlockhash" => Ok(json!({"value": {"blockhash": b58(&[9; 32])}})),
+            "sendTransaction" => Ok(json!("settled")),
+            "getSignatureStatuses" => Ok(json!({"value": [{"err": null}]})),
+            _ => Err(json!({"code": -32601, "message": "not here"})),
+        })
+        .await;
+        let seller = seller(&url, vec![], SellerCaps::default());
+        let (key, m) = ([2; 32], fresh_mandate());
+        let l_key = seller.chain.listing(&key, 0);
+        let mut l: Listing = read(&sample("listingSettled")).unwrap();
+        (l.status, l.delegated) = (broker::state::listing_status::CLEARED, 0);
+        let (agent, dlp, ata_program) = (seller.wallet.pubkey(), DELEGATION_PROGRAM_ID.to_bytes(), broker::token::ATA_PROGRAM_ID.to_bytes());
+
+        let sold = Some((l_key, l, true, Some(seller.chain.program)));
+        let outcome = seller.act(&key, "mandate", &m, &sold, None, Action::Settle, 1_000, &agent, &dlp).await.unwrap();
+        assert_eq!((outcome.kind, outcome.signature.as_deref()), ("settle", Some("settled")));
+        assert_eq!(outcome.output, json!({"action": "settle", "listing": b58(&l_key), "winner": b58(&l.winner)}));
+        let wires = sends(&seen);
+        let wire = &wires[0];
+        assert!(holds(wire, &ata_program));
+        assert!(holds(wire, &chain::ata(&l.winner, &m.mint)) && holds(wire, &chain::ata(&l.winner, &seller.chain.usdc_mint)));
+
+        // Nothing sold: `settle` alone.
+        l.winner = [0; 32];
+        let unsold = Some((l_key, l, true, Some(seller.chain.program)));
+        let outcome = seller.act(&key, "mandate", &m, &unsold, None, Action::Settle, 1_000, &agent, &dlp).await.unwrap();
+        assert_eq!(outcome.output["winner"], Value::Null);
+        assert!(!holds(&sends(&seen)[1], &ata_program));
+    }
+
+    /// The hosted agent's limits, as a seller meets them: one `wait` row and
+    /// no transaction, nor even a read of the chain.
+    #[tokio::test]
+    async fn a_mandate_outside_the_limits_gets_one_wait_row_and_nothing_else() {
+        let (url, seen) = net::tests::mock_rpc(|_, _| Err(json!({"code": -32601, "message": "nothing should be asked"}))).await;
+        let m = fresh_mandate();
+        let why = |seller: &Seller, id: &Pubkey| {
+            let rows = seller.log.for_mandate(&b58(id), now_s() as i64).unwrap();
+            assert_eq!(rows.len(), 1, "one row, however many ticks");
+            assert_eq!((rows[0].kind.as_str(), rows[0].tx_sig.as_deref()), ("wait", None));
+            (rows[0].output["why"].clone(), rows[0].text.clone())
+        };
+
+        // A token the agent has no market for.
+        let unlisted = seller(&url, vec![market([99; 32])], SellerCaps::default());
+        for _ in 0..3 {
+            assert!(unlisted.step(&[1; 32], &m, FUNDED).await.unwrap(), "nothing for the agent to do");
+        }
+        let (code, text) = why(&unlisted, &[1; 32]);
+        assert_eq!(code, json!({"why": "no_market"}));
+        assert!(text.contains("no market is configured for this token"), "{text}");
+
+        // A mandate worth less at its own floor than the agent's minimum.
+        let worth = (u128::from(m.qty_total) * u128::from(m.min_px) / 1_000_000_000) as u64;
+        let picky = seller(&url, vec![market(m.mint)], SellerCaps { min_mandate_usdc_atoms: worth + 1, ..SellerCaps::default() });
+        for _ in 0..3 {
+            assert!(picky.step(&[1; 32], &m, FUNDED).await.unwrap());
+        }
+        let (code, text) = why(&picky, &[1; 32]);
+        assert_eq!(code, json!({"why": "below_minimum_size", "usdc": worth, "minimum": worth + 1}));
+        assert!(text.contains("below the hosted agent's minimum size"), "{text}");
+        assert_eq!(seen.lock().unwrap().len(), 0, "the chain was never asked");
+    }
+
+    /// A funded agent lists; a failed listing is not sent again every tick;
+    /// at its reserve, or with six listings out, it starts nothing.
+    #[tokio::test]
+    async fn a_failed_step_backs_off_and_the_caps_and_the_reserve_hold_new_listings_back() {
+        let (url, seen) = net::tests::mock_rpc(|method, _| match method {
+            "getLatestBlockhash" => Ok(json!({"value": {"blockhash": b58(&[9; 32])}})),
+            "sendTransaction" => Err(json!({"code": -32002, "message": "Transaction simulation failed"})),
+            _ => Err(json!({"code": -32601, "message": "not here"})),
+        })
+        .await;
+        let m = fresh_mandate();
+        let seller = seller(&url, vec![market(m.mint)], SellerCaps { min_mandate_usdc_atoms: 0, ..SellerCaps::default() });
+        let measured = Measurement {
+            pool: rules::Pool { r_token: 31_290_000_000_000_000, r_usdc: 268_110_000_000, fee_bps: 20 },
+            mid_px: 10_038,
+            confidence: 0,
+            pools: 1,
+        };
+        seller.measured.insert(m.mint, (measured, 0));
+        let (key, id) = ([1; 32], b58(&[1; 32]));
+        let last = || seller.log.last(&id).unwrap().unwrap();
+
+        // The listing is refused in simulation: one `failed` row, with the wait.
+        assert!(!seller.step(&key, &m, FUNDED).await.unwrap());
+        assert_eq!(sends(&seen).len(), 1);
+        assert_eq!(last().kind, "failed");
+        assert_eq!(last().output, json!({"attempted": {"action": "list", "block_qty": m.qty_total}, "retry_in": 15}));
+        assert_eq!(seller.log.live_listings().unwrap(), 0, "a listing that was not made is not counted");
+        // The next ticks do not send it again.
+        let asked = seen.lock().unwrap().len();
+        for _ in 0..3 {
+            assert!(!seller.step(&key, &m, FUNDED).await.unwrap());
+        }
+        assert_eq!((seen.lock().unwrap().len(), seller.log.for_mandate(&id, now_s() as i64).unwrap().len()), (asked, 1));
+
+        // At the reserve: a wait, whatever the backoff says, and nothing sent.
+        let reserve = seller.caps.min_sol_lamports;
+        assert!(!seller.step(&key, &m, reserve).await.unwrap());
+        assert_eq!(last().output, json!({"action": "wait", "why": {"why": "sol_reserve", "lamports": reserve, "reserve": reserve}}));
+        // Six listings out: the seventh mandate waits for a place.
+        for n in 0..6 {
+            seller.log.listing_seen(&format!("listing-{n}"), "other", now_s() as i64).unwrap();
+        }
+        assert!(!seller.step(&key, &m, FUNDED).await.unwrap());
+        assert_eq!(last().output, json!({"action": "wait", "why": {"why": "listing_cap", "live": 6, "cap": 6}}));
+        // A place frees up, but twenty were made today.
+        for n in 0..6 {
+            seller.log.listing_closed(&format!("listing-{n}")).unwrap();
+        }
+        for n in 6..20 {
+            seller.log.listing_seen(&format!("listing-{n}"), "other", now_s() as i64).unwrap();
+            seller.log.listing_closed(&format!("listing-{n}")).unwrap();
+        }
+        assert!(!seller.step(&key, &m, FUNDED).await.unwrap());
+        assert_eq!(last().output, json!({"action": "wait", "why": {"why": "daily_listing_cap", "made": 20, "cap": 20}}));
+        assert_eq!(sends(&seen).len(), 1, "none of the waits sent anything");
+    }
+
+    /// What a seller sees when the pool cannot be measured, and the minute
+    /// for which a rate limit is ridden out on the last measurement.
+    #[tokio::test]
+    async fn a_measurement_is_kept_sampled_and_stands_in_through_a_rate_limit_for_a_minute() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        const POOL: &str = "EgxU92G34jw6QDG9RuTX9StFg1PmHuDqkRKAE5kVEiZ4";
+        let data = std::fs::read(format!("{}/../programs/broker/tests/fixtures/orca/accounts/{POOL}.bin", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let pool = orca::decode(&data).unwrap();
+        let limited = Arc::new(AtomicBool::new(false));
+        let refuse = limited.clone();
+        let (url, _) = net::tests::mock_rpc(move |method, _| match method {
+            _ if refuse.load(Ordering::SeqCst) => Err(json!({"code": 429, "message": "Too many requests for a specific RPC call"})),
+            "getMultipleAccounts" => Ok(json!({"value": [{"data": [STANDARD.encode(&data), "base64"]}]})),
+            "getSignaturesForAddress" => Ok(json!([])),
+            _ => Err(json!({"code": -32601, "message": "not here"})),
+        })
+        .await;
+        let mut seller = seller(&url, vec![orca::Market { pool: feed_kit::solana::pubkey(POOL).unwrap(), ..market(pool.mint_a) }], SellerCaps::default());
+        seller.chain.usdc_mint = pool.mint_b;
+        let mint = pool.mint_a;
+        let view = |seller: &Seller| seller.with_state(|state| state.markets.get(&mint).copied().unwrap_or_default());
+
+        // Measured: kept for `/status`, and sampled for the report's price line.
+        let (measured, net_buy) = seller.measure(&mint).await.unwrap();
+        assert_eq!((measured, net_buy), (orca::measure(&pool, &mint, &pool.mint_b).unwrap(), 0));
+        let kept = view(&seller);
+        assert_eq!((kept.last.map(|(m, n, _)| (m, n)), kept.error), (Some((measured, 0)), None));
+        assert_eq!(seller.log.samples(&b58(&mint), 0, i64::MAX, 10).unwrap().iter().map(|point| point.1).collect::<Vec<_>>(), [measured.mid_px]);
+
+        // The RPC starts answering 429. The 30-second cache is over (a new
+        // cache stands for that): the last measurement stands in.
+        limited.store(true, Ordering::SeqCst);
+        seller.measured = Seller::new_caches().0;
+        assert_eq!(seller.measure(&mint).await.unwrap(), (measured, 0));
+        let kept = view(&seller);
+        assert_eq!(kept.error, Some("the RPC is rate limiting the agent (HTTP 429)"));
+        assert!(kept.last.is_some(), "the last good figures stay on show");
+        // A minute later it no longer does: the measurement fails closed.
+        let aged = |seconds: i64| seller.with_state(|state| state.markets.get_mut(&mint).unwrap().last = Some((measured, 0, now_s() as i64 - seconds)));
+        aged(orca::STALE_ON_LIMIT_S + 2);
+        assert!(orca::rate_limited(&seller.measure(&mint).await.unwrap_err()));
+
+        // And the seller is told why on its mandate: one `wait` row.
+        let mut m = fresh_mandate();
+        m.mint = mint;
+        let key = [1; 32];
+        for _ in 0..2 {
+            assert!(!seller.step(&key, &m, FUNDED).await.unwrap());
+        }
+        let rows = seller.log.for_mandate(&b58(&key), now_s() as i64).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].output, json!({"action": "wait", "why": {"why": "no_market_data"}, "detail": "the RPC is rate limiting the agent (HTTP 429)"}));
+        assert!(rows[0].text.contains("the measurement failed because the RPC is rate limiting the agent"), "{}", rows[0].text);
+        // Within the minute the mandate goes on: here, to its listing (refused by this RPC, which is not the point).
+        aged(10);
+        assert!(!seller.step(&key, &m, FUNDED).await.unwrap());
+        assert_eq!(seller.log.last(&b58(&key)).unwrap().unwrap().output["attempted"]["action"], "list");
     }
 
     #[test]
