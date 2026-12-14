@@ -13,7 +13,7 @@ use broker::{
     },
     token::ATA_PROGRAM_ID,
 };
-use feed_kit::solana::{find_program_address, pubkey, AccountMeta, Instruction, Pubkey};
+use feed_kit::solana::{b58, find_program_address, pubkey, AccountMeta, Instruction, Pubkey};
 use rollup_kit::{
     account::Layout,
     magicblock::{
@@ -159,6 +159,75 @@ pub struct Private {
     pub block_eata: Pubkey,
     pub proceeds_eata: Pubkey,
     pub escrow_eata: Pubkey,
+}
+
+/// The quote token's symbol, for the two mints this build knows by address:
+/// Orca's devnet test dollar and Circle's USDC. The program's config names
+/// only the mint, and the agent's markets name only the tokens it sells, so
+/// any other quote mint has no symbol here and the sentences say "quote
+/// tokens".
+// ponytail: two mints by address. A third needs an entry here, or a name in
+// the agent's environment.
+pub fn quote_symbol(mint: &Pubkey) -> Option<&'static str> {
+    match b58(mint).as_str() {
+        "BRjpCHtyQLNCo8gqRUr8jtdAj5AjPYQaoqbvcZiHok1k" => Some("devUSDC"),
+        "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v" => Some("USDC"),
+        _ => None,
+    }
+}
+
+/// The name of a custom program error, for the codes this build knows: the
+/// program's own (`0x7000..`, `programs/broker/src/error.rs`) and the kit's
+/// (`0x6B00..`). One the program gained since is `None`, and stays a number.
+pub fn error_name(code: u32) -> Option<String> {
+    use broker::Error as B;
+    use rollup_kit::Error as K;
+    const OWN: [B; 29] = [
+        B::InvalidInstruction,
+        B::Unauthorized,
+        B::Paused,
+        B::InvalidParameter,
+        B::WrongStatus,
+        B::MandateExpired,
+        B::MandateCancelled,
+        B::BlockTooLarge,
+        B::AuctionOpen,
+        B::AuctionClosed,
+        B::BelowMinimum,
+        B::BookFull,
+        B::NotCleared,
+        B::SliceTooLarge,
+        B::SliceTooSoon,
+        B::BadSwapProgram,
+        B::MinOutNotMet,
+        B::StaleRef,
+        B::NothingToRefund,
+        B::ListingLive,
+        B::DuplicateBid,
+        B::BadReveal,
+        B::SliceMismatch,
+        B::VaultTampered,
+        B::BookNotEmpty,
+        B::NotSealed,
+        B::OverLock,
+        B::NeedsPrivateBuild,
+        B::PrivateCustodyDisabled,
+    ];
+    const KIT: [K; 11] = [
+        K::InvalidInstruction,
+        K::InvalidAccount,
+        K::AlreadyInitialized,
+        K::ArithmeticOverflow,
+        K::Unauthorized,
+        K::MagicBlockInvalidAccount,
+        K::InvalidValue,
+        K::ConfidenceTooWide,
+        K::StalePost,
+        K::MoveTooLarge,
+        K::AddressTaken,
+    ];
+    let own = OWN.iter().find(|error| **error as u32 == code).map(|error| format!("{error:?}"));
+    own.or_else(|| KIT.iter().find(|error| **error as u32 == code).map(|error| format!("kit {error:?}")))
 }
 
 /// An account of the program, copied out of bytes an RPC returned.
@@ -1288,6 +1357,34 @@ mod tests {
         assert_eq!((slot.r_token, slot.r_usdc), (num(&recorded["rToken"]), num(&recorded["rUsdc"])));
         assert_eq!(free_slot(&board), Some(1));
         assert!(ref_slot(&board, &[9; 32]).is_none());
+    }
+
+    #[test]
+    fn a_custom_error_code_has_its_name_and_an_unknown_one_none() {
+        assert_eq!(error_name(0x7011).as_deref(), Some("StaleRef"));
+        assert_eq!(error_name(broker::Error::MinOutNotMet as u32).as_deref(), Some("MinOutNotMet"));
+        assert_eq!(error_name(0x6B0A).as_deref(), Some("kit AddressTaken"));
+        // Both ranges are covered without a gap, and nothing outside them is named.
+        assert!((0x7000..=broker::Error::PrivateCustodyDisabled as u32).all(|code| error_name(code).is_some()));
+        assert!((0x6B00..=rollup_kit::Error::AddressTaken as u32).all(|code| error_name(code).is_some()));
+        for unknown in [0, 1, 0x1773, 0x6AFF, 0x6B0B, 0x6FFF, 0x701D] {
+            assert_eq!(error_name(unknown), None, "{unknown:#x}");
+        }
+        // Every error the program's own fixture lists, under the same name.
+        let listed = fixture()["errors"].as_object().unwrap().clone();
+        assert!(listed.len() >= 29);
+        for (name, code) in listed {
+            assert_eq!(error_name(code.as_u64().unwrap() as u32), Some(name));
+        }
+    }
+
+    #[test]
+    fn the_quote_token_is_named_only_where_its_mint_is_known() {
+        let mint = |text: &str| pubkey(text).unwrap();
+        // Orca's devnet test dollar is never called USDC.
+        assert_eq!(quote_symbol(&mint("BRjpCHtyQLNCo8gqRUr8jtdAj5AjPYQaoqbvcZiHok1k")), Some("devUSDC"));
+        assert_eq!(quote_symbol(&mint("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v")), Some("USDC"));
+        assert_eq!(quote_symbol(&[6; 32]), None);
     }
 
     #[test]

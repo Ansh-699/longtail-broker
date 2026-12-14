@@ -17,7 +17,7 @@ use std::{path::Path, sync::Mutex};
 
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Row};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// How long market-derived inputs are kept, in seconds.
@@ -28,7 +28,7 @@ pub const SAMPLE_KEEP_SECONDS: i64 = 30 * 24 * 3600;
 pub const SAMPLE_GAP_SECONDS: i64 = 60;
 const PURGED: &str = r#"{"purged":true}"#;
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Decision {
     pub id: i64,
     pub mandate: String,

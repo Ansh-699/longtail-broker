@@ -45,11 +45,12 @@ use crate::{
     depth::{self, Measurement},
     jupiter::{self, Jupiter},
     llm::{self, LanguageModel},
-    log::{Log, NewDecision},
+    log::{Decision, Log, NewDecision},
     net, orca,
     privy::Wallet,
     rules,
-    seller::{decide, Action, Market, View, Wait},
+    seller::{decide, Action, Market, Unit, Units, View, Wait},
+    trail,
 };
 
 pub const TICK: Duration = Duration::from_secs(15);
@@ -226,6 +227,10 @@ impl Seller {
             Some((wallet, _)) => net::balance(&self.l1, &wallet.pubkey()).await.ok(),
             None => None,
         };
+        // What the sentences write quote amounts with; kept for a day.
+        if let Err(error) = self.token_decimals(&self.chain.usdc_mint).await {
+            tracing::warn!("the quote mint's decimals: {error:#}");
+        }
         // Every configured market is measured whether a mandate needs it or
         // not: `/status`, `/markets` and the report's price line read it.
         if let MarketSource::Orca(markets) = &self.market {
@@ -272,6 +277,24 @@ impl Seller {
         let decimals = u32::from(*data.get(44).ok_or_else(|| anyhow!("not a mint"))?);
         self.decimals.insert(*mint, decimals);
         Ok(decimals)
+    }
+
+    /// How the sentences of a mandate selling `mint` write amounts, from what
+    /// the agent already holds: the symbol its markets give the token, the
+    /// quote token's by its mint, and the decimals the loop has read. Never
+    /// an RPC call: what is not known yet is written in atoms.
+    fn units(&self, mint: &Pubkey) -> Units {
+        let symbol = match &self.market {
+            MarketSource::Orca(markets) => orca::market_of(markets, mint).ok().map(|market| market.symbol.clone()),
+            _ => None,
+        };
+        Units {
+            token: Unit { symbol, decimals: self.decimals.get(mint) },
+            quote: Unit {
+                symbol: chain::quote_symbol(&self.chain.usdc_mint).map(str::to_string),
+                decimals: self.decimals.get(&self.chain.usdc_mint),
+            },
+        }
     }
 
     /// The token's market and its net buying, at most 30 seconds old. While
@@ -376,9 +399,13 @@ impl Seller {
     }
 
     /// Writes a row. One without a transaction that repeats the mandate's
-    /// last row (the same wait, the same failure) is not written again.
+    /// last row (the same wait, the same failure) is not written again; nor
+    /// is a second `done`, whose reason alone can change (`sold`, then
+    /// `closed` once the owner collects): the first one already said that
+    /// nothing is left to do.
     async fn record(&self, id: &str, now: i64, inputs: &Value, outcome: Outcome, reasoned: bool) -> Result<()> {
-        if outcome.signature.is_none() && self.log.last(id)?.is_some_and(|d| d.kind == outcome.kind && d.output == outcome.output) {
+        let repeats = |last: Decision| last.kind == outcome.kind && (last.kind == "done" || last.output == outcome.output);
+        if outcome.signature.is_none() && self.log.last(id)?.is_some_and(repeats) {
             return Ok(());
         }
         // A step's reason may be the model's; a refund's is the rule's own sentence.
@@ -475,7 +502,7 @@ impl Seller {
             };
             if let Some(why) = held {
                 let inputs = json!({"mandate": mandate_view(m)});
-                self.record(&id, now, &inputs, waiting(why), false).await?;
+                self.record(&id, now, &inputs, waiting(why, &self.units(&m.mint)), false).await?;
                 return Ok(true);
             }
         }
@@ -568,11 +595,13 @@ impl Seller {
             Err(error) => {
                 let retry_in = self.backoff.failed(&id, action.kind(), now);
                 tracing::warn!("mandate {id}: {action:?} failed, next try in {retry_in} s: {error:#}");
+                // The row says why: a refusal that passes is told from a defect by it.
+                let cause = net::cause(&error);
                 Outcome {
                     kind: "failed",
                     rule: "The step could not be completed; it is tried again after a wait that doubles each time",
-                    output: json!({"attempted": action, "retry_in": retry_in}),
-                    facts: vec![("tried again in", format!("{retry_in} seconds"))],
+                    output: json!({"attempted": action, "retry_in": retry_in, "error": cause}),
+                    facts: vec![("because", cause), ("tried again in", format!("{retry_in} seconds"))],
                     signature: None,
                 }
             }
@@ -595,7 +624,8 @@ impl Seller {
         dlp: &Pubkey,
     ) -> Result<Outcome> {
         let c = &self.chain;
-        let tokens = |atoms: u64| format!("{atoms} token atoms");
+        let units = self.units(&m.mint);
+        let tokens = |atoms: u64| units.tokens(atoms);
         let on_listing = || listing.as_ref().ok_or_else(|| anyhow!("the mandate has no listing"));
         // A listing the rollup holds is written there, anything else on mainnet.
         let venue = |on_mainnet: bool| if on_mainnet { &self.l1 } else { &self.rollup };
@@ -613,7 +643,7 @@ impl Seller {
                 let facts = vec![
                     ("block", tokens(block_qty)),
                     ("pool depth", tokens(measurement.pool.r_token)),
-                    ("estimated price if dumped at once", format!("{dump} USDC atoms per 1e9 token atoms")),
+                    ("estimated price if dumped at once", units.price(dump)),
                     ("auction lengths in minutes", "5, 15 or 60".to_string()),
                 ];
                 let pick = match &self.model {
@@ -644,7 +674,7 @@ impl Seller {
                 let mut facts = facts;
                 facts.push(("chosen auction length in minutes", minutes.to_string()));
                 if private {
-                    facts.push(("every bid locks, whatever its price", format!("{bid_lock} USDC atoms: the block at the reference price")));
+                    facts.push(("every bid locks, whatever its price", format!("{}: the block at the reference price", units.quote(bid_lock))));
                 }
                 let rule = if m.listings == 0 {
                     "List the whole remainder as one block in a sealed-bid auction"
@@ -729,7 +759,7 @@ impl Seller {
                     c.withdraw_listing(key, l_key, &m.mint, agent)
                 };
                 let signature = self.submit(&self.l1, &self.wallet, withdraw).await?;
-                let facts = vec![("sold in the auction", tokens(l.clear_qty)), ("received", format!("{} USDC atoms", l.proceeds))];
+                let facts = vec![("sold in the auction", tokens(l.clear_qty)), ("received", units.quote(l.proceeds))];
                 let rule = if private(l) && l.winner != [0; 32] {
                     "Return the unsold tokens and the proceeds to the mandate's vaults, and pay the winner its tokens and the rest of its lock"
                 } else {
@@ -783,7 +813,7 @@ impl Seller {
                             unpaid += 1;
                             continue;
                         }
-                        let facts = vec![("bidder", who.clone()), ("listing", listing_id.clone())];
+                        let mut facts = vec![("bidder", who.clone()), ("listing", listing_id.clone())];
                         let row = match self.submit(rpc, &self.wallet, c.claim_refund(l_key, &bidder)).await {
                             Ok(signature) => {
                                 self.backoff.succeeded(&subject, "refund");
@@ -799,9 +829,11 @@ impl Seller {
                                 let retry_in = self.backoff.failed(&subject, "refund", now);
                                 tracing::warn!("mandate {id}: refund to {who} failed, next try in {retry_in} s: {error:#}");
                                 unpaid += 1;
+                                // In the sentence only: the row is written once per bidder, by its output.
+                                facts.push(("because", net::cause(&error)));
                                 Outcome {
                                     kind: "refund_failed",
-                                    rule: "A bidder's refund could not be paid, most likely because its USDC account is gone; the other refunds go on, and this one is tried again",
+                                    rule: "A bidder's refund could not be paid, most likely because its account for the quote token is gone; the other refunds go on, and this one is tried again",
                                     output: json!({"action": "refund", "listing": listing_id, "bidder": who, "failed": true}),
                                     facts,
                                     signature: None,
@@ -814,7 +846,7 @@ impl Seller {
                         }
                     }
                     if unpaid > 0 {
-                        return Ok(waiting(Wait::RefundUnpaid { unpaid }));
+                        return Ok(waiting(Wait::RefundUnpaid { unpaid }, &units));
                     }
                     c.close_book(key, l_key, &sink, agent, in_rollup)
                 };
@@ -858,7 +890,7 @@ impl Seller {
                     ("share of net buying sold", "10%".to_string()),
                     ("price impact in bps", rules::impact_bps(qty, measurement.pool.r_token).to_string()),
                     ("impact limit in bps", rules::MAX_IMPACT_BPS.to_string()),
-                    ("quote after slippage", format!("{min_out} USDC atoms")),
+                    ("quote after slippage", units.quote(min_out)),
                 ];
                 if let Quoted::Orca { pool, .. } = &quoted {
                     facts.push(("venue", orca::VENUE_NAME.to_string()));
@@ -881,7 +913,7 @@ impl Seller {
                     }
                     (_, Quoted::Orca { pool, state, arrays }) => {
                         let threshold = orca::threshold(min_out, qty, m.min_px);
-                        facts.push(("least the swap may pay", format!("{threshold} USDC atoms")));
+                        facts.push(("least the swap may pay", units.quote(threshold)));
                         orca::route(&pool, &state, &m.mint, key, &vault_t, &vault_usdc, &arrays.keys, qty, threshold)?
                     }
                     _ => bail!("the quote does not belong to the configured venue"),
@@ -889,18 +921,29 @@ impl Seller {
                 if route.program != self.swap_program {
                     bail!("the route goes through a program the config does not allow");
                 }
-                let before = net::token_balance(&self.l1, &vault_usdc).await?;
                 let signature = self.submit(&self.l1, &self.wallet, c.slice_swap(agent, key, &m.mint, qty, &route.program, route.accounts, &route.data)).await?;
-                let received = net::token_balance(&self.l1, &vault_usdc).await?.saturating_sub(before);
-                facts.push(("received", format!("{received} USDC atoms")));
+                // What the swap paid is what its own transaction says the
+                // vault gained, which is also what the program counted. A
+                // balance read after the send can be answered from before it
+                // (it was, on 14 Dec 2026, and the row said 0). When the
+                // transaction cannot be read in time the row says so, and
+                // the report takes the figure from the chain later.
+                let received = match net::sent_transaction(&self.l1, &signature).await {
+                    Some(transaction) => trail::token_change(&transaction, &b58(&vault_usdc)).and_then(|change| u64::try_from(change).ok()),
+                    None => None,
+                };
+                facts.push(match received {
+                    Some(usdc) => ("received", units.quote(usdc)),
+                    None => ("proceeds", "not read yet".to_string()),
+                });
                 done("slice", "Slice: a tenth of net buying, capped by the owner's maximum, only under 50 bps of impact and at or above the minimum price", json!({"action": "slice", "qty": qty, "usdc": received}), facts, signature)
             }
-            Action::Wait(why) => waiting(why),
+            Action::Wait(why) => waiting(why, &units),
             Action::Done(why) => Outcome {
                 kind: "done",
                 rule: "Done: nothing is left for the agent to do on this mandate",
                 output: json!({"action": "done", "why": why}),
-                facts: vec![("sold", tokens(m.qty_sold)), ("of", tokens(m.qty_total)), ("proceeds", format!("{} USDC atoms", m.proceeds))],
+                facts: vec![("sold", tokens(m.qty_sold)), ("of", tokens(m.qty_total)), ("proceeds", units.quote(m.proceeds))],
                 signature: None,
             },
         })
@@ -908,12 +951,12 @@ impl Seller {
 }
 
 /// The row of a wait, with its reason in words.
-fn waiting(why: Wait) -> Outcome {
+fn waiting(why: Wait, units: &Units) -> Outcome {
     Outcome {
         kind: "wait",
         rule: "Wait: no rule allows a step now",
         output: json!({"action": "wait", "why": why}),
-        facts: vec![("because", why.describe())],
+        facts: vec![("because", why.describe(units))],
         signature: None,
     }
 }
@@ -1104,6 +1147,7 @@ mod tests {
         assert_eq!(written[0].output, refund(&paid));
         assert_eq!((written[1].kind.as_str(), written[1].tx_sig.as_deref()), ("refund_failed", None));
         assert_eq!(written[1].output, json!({"action": "refund", "listing": b58(&l_key), "bidder": b58(&unpayable), "failed": true}));
+        assert!(written[1].text.contains("because sendTransaction: Transaction simulation failed: InvalidAccountData"), "{}", written[1].text);
         assert_eq!(seller.log.live_listings().unwrap(), 1, "the listing still counts as out");
 
         // Next tick: the failed refund is waiting, nothing is sent, nothing is written.
@@ -1206,7 +1250,12 @@ mod tests {
     async fn a_failed_step_backs_off_and_the_caps_and_the_reserve_hold_new_listings_back() {
         let (url, seen) = net::tests::mock_rpc(|method, _| match method {
             "getLatestBlockhash" => Ok(json!({"value": {"blockhash": b58(&[9; 32])}})),
-            "sendTransaction" => Err(json!({"code": -32002, "message": "Transaction simulation failed"})),
+            // As a real RPC refuses in simulation: the program's error in the message, its logs in `data`.
+            "sendTransaction" => Err(json!({
+                "code": -32002,
+                "message": "Transaction simulation failed: Error processing Instruction 1: custom program error: 0x7003",
+                "data": {"err": {"InstructionError": [1, {"Custom": 28675}]}, "logs": ["Program log: one", "Program log: two"]},
+            })),
             _ => Err(json!({"code": -32601, "message": "not here"})),
         })
         .await;
@@ -1222,11 +1271,13 @@ mod tests {
         let (key, id) = ([1; 32], b58(&[1; 32]));
         let last = || seller.log.last(&id).unwrap().unwrap();
 
-        // The listing is refused in simulation: one `failed` row, with the wait.
+        // The listing is refused in simulation: one `failed` row, with the wait and the cause.
         assert!(!seller.step(&key, &m, FUNDED).await.unwrap());
         assert_eq!(sends(&seen).len(), 1);
         assert_eq!(last().kind, "failed");
-        assert_eq!(last().output, json!({"attempted": {"action": "list", "block_qty": m.qty_total}, "retry_in": 15}));
+        let cause = "sendTransaction: Transaction simulation failed: Error processing Instruction 1: custom program error: 0x7003 (InvalidParameter)";
+        assert_eq!(last().output, json!({"attempted": {"action": "list", "block_qty": m.qty_total}, "retry_in": 15, "error": cause}));
+        assert!(last().text.ends_with(&format!("because {cause}; tried again in 15 seconds.")), "{}", last().text);
         assert_eq!(seller.log.live_listings().unwrap(), 0, "a listing that was not made is not counted");
         // The next ticks do not send it again.
         let asked = seen.lock().unwrap().len();
@@ -1316,6 +1367,157 @@ mod tests {
         aged(10);
         assert!(!seller.step(&key, &m, FUNDED).await.unwrap());
         assert_eq!(seller.log.last(&b58(&key)).unwrap().unwrap().output["attempted"]["action"], "list");
+    }
+
+    /// The hosted instance wrote "done: sold" and then, once the owner had
+    /// collected, "done: closed" (14 Dec 2026): the reason is part of the
+    /// output, so the row did not count as a repeat.
+    #[tokio::test]
+    async fn a_finished_mandate_gets_one_done_row_whatever_becomes_of_it_afterwards() {
+        let (url, seen) = net::tests::mock_rpc(|_, _| Err(json!({"code": -32601, "message": "nothing should be asked"}))).await;
+        let mut m = fresh_mandate();
+        (m.status, m.qty_sold) = (broker::state::mandate_status::WORKING, m.qty_total);
+        let seller = seller(&url, vec![market(m.mint)], SellerCaps { min_mandate_usdc_atoms: 0, ..SellerCaps::default() });
+        let (key, id) = ([1; 32], b58(&[1; 32]));
+        let rows = || seller.log.for_mandate(&id, now_s() as i64).unwrap();
+
+        assert!(seller.step(&key, &m, FUNDED).await.unwrap());
+        assert_eq!(rows().iter().map(|d| (d.kind.clone(), d.output.clone())).collect::<Vec<_>>(), [("done".to_string(), json!({"action": "done", "why": {"why": "sold"}}))]);
+        // The owner closes the mandate; later it would also count as expired.
+        m.status = broker::state::mandate_status::CLOSED;
+        assert!(seller.step(&key, &m, FUNDED).await.unwrap());
+        m.status = broker::state::mandate_status::WORKING;
+        m.expiry = now_s() as i64 - 1;
+        assert!(seller.step(&key, &m, FUNDED).await.unwrap());
+        assert_eq!(rows().len(), 1, "{:?}", rows().iter().map(|d| d.output.clone()).collect::<Vec<_>>());
+        assert_eq!(seen.lock().unwrap().len(), 0);
+    }
+
+    /// The slice the hosted agent logged as "received 0 USDC atoms", sent
+    /// again here: the pool as captured, the transaction as it landed, and
+    /// a vault that still reads as before the swap, as it did that day.
+    #[tokio::test]
+    async fn a_slice_is_logged_with_what_its_own_transaction_paid_the_vault() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        const ACCOUNTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../programs/broker/tests/fixtures/orca/accounts");
+        const POOL: &str = "EgxU92G34jw6QDG9RuTX9StFg1PmHuDqkRKAE5kVEiZ4";
+        const SLICE: u64 = 201_988_162;
+        let (_, chain, key, signature, transaction) = trail::tests::journey();
+        let vault = b58(&chain.vault(&key, &chain.usdc_mint));
+        // A token account holding the auction's 30,717 atoms and nothing of the slice.
+        let mut stale = vec![0u8; 165];
+        stale[64..72].copy_from_slice(&30_717u64.to_le_bytes());
+        let (readable, reads) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicUsize::new(0)));
+        let (can_read, read, sent, stale_vault) = (readable.clone(), reads.clone(), signature.clone(), vault.clone());
+        let (url, seen) = net::tests::mock_rpc(move |method, params| match method {
+            "getMultipleAccounts" => Ok(json!({"value": params[0].as_array().unwrap().iter().map(|key| {
+                let key = key.as_str().unwrap();
+                let data = if key == stale_vault { Some(stale.clone()) } else { std::fs::read(format!("{ACCOUNTS}/{key}.bin")).ok() };
+                data.map_or(Value::Null, |data| json!({"data": [STANDARD.encode(data), "base64"]}))
+            }).collect::<Vec<_>>()})),
+            "getLatestBlockhash" => Ok(json!({"value": {"blockhash": b58(&[9; 32])}})),
+            "sendTransaction" => Ok(json!(sent)),
+            "getSignatureStatuses" => Ok(json!({"value": [{"err": null, "confirmationStatus": "confirmed"}]})),
+            // The node that answers first has not caught up; the next one has.
+            "getTransaction" if can_read.load(Ordering::SeqCst) && read.fetch_add(1, Ordering::SeqCst) > 0 => Ok(transaction.clone()),
+            "getTransaction" => Ok(Value::Null),
+            _ => Err(json!({"code": -32601, "message": "not here"})),
+        })
+        .await;
+        let pool = orca::decode(&std::fs::read(format!("{ACCOUNTS}/{POOL}.bin")).unwrap()).unwrap();
+        let mint = pool.mint_a;
+        assert_eq!(pool.mint_b, chain.usdc_mint, "the captured pool is devSAMO against the instance's quote token");
+        let mut seller = seller(&url, vec![orca::Market { pool: feed_kit::solana::pubkey(POOL).unwrap(), ..market(mint) }], SellerCaps::default());
+        seller.chain = chain;
+        // What the loop has read by the time a mandate is sliced.
+        seller.decimals.insert(mint, 9);
+        seller.decimals.insert(seller.chain.usdc_mint, 6);
+        let mut m = fresh_mandate();
+        (m.mint, m.min_px) = (mint, 9_536);
+        let measured = orca::measure(&pool, &mint, &pool.mint_b).unwrap();
+        let (agent, dlp, id) = (seller.wallet.pubkey(), DELEGATION_PROGRAM_ID.to_bytes(), b58(&key));
+        let slice = || seller.act(&key, &id, &m, &None, Some((measured, 2_019_881_621)), Action::Slice { qty: SLICE }, 1_000, &agent, &dlp);
+        let fact = |outcome: &Outcome, label: &str| outcome.facts.iter().find(|(name, _)| *name == label).map(|(_, value)| value.clone());
+
+        let outcome = slice().await.unwrap();
+        assert_eq!((outcome.kind, outcome.signature.as_deref()), ("slice", Some(signature.as_str())));
+        assert_eq!(outcome.output, json!({"action": "slice", "qty": SLICE, "usdc": 2_023}));
+        // The sentence is in whole units under the tokens' own names.
+        assert_eq!(fact(&outcome, "received").as_deref(), Some("0.002023 devUSDC"));
+        assert_eq!(fact(&outcome, "slice").as_deref(), Some("0.201988162 devSAMO"));
+        assert_eq!(fact(&outcome, "net buying in the last 5 minutes").as_deref(), Some("2.019881621 devSAMO"));
+        let text = llm::plain_reason(outcome.rule, &outcome.facts);
+        assert!(!text.contains("atoms") && !text.contains(" USDC"), "{text}");
+        // The vault's balance, which can be answered from before the swap, was never asked for.
+        let asked_for_the_vault = |seen: &Arc<Mutex<Vec<Value>>>| seen.lock().unwrap().iter().any(|body| body["method"] == "getMultipleAccounts" && body["params"][0].as_array().unwrap().contains(&json!(vault)));
+        assert!(!asked_for_the_vault(&seen));
+
+        // No node returns the transaction in time: the slice landed all the
+        // same, and its row says the proceeds are not read, never 0.
+        readable.store(false, Ordering::SeqCst);
+        let outcome = slice().await.unwrap();
+        assert_eq!((outcome.kind, outcome.signature.as_deref()), ("slice", Some(signature.as_str())));
+        assert_eq!(outcome.output, json!({"action": "slice", "qty": SLICE, "usdc": null}));
+        assert_eq!((fact(&outcome, "proceeds").as_deref(), fact(&outcome, "received")), (Some("not read yet"), None));
+        assert!(llm::plain_reason(outcome.rule, &outcome.facts).ends_with("proceeds not read yet."));
+        assert!(!asked_for_the_vault(&seen));
+    }
+
+    /// On both of the hosted instance's first mandates the first
+    /// `open_auction` failed in the very second the reference was posted for
+    /// it (14 Dec 2026, 15:10:26 and 15:49:18 UTC). The cluster here behaves
+    /// as devnet does: the post shows as `processed` at once, and what is
+    /// simulated at `confirmed` sees it only once it is confirmed.
+    #[tokio::test]
+    async fn an_auction_is_opened_once_the_reference_posted_for_it_is_confirmed() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let chain = Chain { program: [7; 32], validator: None, usdc_mint: [6; 32] };
+        let payer = b58(&chain.payer());
+        let (confirmed, polls, sent) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (visible, asked) = (confirmed.clone(), polls.clone());
+        let (url, seen) = net::tests::mock_rpc(move |method, params| match method {
+            // The payer, then the board it names, whose one reference is years old.
+            "getMultipleAccounts" => {
+                let account = if params[0][0] == payer.as_str() { sample("payer") } else { sample("refBoard") };
+                Ok(json!({"value": [{"data": [STANDARD.encode(account), "base64"]}]}))
+            }
+            "getLatestBlockhash" => Ok(json!({"value": {"blockhash": b58(&[9; 32])}})),
+            "sendTransaction" => match sent.fetch_add(1, Ordering::SeqCst) {
+                0 => Ok(json!("posted")),
+                _ if visible.load(Ordering::SeqCst) => Ok(json!("opened")),
+                _ => Err(json!({"code": -32002, "message": "Transaction simulation failed: Error processing Instruction 1: custom program error: 0x7011"})),
+            },
+            "getSignatureStatuses" if params[0][0] == "posted" => Ok(match asked.fetch_add(1, Ordering::SeqCst) {
+                0 => json!({"value": [{"slot": 7, "err": null, "confirmationStatus": "processed"}]}),
+                _ => {
+                    visible.store(true, Ordering::SeqCst);
+                    json!({"value": [{"slot": 7, "err": null, "confirmationStatus": "confirmed"}]})
+                }
+            }),
+            "getSignatureStatuses" => Ok(json!({"value": [{"slot": 8, "err": null, "confirmationStatus": "confirmed"}]})),
+            _ => Err(json!({"code": -32601, "message": "not here"})),
+        })
+        .await;
+        let mut seller = seller(&url, vec![], SellerCaps::default());
+        seller.reporter = Some((Wallet::Local(feed_kit::solana::Keypair::from_seed(&[8; 32])), seller.l1.clone()));
+        let (key, m) = ([2; 32], fresh_mandate());
+        let l: Listing = read(&sample("listingOpen")).unwrap();
+        assert!(!private(&l));
+        let listing = Some((seller.chain.listing(&key, 0), l, true, Some(seller.chain.program)));
+        let measured = Measurement {
+            pool: rules::Pool { r_token: 31_290_000_000_000_000, r_usdc: 268_110_000_000, fee_bps: 20 },
+            mid_px: 10_038,
+            confidence: 0,
+            pools: 1,
+        };
+        let (agent, dlp) = (seller.wallet.pubkey(), DELEGATION_PROGRAM_ID.to_bytes());
+        let outcome = seller.act(&key, "mandate", &m, &listing, Some((measured, 0)), Action::Open, now_s() as i64, &agent, &dlp).await;
+        let outcome = outcome.unwrap_or_else(|error| panic!("the auction was sent before its reference was confirmed: {error:#}"));
+        assert_eq!((outcome.kind, outcome.signature.as_deref()), ("open", Some("opened")));
+        assert!(confirmed.load(Ordering::SeqCst) && polls.load(Ordering::SeqCst) >= 2);
+        assert_eq!(sends(&seen).len(), 2, "the reference, then the auction: once each");
     }
 
     #[test]

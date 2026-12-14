@@ -6,9 +6,16 @@
 //!
 //! `getTransaction` is the call the public RPC limits hardest. Each
 //! transaction is fetched once (a confirmed transaction does not change) and
-//! kept by signature; one request fetches at most [`FETCHES_PER_REQUEST`] new
-//! ones, [`orca::FLOW_PACE`] apart, and says how many are still `pending`, so
-//! a long history fills in over a few requests instead of failing on a 429.
+//! kept by mandate and signature; one request fetches at most
+//! [`FETCHES_PER_REQUEST`] new ones, [`orca::FLOW_PACE`] apart, and says how
+//! many are still `pending`, so a long history fills in over a few requests
+//! instead of failing on a 429.
+//!
+//! Each entry also says what the transaction did to the mandate's USDC
+//! vault ([`token_change`]). That is where the report takes a slice's
+//! proceeds from ([`slice_proceeds`]), and the seller the figure it logs.
+
+use std::collections::HashMap;
 
 use anyhow::Result;
 use feed_kit::{
@@ -19,7 +26,7 @@ use feed_kit::{
 };
 use serde_json::{json, Value};
 
-use crate::{chain::Chain, orca::FLOW_PACE};
+use crate::{chain::Chain, log::Decision, net, orca::FLOW_PACE};
 
 /// The most transactions listed for one mandate: the latest ones.
 pub const MAX_TRANSACTIONS: usize = 60;
@@ -82,12 +89,9 @@ fn first_byte(text: &str) -> Option<u8> {
     bytes.first().copied()
 }
 
-/// One transaction (`getTransaction`, encoding `json`) as a trail entry:
-/// its fee payer, whether it succeeded, and its top-level instructions to
-/// `program` by name.
-pub fn describe(signature: &str, transaction: &Value, program: &str) -> Value {
-    let message = &transaction["transaction"]["message"];
-    let mut keys: Vec<&str> = message["accountKeys"]
+/// Every account key of a transaction, in the order its indexes count them.
+fn keys(transaction: &Value) -> Vec<&str> {
+    let mut keys: Vec<&str> = transaction["transaction"]["message"]["accountKeys"]
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default()
@@ -100,7 +104,35 @@ pub fn describe(signature: &str, transaction: &Value, program: &str) -> Value {
             keys.extend(loaded.iter().filter_map(Value::as_str));
         }
     }
-    let actions: Vec<String> = message["instructions"]
+    keys
+}
+
+/// What the transaction changed the token account `account` by, in atoms:
+/// its balance after less its balance before, both from the transaction's
+/// own record (`meta.preTokenBalances`, `postTokenBalances`), so no later
+/// read of the account is involved. An account the transaction created or
+/// closed counts as empty on that side. `None` when the transaction does not
+/// hold `account` as a token account.
+pub fn token_change(transaction: &Value, account: &str) -> Option<i64> {
+    let index = keys(transaction).iter().position(|key| *key == account)? as u64;
+    let balance = |side: &str| -> Option<i128> {
+        let entry = transaction["meta"][side].as_array()?.iter().find(|entry| entry["accountIndex"] == index)?;
+        entry["uiTokenAmount"]["amount"].as_str()?.parse().ok()
+    };
+    let (before, after) = (balance("preTokenBalances"), balance("postTokenBalances"));
+    if before.is_none() && after.is_none() {
+        return None;
+    }
+    i64::try_from(after.unwrap_or(0) - before.unwrap_or(0)).ok()
+}
+
+/// One transaction (`getTransaction`, encoding `json`) as a trail entry:
+/// its fee payer, whether it succeeded, its top-level instructions to
+/// `program` by name, and what it changed the mandate's USDC vault
+/// (`vault`) by.
+pub fn describe(signature: &str, transaction: &Value, program: &str, vault: &str) -> Value {
+    let keys = keys(transaction);
+    let actions: Vec<String> = transaction["transaction"]["message"]["instructions"]
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default()
@@ -115,6 +147,7 @@ pub fn describe(signature: &str, transaction: &Value, program: &str) -> Value {
         "signer": keys.first(),
         "ok": transaction["meta"]["err"].is_null(),
         "actions": actions,
+        "vault_usdc_change": token_change(transaction, vault),
     })
 }
 
@@ -139,8 +172,52 @@ pub fn order(listed: &[Value]) -> (Vec<String>, bool) {
     (found.into_iter().skip(skip).map(|(_, signature)| signature).collect(), truncated)
 }
 
+/// What one mandate's transactions are decoded against, and where they are kept.
+struct Source<'a> {
+    rpc: &'a Rpc,
+    program: String,
+    /// The mandate's USDC vault.
+    vault: String,
+    mandate: String,
+    seen: &'a Cache<String, Value>,
+}
+
+impl<'a> Source<'a> {
+    fn new(rpc: &'a Rpc, chain: &Chain, key: &Pubkey, seen: &'a Cache<String, Value>) -> Self {
+        Self {
+            rpc,
+            program: b58(&chain.program),
+            vault: b58(&chain.vault(key, &chain.usdc_mint)),
+            mandate: b58(key),
+            seen,
+        }
+    }
+
+    /// An entry names this mandate's vault, so it is kept for this mandate.
+    fn place(&self, signature: &str) -> String {
+        format!("{}:{signature}", self.mandate)
+    }
+
+    fn kept(&self, signature: &str) -> Option<Value> {
+        self.seen.get(&self.place(signature))
+    }
+
+    /// Reads `signature` from the RPC, [`FLOW_PACE`] after the call before
+    /// it, and keeps its entry. `Ok(None)`: the RPC does not have it yet.
+    async fn fetch(&self, signature: &str) -> Result<Option<Value>> {
+        tokio::time::sleep(FLOW_PACE).await;
+        let transaction = net::get_transaction(self.rpc, signature).await?;
+        if transaction.is_null() {
+            return Ok(None);
+        }
+        let entry = describe(signature, &transaction, &self.program, &self.vault);
+        self.seen.insert(self.place(signature), entry.clone());
+        Ok(Some(entry))
+    }
+}
+
 /// The trail of the mandate at `key`, which has made `listings` listings.
-/// `seen` keeps each decoded transaction by signature.
+/// `seen` keeps each decoded transaction by mandate and signature.
 pub async fn read(rpc: &Rpc, chain: &Chain, key: &Pubkey, listings: u32, seen: &Cache<String, Value>) -> Result<Value> {
     let mut addresses = vec![*key];
     for n in 0..listings.min(MAX_LISTINGS) {
@@ -155,11 +232,11 @@ pub async fn read(rpc: &Rpc, chain: &Chain, key: &Pubkey, listings: u32, seen: &
         );
     }
     let (signatures, truncated) = order(&listed);
-    let program = b58(&chain.program);
+    let source = Source::new(rpc, chain, key, seen);
     let (mut trail, mut pending, mut budget) = (vec![], 0usize, FETCHES_PER_REQUEST);
     let mut failure = None;
     for signature in signatures {
-        if let Some(entry) = seen.get(&signature) {
+        if let Some(entry) = source.kept(&signature) {
             trail.push(entry);
             continue;
         }
@@ -168,21 +245,10 @@ pub async fn read(rpc: &Rpc, chain: &Chain, key: &Pubkey, listings: u32, seen: &
             continue;
         }
         budget -= 1;
-        tokio::time::sleep(FLOW_PACE).await;
-        let fetched = rpc
-            .call(
-                "getTransaction",
-                json!([signature, {"encoding": "json", "commitment": "confirmed", "maxSupportedTransactionVersion": 0}]),
-            )
-            .await;
-        match fetched {
-            Ok(transaction) if !transaction.is_null() => {
-                let entry = describe(&signature, &transaction, &program);
-                seen.insert(signature, entry.clone());
-                trail.push(entry);
-            }
+        match source.fetch(&signature).await {
+            Ok(Some(entry)) => trail.push(entry),
             // Listed and not readable yet: next time.
-            Ok(_) => pending += 1,
+            Ok(None) => pending += 1,
             // A refusal (a rate limit, most likely): stop asking for now.
             Err(error) => {
                 (pending, budget) = (pending + 1, 0);
@@ -202,13 +268,62 @@ pub async fn read(rpc: &Rpc, chain: &Chain, key: &Pubkey, listings: u32, seen: &
     }
 }
 
+/// What each slice in `decisions` paid into the mandate's USDC vault, by
+/// signature: the vault's change in the slice's own transaction, which is
+/// also what the program added to the mandate's proceeds. Entries the trail
+/// already keeps cost nothing; at most [`FETCHES_PER_REQUEST`] others are
+/// read now. A slice that is missing from the answer has not been read from
+/// the chain yet (the RPC refused, or there were too many): ask again.
+pub async fn slice_proceeds(rpc: &Rpc, chain: &Chain, key: &Pubkey, decisions: &[Decision], seen: &Cache<String, Value>) -> HashMap<String, u64> {
+    let source = Source::new(rpc, chain, key, seen);
+    let (mut paid, mut budget) = (HashMap::new(), FETCHES_PER_REQUEST);
+    for signature in decisions.iter().filter(|d| d.kind == "slice").filter_map(|d| d.tx_sig.as_deref()) {
+        let entry = match source.kept(signature) {
+            Some(entry) => Some(entry),
+            None if budget == 0 => None,
+            None => {
+                budget -= 1;
+                source.fetch(signature).await.unwrap_or_else(|error| {
+                    tracing::warn!("slice {signature}: {error:#}");
+                    budget = 0;
+                    None
+                })
+            }
+        };
+        // A slice that succeeded only ever adds to the vault.
+        if let Some(usdc) = entry.filter(|entry| entry["ok"] == true).and_then(|entry| entry["vault_usdc_change"].as_u64()) {
+            paid.insert(signature.to_string(), usdc);
+        }
+    }
+    paid
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::net::tests::mock_rpc;
     use broker::opcode;
 
     const RECORDED: &str = include_str!("../tests/fixtures/trail/recorded.json");
+    /// The hosted instance's first mandate with a slice: see the file's note.
+    pub(crate) const JOURNEY: &str = include_str!("../tests/fixtures/trail/journey.json");
+    /// No vault of the rehearsal's mandates: the recorded transactions hold none of ours.
+    const NO_VAULT: &str = "11111111111111111111111111111111";
+
+    /// The journey's fixture, its chain, its mandate and its slice: `(fixture, chain, mandate, slice signature, slice transaction)`.
+    pub(crate) fn journey() -> (Value, Chain, Pubkey, String, Value) {
+        use feed_kit::solana::pubkey;
+        let fixture: Value = serde_json::from_str(JOURNEY).unwrap();
+        let text = |name: &str| fixture[name].as_str().unwrap().to_string();
+        let chain = Chain {
+            program: pubkey(&text("program")).unwrap(),
+            validator: None,
+            usdc_mint: pubkey(&text("usdc_mint")).unwrap(),
+        };
+        let slice = text("slice");
+        let transaction = fixture["transactions"][&slice].clone();
+        (fixture.clone(), chain, pubkey(&text("mandate")).unwrap(), slice, transaction)
+    }
 
     fn recorded() -> (String, serde_json::Map<String, Value>) {
         let fixture: Value = serde_json::from_str(RECORDED).unwrap();
@@ -261,7 +376,7 @@ mod tests {
         // An Associated Token CreateIdempotent, then settle: one Broker action.
         let (signature, settle) = starting(&transactions, "4EbiHq8ufnBw");
         assert_eq!(
-            describe(&signature, &settle, &program),
+            describe(&signature, &settle, &program, NO_VAULT),
             json!({
                 "signature": signature,
                 "slot": 532_622_869u64,
@@ -269,22 +384,47 @@ mod tests {
                 "signer": "A5sV4PkkVM4gm3rejACvKFgxEMmj8ouGsffSKT5qYVc8",
                 "ok": true,
                 "actions": ["settle"],
+                "vault_usdc_change": null,
             })
         );
         let (signature, refund) = starting(&transactions, "pDXRn1EM7pbm");
-        let entry = describe(&signature, &refund, &program);
+        let entry = describe(&signature, &refund, &program, NO_VAULT);
         assert_eq!((entry["actions"].clone(), entry["ok"].clone()), (json!(["claim_refund"]), json!(true)));
         // A slice the program refused: listed, and marked as failed.
         let (signature, slice) = starting(&transactions, "2sS7K6eCS1dz");
-        let entry = describe(&signature, &slice, &program);
+        let entry = describe(&signature, &slice, &program, NO_VAULT);
         assert_eq!(entry["actions"], json!(["slice_swap"]));
         assert_eq!(entry["ok"], false);
         assert_eq!(entry["signer"], "7KUo73C8Gtsyv6GEF19Z7rmwjGtBay39V9kYrsmoESAh");
         // Seen from another program, the same transaction carries nothing of its own.
-        assert_eq!(describe(&signature, &slice, "11111111111111111111111111111111")["actions"], json!([]));
+        assert_eq!(describe(&signature, &slice, "11111111111111111111111111111111", NO_VAULT)["actions"], json!([]));
         // Something that is not a transaction decodes to nothing, not to a panic.
-        let empty = describe("x", &json!({}), &program);
+        let empty = describe("x", &json!({}), &program, NO_VAULT);
         assert_eq!((empty["actions"].clone(), empty["signer"].clone()), (json!([]), Value::Null));
+        assert_eq!(empty["vault_usdc_change"], Value::Null);
+    }
+
+    /// The slice the hosted agent logged as paying 0: its own transaction
+    /// says what the vault gained, and so does the auction's withdrawal.
+    #[test]
+    fn a_vault_change_is_read_from_the_transaction_s_own_balances() {
+        let (fixture, chain, mandate, signature, slice) = journey();
+        let vault = b58(&chain.vault(&mandate, &chain.usdc_mint));
+        assert_eq!(vault, "HUVRK8ENAHZi6FkLDsW3qNrAWVQMF8Kh2E5E5QAPpzhj", "the vault the transaction names is the one the agent derives");
+        assert_eq!(token_change(&slice, &vault), Some(2_023));
+        // The token vault fell by the slice exactly.
+        let mint = feed_kit::solana::pubkey("Jd4M8bfJG3sAkd82RsGWyEXoaBXQP7njFzBwEaCTuDa").unwrap();
+        assert_eq!(token_change(&slice, &b58(&chain.vault(&mandate, &mint))), Some(-201_988_162));
+        let entry = describe(&signature, &slice, &b58(&chain.program), &vault);
+        assert_eq!((entry["actions"].clone(), entry["ok"].clone(), entry["vault_usdc_change"].clone()), (json!(["slice_swap"]), json!(true), json!(2_023)));
+        // The withdrawal closed the listing's two accounts: gone afterwards, so emptied.
+        let withdraw = &fixture["transactions"][fixture["withdraw"].as_str().unwrap()];
+        assert_eq!(token_change(withdraw, &vault), Some(30_717));
+        assert_eq!(token_change(withdraw, "EDDVxcD5BrF8QmC5FsfKqWcb7kR4GFpTULRbXjjz58UM"), Some(-30_717));
+        // In the transaction and not a token account (the agent); not in it at all; no transaction.
+        assert_eq!(token_change(&slice, "8CPqCujbKYWaTHsjNnaksVMVTasUq2sH2UJmbYj3rWR9"), None);
+        assert_eq!(token_change(&slice, NO_VAULT), None);
+        assert_eq!(token_change(&json!(null), &vault), None);
     }
 
     #[test]
@@ -371,5 +511,33 @@ mod tests {
         .await;
         let refused = read(&Rpc::new(&dead).unwrap(), &chain, &[5; 32], 0, &Cache::new(std::time::Duration::from_secs(60))).await;
         assert!(crate::orca::rate_limited(&refused.unwrap_err()));
+    }
+
+    /// The report asks the chain what a logged slice paid: once, then from
+    /// what the trail keeps; and a refusal leaves the slice out, not at 0.
+    #[tokio::test]
+    async fn slice_proceeds_come_from_the_slice_s_transaction_and_are_read_once() {
+        let (fixture, chain, mandate, signature, slice) = journey();
+        let decisions: Vec<Decision> = serde_json::from_value(fixture["decisions"].clone()).unwrap();
+        let logged = decisions.iter().find(|d| d.kind == "slice").unwrap();
+        assert_eq!((logged.output["usdc"].clone(), logged.tx_sig.as_deref()), (json!(0), Some(signature.as_str())), "the row as the agent wrote it");
+        let (url, asked) = mock_rpc(move |method, _| match method {
+            "getTransaction" => Ok(slice.clone()),
+            _ => Err(json!({"code": -32601, "message": "not here"})),
+        })
+        .await;
+        let rpc = Rpc::new(&url).unwrap();
+        let memory = Cache::new(std::time::Duration::from_secs(3600));
+        let paid = slice_proceeds(&rpc, &chain, &mandate, &decisions, &memory).await;
+        assert_eq!(paid, HashMap::from([(signature.clone(), 2_023)]));
+        // Only the slice was asked for (the withdrawal's amount is the program's own count), and only once.
+        assert_eq!(slice_proceeds(&rpc, &chain, &mandate, &decisions, &memory).await, paid);
+        let asked = asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0]["params"][0], signature);
+
+        let (limited, _) = mock_rpc(|_, _| Err(json!({"code": 429, "message": "Too many requests"}))).await;
+        let cold = Cache::new(std::time::Duration::from_secs(3600));
+        assert!(slice_proceeds(&Rpc::new(&limited).unwrap(), &chain, &mandate, &decisions, &cold).await.is_empty());
     }
 }

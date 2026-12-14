@@ -216,7 +216,9 @@ async fn mandate_report(State(api): State<Arc<Api>>, headers: HeaderMap, Path(ma
     let now = now_s() as i64;
     match api.log.for_mandate(&mandate, now) {
         Ok(rows) => {
-            let mut report = report(&totals, &rows);
+            // What each slice paid, from its own transaction: the rows' figures can be wrong.
+            let paid = trail::slice_proceeds(&api.l1, &api.chain, &key, &rows, &api.trail_seen).await;
+            let mut report = report(&totals, &rows, &paid);
             // The pool's price from the mandate's first decision to its
             // last, or to now while the agent still works on it.
             if let (Some(first), Some(last)) = (rows.first(), rows.last()) {
@@ -621,6 +623,63 @@ mod tests {
         assert_eq!(ask("/mandates/not-an-address/trail", Some("token")).await.status(), StatusCode::BAD_REQUEST);
         // The chain cannot be read here (nothing listens on that port): 502, not a guess.
         assert_eq!(ask(&format!("/mandates/{mandate}/trail"), Some("token")).await.status(), StatusCode::BAD_GATEWAY);
+    }
+
+    /// The report route for the hosted instance's first mandate with a
+    /// slice: the agent's rows as it stored them (the slice at 0), and the
+    /// mandate account and the slice's transaction as the chain holds them.
+    #[tokio::test]
+    async fn the_report_route_takes_a_slice_s_proceeds_from_its_own_transaction() {
+        let (fixture, chain, key, signature, slice) = crate::trail::tests::journey();
+        let (owner, account) = (b58(&chain.program), fixture["mandate_account"].clone());
+        let (url, seen) = crate::net::tests::mock_rpc(move |method, _| match method {
+            "getAccountInfo" => Ok(json!({"value": {"owner": owner, "data": [account, "base64"]}})),
+            "getTransaction" => Ok(slice.clone()),
+            _ => Err(json!({"code": -32601, "message": "not here"})),
+        })
+        .await;
+        let api = Arc::new(Api { chain, ..api(Arc::new(Rpc::new(&url).unwrap()), None) });
+        let mandate = b58(&key);
+        for row in fixture["decisions"].as_array().unwrap() {
+            let text = |name: &str| row[name].as_str().unwrap();
+            let stored = crate::log::NewDecision {
+                mandate: &mandate,
+                ts: row["ts"].as_i64().unwrap(),
+                kind: text("kind"),
+                inputs: &row["inputs"],
+                rule: text("rule"),
+                output: &row["output"],
+                text: text("text"),
+            };
+            let id = api.log.record(&stored).unwrap();
+            if let Some(landed) = row["tx_sig"].as_str() {
+                api.log.set_signature(id, landed).unwrap();
+            }
+        }
+        assert_eq!(api.log.for_mandate(&mandate, 0).unwrap()[9].output, json!({"action": "slice", "qty": 201_988_162, "usdc": 0}), "the slice as logged");
+        let mut headers = HeaderMap::new();
+        headers.insert("x-service-token", "token".parse().unwrap());
+
+        let (status, Json(body)) = mandate_report(State(api.clone()), headers.clone(), Path(mandate.clone())).await;
+        assert_eq!(status, StatusCode::OK);
+        let report = &body["report"];
+        assert_eq!(
+            report["fills"],
+            json!([
+                {"ts": 1_797_261_536, "kind": "auction", "qty": 3_000_000_000u64, "usdc": 30_717, "tx_sig": fixture["withdraw"], "source": "log"},
+                {"ts": 1_797_261_570, "kind": "slice", "qty": 201_988_162, "usdc": 2_023, "tx_sig": signature, "source": "chain"},
+            ])
+        );
+        // The fills are the mandate account's totals: what the site needs to show the comparison.
+        assert_eq!((report["qty_sold"].clone(), report["proceeds"].clone()), (json!(3_201_988_162u64), json!(30_717 + 2_023)));
+        assert_eq!((report["sold_in_auction"].clone(), report["sold_in_slices"].clone()), (json!(3_000_000_000u64), json!(201_988_162)));
+        assert_eq!(report["achieved_px"], 10_224);
+        // The log was not edited, and a second report reads nothing again.
+        assert_eq!(api.log.for_mandate(&mandate, 0).unwrap()[9].output["usdc"], 0);
+        let (_, Json(again)) = mandate_report(State(api.clone()), headers, Path(mandate.clone())).await;
+        assert_eq!(again["report"]["fills"], report["fills"]);
+        let read = seen.lock().unwrap().iter().filter(|body| body["method"] == "getTransaction").count();
+        assert_eq!(read, 1);
     }
 
     #[test]

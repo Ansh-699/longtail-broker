@@ -157,12 +157,15 @@ pub enum Wait {
 
 impl Wait {
     /// Why, in words, for the decision card.
-    pub fn describe(&self) -> String {
+    /// The reason in words, its amounts written as `units` writes them.
+    pub fn describe(&self, units: &Units) -> String {
         match self {
             Wait::NoMarketData => "there is no fresh measurement of the token's pools".into(),
             Wait::NoMarket => "no market is configured for this token".into(),
             Wait::BelowMinimumSize { usdc, minimum } => format!(
-                "the mandate is below the hosted agent's minimum size: {usdc} USDC atoms at its floor price, under {minimum}"
+                "the mandate is below the hosted agent's minimum size: {} at its floor price, under the minimum of {}",
+                units.quote(*usdc),
+                units.quote(*minimum)
             ),
             Wait::ListingCap { live, cap } => {
                 format!("the agent has {live} listings out, its limit of {cap}; this mandate waits for a place")
@@ -171,10 +174,13 @@ impl Wait {
                 format!("the agent made {made} listings today, its limit of {cap}; it lists again after 00:00 UTC")
             }
             Wait::SolReserve { lamports, reserve } => format!(
-                "the agent holds {lamports} lamports, at or under its reserve of {reserve}, which pays only for winding down what is already listed"
+                "the agent holds {} SOL, at or under its reserve of {} SOL, which pays only for winding down what is already listed",
+                decimal(u128::from(*lamports), 9).unwrap_or_default(),
+                decimal(u128::from(*reserve), 9).unwrap_or_default()
             ),
             Wait::RefundUnpaid { unpaid } => format!(
-                "{unpaid} bidder's refund could not be paid (no USDC account to pay it into), so the book stays open until it can"
+                "{unpaid} bidder's refund could not be paid (no {} account to pay it into), so the book stays open until it can",
+                units.quote.symbol.as_deref().unwrap_or("quote token")
             ),
             Wait::AuctionRunning { until } => format!("the auction takes bids and reveals until unix time {until}"),
             Wait::CommitPending { retry_in } => {
@@ -190,9 +196,77 @@ impl Wait {
                     format!("the slice would move the price {bps} bps, over the limit of {} bps", rules::MAX_IMPACT_BPS)
                 }
                 Skip::QuoteBelowMinimum { out } => {
-                    format!("the route would pay {out} USDC atoms, under the owner's minimum price")
+                    format!("the route would pay {}, under the owner's minimum price", units.quote(*out))
                 }
             },
+        }
+    }
+}
+
+/// `atoms` as a number with `places` decimals, exact and without trailing
+/// zeros: 201,988,162 at 9 is `0.201988162`. `None` past what fits.
+pub fn decimal(atoms: u128, places: u32) -> Option<String> {
+    let scale = 10u128.checked_pow(places)?;
+    let (whole, part) = (atoms / scale, atoms % scale);
+    Some(match part {
+        0 => whole.to_string(),
+        _ => format!("{whole}.{part:0width$}", width = places as usize).trim_end_matches('0').to_string(),
+    })
+}
+
+/// One token as a sentence names it: what the agent knows of its mint.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Unit {
+    /// From the agent's markets (the token sold) or `chain::quote_symbol`.
+    pub symbol: Option<String>,
+    /// The mint's decimals, once read from the chain.
+    pub decimals: Option<u32>,
+}
+
+impl Unit {
+    /// Whole units with the symbol when the decimals are known, else atoms,
+    /// and called atoms. `noun` stands in for a symbol the agent has not got.
+    fn amount(&self, atoms: u64, noun: &str) -> String {
+        match (self.decimals.and_then(|places| decimal(atoms.into(), places)), &self.symbol) {
+            (Some(amount), Some(symbol)) => format!("{amount} {symbol}"),
+            (Some(amount), None) => format!("{amount} {noun}s"),
+            (None, symbol) => format!("{atoms} {} atoms", symbol.as_deref().unwrap_or(noun)),
+        }
+    }
+}
+
+/// How the sentences a person reads (a decision's `text`) write amounts: the
+/// token sold and the quote token, each in whole units under its own name.
+/// The JSON beside the sentence (`inputs`, `output`) stays in atoms.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Units {
+    pub token: Unit,
+    pub quote: Unit,
+}
+
+impl Units {
+    pub fn tokens(&self, atoms: u64) -> String {
+        self.token.amount(atoms, "token")
+    }
+
+    pub fn quote(&self, atoms: u64) -> String {
+        self.quote.amount(atoms, "quote token")
+    }
+
+    /// A price (quote atoms per `PX_SCALE` token atoms) as quote units per
+    /// whole token; as it is, and said so, while either mint's decimals are
+    /// unknown.
+    pub fn price(&self, px: u64) -> String {
+        let (token, quote) = (self.token.symbol.as_deref().unwrap_or("token"), self.quote.symbol.as_deref().unwrap_or("quote token"));
+        // px / 1e9 quote atoms per token atom, times 10^token / 10^quote.
+        let per_token = self.token.decimals.zip(self.quote.decimals).and_then(|(t, q)| match (9 + q).checked_sub(t) {
+            Some(places) => decimal(px.into(), places),
+            None => decimal(u128::from(px).checked_mul(10u128.checked_pow(t - 9 - q)?)?, 0),
+        });
+        match per_token {
+            Some(price) if self.quote.symbol.is_some() => format!("{price} {quote} per {token}"),
+            Some(price) => format!("{price} {quote}s per {token}"),
+            None => format!("{px} {quote} atoms per 1e9 {token} atoms"),
         }
     }
 }
@@ -641,30 +715,76 @@ mod tests {
         assert_eq!(decide(&view(mandate(mandate_status::CLOSED), None)), Action::Done(Done::Closed));
     }
 
+    /// The hosted instance's units: devSAMO has 9 decimals, devUSDC 6.
+    fn devnet() -> Units {
+        Units {
+            token: Unit { symbol: Some("devSAMO".into()), decimals: Some(9) },
+            quote: Unit { symbol: Some("devUSDC".into()), decimals: Some(6) },
+        }
+    }
+
     #[test]
     fn a_wait_says_why_in_words_with_the_figures_the_rule_used() {
-        assert_eq!(Wait::AuctionRunning { until: 99 }.describe(), "the auction takes bids and reveals until unix time 99");
+        let (units, unknown) = (devnet(), Units::default());
+        assert_eq!(Wait::AuctionRunning { until: 99 }.describe(&units), "the auction takes bids and reveals until unix time 99");
         assert_eq!(
-            Wait::NoSlice(Skip::TooSoon { wait_s: 5 }).describe(),
+            Wait::NoSlice(Skip::TooSoon { wait_s: 5 }).describe(&units),
             "the owner's gap between slices has 5 seconds to run"
         );
         assert_eq!(
-            Wait::NoSlice(Skip::ImpactTooHigh { bps: 60 }).describe(),
+            Wait::NoSlice(Skip::ImpactTooHigh { bps: 60 }).describe(&units),
             "the slice would move the price 60 bps, over the limit of 50 bps"
         );
-        assert!(Wait::NoSlice(Skip::QuoteBelowMinimum { out: 7 }).describe().contains("7 USDC atoms"));
-        assert!(Wait::CommitPending { retry_in: 40 }.describe().contains("40 seconds"));
+        // An amount is in whole units under the token's own name: never "USDC" for the test dollar.
+        assert_eq!(Wait::NoSlice(Skip::QuoteBelowMinimum { out: 7 }).describe(&units), "the route would pay 0.000007 devUSDC, under the owner's minimum price");
+        // Decimals not read yet: atoms, and called atoms.
+        assert!(Wait::NoSlice(Skip::QuoteBelowMinimum { out: 7 }).describe(&unknown).contains("7 quote token atoms"));
+        assert!(Wait::CommitPending { retry_in: 40 }.describe(&units).contains("40 seconds"));
         for quiet in [Wait::NoMarketData, Wait::NoSlice(Skip::NoBuyFlow), Wait::NoSlice(Skip::NothingLeft), Wait::NoSlice(Skip::Expired), Wait::NoSlice(Skip::NotWorking)] {
-            assert!(!quiet.describe().is_empty());
+            assert!(!quiet.describe(&units).is_empty());
         }
         // What the hosted agent's limits say, in the words the plan fixed.
-        assert_eq!(Wait::NoMarket.describe(), "no market is configured for this token");
-        let small = Wait::BelowMinimumSize { usdc: 47_500, minimum: 50_000 }.describe();
-        assert!(small.contains("below the hosted agent's minimum size") && small.contains("47500") && small.contains("50000"), "{small}");
-        assert!(Wait::ListingCap { live: 6, cap: 6 }.describe().contains("6 listings out"));
-        assert!(Wait::DailyListingCap { made: 20, cap: 20 }.describe().contains("after 00:00 UTC"));
-        assert!(Wait::SolReserve { lamports: 1, reserve: 2 }.describe().contains("only for winding down"));
-        assert!(Wait::RefundUnpaid { unpaid: 1 }.describe().contains("the book stays open"));
+        assert_eq!(Wait::NoMarket.describe(&units), "no market is configured for this token");
+        let small = Wait::BelowMinimumSize { usdc: 47_500, minimum: 50_000 }.describe(&units);
+        assert_eq!(small, "the mandate is below the hosted agent's minimum size: 0.0475 devUSDC at its floor price, under the minimum of 0.05 devUSDC");
+        let small = Wait::BelowMinimumSize { usdc: 47_500, minimum: 50_000 }.describe(&unknown);
+        assert!(small.contains("47500 quote token atoms") && small.contains("50000 quote token atoms"), "{small}");
+        assert!(Wait::ListingCap { live: 6, cap: 6 }.describe(&units).contains("6 listings out"));
+        assert!(Wait::DailyListingCap { made: 20, cap: 20 }.describe(&units).contains("after 00:00 UTC"));
+        let reserve = Wait::SolReserve { lamports: 49_000_000, reserve: 50_000_000 }.describe(&units);
+        assert!(reserve.contains("holds 0.049 SOL, at or under its reserve of 0.05 SOL") && reserve.contains("only for winding down"), "{reserve}");
+        let unpaid = Wait::RefundUnpaid { unpaid: 1 }.describe(&units);
+        assert!(unpaid.contains("no devUSDC account") && unpaid.contains("the book stays open"), "{unpaid}");
+        assert!(Wait::RefundUnpaid { unpaid: 1 }.describe(&unknown).contains("no quote token account"));
+    }
+
+    #[test]
+    fn amounts_are_written_in_whole_units_with_the_token_s_symbol() {
+        let units = devnet();
+        // The journey's figures, as the README states them.
+        assert_eq!(units.tokens(201_988_162), "0.201988162 devSAMO");
+        assert_eq!(units.tokens(5_000_000_000), "5 devSAMO");
+        assert_eq!(units.quote(2_023), "0.002023 devUSDC");
+        assert_eq!(units.quote(32_740), "0.03274 devUSDC");
+        assert_eq!(units.quote(0), "0 devUSDC");
+        assert_eq!(units.price(10_018), "0.010018 devUSDC per devSAMO");
+        assert_eq!(units.tokens(145_930_277_554_293_015), "145930277.554293015 devSAMO");
+        // Exact at any size and at no decimals.
+        assert_eq!(decimal(u128::from(u64::MAX), 9).as_deref(), Some("18446744073.709551615"));
+        assert_eq!((decimal(7, 0).as_deref(), decimal(1_500_000, 6).as_deref(), decimal(1, 39)), (Some("7"), Some("1.5"), None));
+        // A token with 5 decimals, and one with more than the price scale allows for.
+        let bonk = Units { token: Unit { symbol: Some("BONK".into()), decimals: Some(5) }, ..devnet() };
+        assert_eq!(bonk.price(250_000), "0.000025 devUSDC per BONK", "250,000 atoms per 1e9 atoms is 25 atoms per 100,000");
+        let fine = Units { token: Unit { symbol: None, decimals: Some(18) }, quote: Unit { symbol: None, decimals: Some(2) } };
+        assert_eq!(fine.price(3), "30000000 quote tokens per token");
+        // Known decimals without a symbol; a symbol without decimals; neither.
+        let nameless = Units { token: Unit { symbol: None, decimals: Some(9) }, quote: Unit { symbol: None, decimals: Some(6) } };
+        assert_eq!((nameless.tokens(5_000_000_000), nameless.quote(2_023)), ("5 tokens".into(), "0.002023 quote tokens".into()));
+        let unread = Units { token: Unit { symbol: Some("devSAMO".into()), decimals: None }, quote: Unit { symbol: Some("devUSDC".into()), decimals: None } };
+        assert_eq!((unread.tokens(5), unread.quote(7)), ("5 devSAMO atoms".into(), "7 devUSDC atoms".into()));
+        assert_eq!(unread.price(10_018), "10018 devUSDC atoms per 1e9 devSAMO atoms");
+        let unknown = Units::default();
+        assert_eq!((unknown.tokens(5), unknown.quote(7), unknown.price(9)), ("5 token atoms".into(), "7 quote token atoms".into(), "9 quote token atoms per 1e9 token atoms".into()));
     }
 
     #[test]

@@ -6,6 +6,7 @@ paragraph saying what changed.
 
 Changes:
 - 14 Dec 2026, 11:03 UTC. `GET /mandates/{mandate}/trail` gained `"pending"` (transactions found and not read yet; ask again). A long history is read 8 transactions per request so the RPC's limit on `getTransaction` cannot fail it; only a whole trail is cached for 15 seconds. `POST /faucet` can also answer `500 {"error","reason":"internal"}`. A `wait` row's `"detail"` is present only when a measurement failed. Nothing else moved.
+- 14 Dec 2026, 16:15 UTC. Additions only; no field was removed or renamed. A report fill gained `"source"` (`chain` or `log`), and a slice's `usdc` in the report is now what its own transaction paid the mandate's vault, whatever the logged row says. A trail entry gained `"vault_usdc_change"`. A `failed` row's `output` gained `"error"`. A `slice` row's `output.usdc` can be `null`. A second `done` row is no longer written for a mandate. The sentence in `text` writes amounts in whole units with the token's symbol (`0.002023 devUSDC`), no longer in atoms; the JSON beside it is unchanged, in atoms. A step's transaction is now waited for until `confirmed`, not `processed`.
 
 Two processes of the same binary serve HTTP:
 
@@ -148,8 +149,8 @@ Recent decisions across every mandate, **newest first**. `limit` defaults to 50;
 ```
 
 - `kind` is one of `list`, `delegate`, `open`, `clear`, `settle`, `withdraw`, `close_book`, `refund`, `refund_failed`, `slice`, `release`, `wait`, `done`, `failed`.
-- `tx_sig` is the confirmed transaction of the step, `null` for steps that sent none (`wait`, `done`, `failed`, `refund_failed`).
-- `text` is rule-written ("Rule text"). No model writes it in this build.
+- `tx_sig` is the confirmed transaction of the step, `null` for steps that sent none (`wait`, `done`, `failed`, `refund_failed`). The row is written once the cluster reports the transaction `confirmed` or `finalized`.
+- `text` is rule-written ("Rule text"). No model writes it in this build. It is a sentence for a person: the rule, then the figures it used. Amounts in it are in whole units with the token's symbol (`0.201988162 devSAMO`, `0.002023 devUSDC`, `0.010018 devUSDC per devSAMO`, `0.05 SOL`): the sold token's symbol is its market's in `BROKER_MARKETS_JSON`, the quote token's is known for Orca's devUSDC and Circle's USDC by their mints, and a token without a symbol is "tokens" or "quote tokens". Until the agent has read a mint's decimals the amount is in atoms and says so (`5000000000 devSAMO atoms`). Rows written by a build older than this change say `<n> token atoms` and `<n> USDC atoms`. Do not parse `text`: every figure in it is in `output` or `inputs`, in atoms.
 - `inputs` is what the agent read (the view of the mandate, `mid_px`, `dump_px`). After 24 hours it is replaced by `{"purged": true}`, and so is the `output` of `wait` and `failed` rows.
 - `output` by kind (every one has `"action"`):
   - `list`: `{"action":"list","block_qty","minutes","deadline","auction","bid_lock"}`
@@ -157,12 +158,12 @@ Recent decisions across every mandate, **newest first**. `limit` defaults to 50;
   - `settle`: `{"action":"settle","listing","winner"}`; `winner` is `null` when nothing sold. The same transaction first creates the winner's two token accounts if they are missing, paid by the agent.
   - `withdraw`: `{"action":"withdraw","listing","qty","usdc"}` (what the auction sold and fetched)
   - `refund`: `{"action":"refund","listing","bidder"}`, one row per refund that landed, `tx_sig` set.
-  - `refund_failed`: `{"action":"refund","listing","bidder","failed":true}`, written once per bidder whose refund could not be paid (no USDC token account); the others are still paid.
+  - `refund_failed`: `{"action":"refund","listing","bidder","failed":true}`, written once per bidder whose refund could not be paid (no token account for the quote token); the others are still paid. Its `text` ends with why the first attempt failed (`because <one line>`, as `failed.error` below).
   - `close_book`: `{"action":"close_book","listing","in_rollup"}`
-  - `slice`: `{"action":"slice","qty","usdc"}` (token atoms sold, USDC atoms received)
+  - `slice`: `{"action":"slice","qty","usdc"}` (token atoms sold, USDC atoms received). `usdc` is what the slice's own confirmed transaction says the mandate's USDC vault gained (`meta.postTokenBalances` less `preTokenBalances`), which is also what the program added to the mandate's proceeds. It is `null` when the agent could not read that transaction within about five seconds of confirming it; the row's `text` then says "proceeds not read yet", and the report takes the figure from the chain. Rows written by a build older than this change can hold a `usdc` that is too low (one on the hosted instance holds 0): there the agent compared two balance reads, and the second was answered from before the swap.
   - `wait`: `{"action":"wait","why":{"why":"<code>", ...}}`. When the code is `no_market_data` because a measurement failed, there is also `"detail":"<one sentence>"` (`"the RPC is rate limiting the agent (HTTP 429)"` or `"the token's market could not be read"`); otherwise `detail` is left out. While the RPC rate limits, the agent goes on with its last measurement for up to 60 seconds before it waits. Codes: `no_market_data`, `no_market`, `below_minimum_size {usdc, minimum}`, `listing_cap {live, cap}`, `daily_listing_cap {made, cap}`, `sol_reserve {lamports, reserve}`, `refund_unpaid {unpaid}`, `auction_running {until}`, `commit_pending {retry_in}`, `no_slice {...}`.
-  - `done`: `{"action":"done","why":{"why":"sold|expired|cancelled|closed|no_time_for_auction"}}`
-  - `failed`: `{"attempted": {"action": ...}, "retry_in": 30}`: the step failed and is not tried again for `retry_in` seconds (15, doubling to 900).
+  - `done`: `{"action":"done","why":{"why":"sold|expired|cancelled|closed|no_time_for_auction"}}`. Written once: it is the mandate's last row, and its reason is the one that held then (a mandate that sold out says `sold`, also after its owner closed it).
+  - `failed`: `{"attempted": {"action": ...}, "retry_in": 30, "error": "<one line>"}`: the step failed and is not tried again for `retry_in` seconds (15, doubling to 900). `error` is the RPC's own message when it refused (`"sendTransaction: Transaction simulation failed: Error processing Instruction 1: custom program error: 0x7011 (StaleRef)"`), else the first line of what went wrong, at most 300 characters; a custom program error is followed by its name in brackets when it is one of the program's or the kit's (`kit AddressTaken`). The same line is in `text` after "because". Like the rest of a `failed` row's `output`, it is gone after 24 hours.
 
 ### `GET /mandates/{mandate}/decisions` (token)
 
@@ -177,7 +178,7 @@ Recent decisions across every mandate, **newest first**. `limit` defaults to 50;
   "qty_total": 5000000000, "qty_sold": 5000000000, "proceeds": 50100,
   "sold_in_auction": 4000000000, "sold_in_slices": 1000000000,
   "achieved_px": 10020, "dump_px": 9980, "dump_qty": 5000000000, "difference_bps": 40,
-  "fills": [{"ts": 1797243000, "kind": "auction", "qty": 4000000000, "usdc": 40100, "tx_sig": "<signature>"}],
+  "fills": [{"ts": 1797243000, "kind": "auction", "qty": 4000000000, "usdc": 40100, "tx_sig": "<signature>", "source": "log"}],
   "line": [[1797242000, 10038], [1797242060, 10040]],
   "note": "The dump estimate assumes ..."
 }}
@@ -185,6 +186,8 @@ Recent decisions across every mandate, **newest first**. `limit` defaults to 50;
 
 - `achieved_px`, `dump_px`, `dump_qty`, `difference_bps` are `null` when unknown (nothing sold yet; estimate older than 24 hours).
 - `fills[].kind` is `auction` or `slice`.
+- `fills[].source` says where that fill's `usdc` comes from. `chain`: the change of the mandate's USDC vault in the fill's own transaction, read with `getTransaction` (once, then kept for 24 hours with the trail's entries; at most 8 new ones per request). `log`: the figure in the agent's decision row. A slice is `chain` as soon as its transaction has been read, whatever its row says, so a row logged with a wrong or missing amount does not break the totals; until then it is `log`, and a slice whose row holds no amount (`usdc: null`) is left out of `fills` until the chain has been read (ask again): it is never listed as 0. An auction is always `log`: its row holds the listing account's own count of the proceeds, which is what the program added to the mandate's.
+- `sold_in_slices` is the quantity of every slice that landed, listed in `fills` or not; `sold_in_auction` is the rest of `qty_sold`.
 - `line` is new: `[ts, mid_px]` pairs, oldest first, at most 240 points, the token's measured pool price from the mandate's first decision to its last (or to now while it is live). `[]` when nothing was sampled.
 
 ### `GET /mandates/{mandate}/trail` (token)
@@ -206,7 +209,8 @@ Each transaction is read from the RPC once and remembered. One request reads at 
       "block_time": 1797242000,
       "signer": "<fee payer address>",
       "ok": true,
-      "actions": ["settle"]
+      "actions": ["settle"],
+      "vault_usdc_change": null
     }
   ]
 }
@@ -217,6 +221,7 @@ Each transaction is read from the RPC once and remembered. One request reads at 
 - `ok`: the transaction succeeded on chain. Failed ones are listed with `ok: false`.
 - `actions`: the Broker instructions in the transaction, top level, in order, by name: `init_config`, `set_config`, `create_mandate`, `cancel_mandate`, `close_mandate`, `list_block`, `delegate_listing`, `init_ref`, `post_ref`, `open_auction`, `place_bid`, `clear`, `settle`, `claim_refund`, `withdraw_listing`, `slice_swap`, `close_book`, `reveal_bid`; an opcode this build does not know is `unknown_<n>`. Transactions that touch the accounts without a Broker instruction (a plain token transfer into a vault) have `actions: []`.
 - `block_time` is `null` when the RPC does not have it.
+- `vault_usdc_change`: what the transaction changed the mandate's USDC vault by, in atoms, signed: the vault's balance after less its balance before, both from the transaction's own record. Positive for a slice (its proceeds) and for `withdraw_listing` (what the auction brought in), negative for `close_mandate` (the payout). `null` when the transaction does not touch the vault.
 - `truncated`: more than 60 transactions were found and only the latest 60 are listed.
 - `pending`: transactions found on chain and not in `trail` yet. They are missing from `trail`, wherever they belong in it, until a later request has read them.
 - `read_at`: when this answer was built (up to 15 seconds ago).
