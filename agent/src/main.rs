@@ -6,10 +6,18 @@
 //!   names a validator, unused in local mode.
 //! - seller: `PRIVY_APP_ID`, `PRIVY_APP_SECRET`, `PRIVY_WALLET_ID`,
 //!   `PRIVY_WALLET_ADDRESS` (the agent wallet), or `AGENT_KEYPAIR_JSON` for
-//!   a local key; `REPORTER_KEYPAIR_JSON`; `WORKER_URL` and
-//!   `WORKER_SERVICE_TOKEN` (synthetic feeds on one ledger, CoinGecko on
-//!   a rollup, and the token the Worker presents to this API);
-//!   `JUPITER_API_URL`, `JUPITER_API_KEY`;
+//!   a local key; `REPORTER_KEYPAIR_JSON`; `WORKER_SERVICE_TOKEN` (the
+//!   token the Worker presents to this API);
+//!   `BROKER_VENUE`, where the market is read and slices are sold. `orca`:
+//!   Orca Whirlpool pools, read and swapped on chain; needs
+//!   `BROKER_MARKETS_JSON`, `[{"mint","symbol","name","pool"}]`, and the
+//!   program's config to name the Whirlpool program as its swap program,
+//!   both checked before the loop starts; no CoinGecko, no Jupiter.
+//!   `fixture`: the local test server's synthetic prices
+//!   (`WORKER_URL/v1/fixtures`) and, with `JUPITER_API_URL`, its swap API.
+//!   Unset: refused on a single ledger; on a rollup, CoinGecko through the
+//!   Worker (`WORKER_URL/v1/cg`) and Jupiter (`JUPITER_API_URL`,
+//!   `JUPITER_API_KEY`);
 //!   `ANTHROPIC_API_KEY` or `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_AI_TOKEN`,
 //!   `BROKER_MODEL`, `PRIVY_AUTHORIZATION_KEY`;
 //!   `BROKER_DB` (default `broker.sqlite`), `BROKER_API_ADDR` (default
@@ -34,8 +42,9 @@ use broker_agent::{
     jupiter::Jupiter,
     llm::LanguageModel,
     log::Log,
+    orca,
     privy::{Privy, Wallet},
-    runner::Seller,
+    runner::{venue_kind, MarketSource, Seller, Venue, VenueKind},
 };
 use feed_kit::{
     budget::Budget,
@@ -54,10 +63,16 @@ fn need(name: &str) -> Result<String> {
     env(name).ok_or_else(|| anyhow!("{name} is not set"))
 }
 
-// On a single ledger the reference board and instruction history persist.
-// Only the test server implements /v1/fixtures. Never retry via /v1/cg.
-fn market_url(origin: &str, rollup: bool) -> Result<reqwest::Url> {
-    let path = if rollup { "/v1/cg" } else { "/v1/fixtures" };
+// On a single ledger the reference board and instruction history persist,
+// so CoinGecko's data never goes there: `venue_kind` gives CoinGecko on a
+// rollup only. Only the test server implements /v1/fixtures. Never retry
+// via /v1/cg.
+fn market_url(origin: &str, kind: VenueKind) -> Result<reqwest::Url> {
+    let path = match kind {
+        VenueKind::CoinGecko => "/v1/cg",
+        VenueKind::Fixture => "/v1/fixtures",
+        VenueKind::Orca => bail!("Orca markets are read on chain, not from the Worker"),
+    };
     Ok(reqwest::Url::parse(origin)?.join(path)?)
 }
 
@@ -153,18 +168,43 @@ async fn main() -> Result<()> {
                         floor: (floor * 1e9) as u64,
                     })
                 }
-                None => {
-                    tracing::warn!("single-ledger reference data persists: only synthetic prices from /v1/fixtures are supported");
-                    None
-                }
+                None => None,
             };
             let token = need("WORKER_SERVICE_TOKEN")?;
-            let url = market_url(&need("WORKER_URL")?, chain.validator.is_some())?;
-            let plan = Plan::from_vars(Some("pro"), Some(&token))?.with_base(url.as_str());
-            let budget = Arc::new(Budget::from_env(PlanKind::Pro)?);
-            let tokens: u32 = env("BROKER_MAX_TOKENS").and_then(|v| v.parse().ok()).unwrap_or(2);
-            // Refuses to start when polling this many tokens would outrun the month's quota.
-            budget.plan(&broker_agent::runner::polls(tokens))?;
+            // Refuses to start on a single ledger that names no venue.
+            let kind = venue_kind(env("BROKER_VENUE").as_deref(), chain.validator.is_some())?;
+            let jupiter = || -> Result<Venue> {
+                Ok(match (env("JUPITER_API_URL"), env("JUPITER_API_KEY")) {
+                    (None, None) => Venue::None,
+                    (url, key) => Venue::Jupiter(Jupiter::new(url.as_deref().unwrap_or("https://api.jup.ag/swap/v2"), key.as_deref())?),
+                })
+            };
+            let (market, venue) = match kind {
+                VenueKind::Orca => {
+                    let markets = orca::parse_markets(&need("BROKER_MARKETS_JSON")?)?;
+                    // The config must allow the Whirlpool program, and every
+                    // pool must be a Whirlpool of its token against the
+                    // config's USDC mint, before anything is listed or sold.
+                    orca::verify(&l1, &markets, &config.swap_program, &config.usdc_mint).await?;
+                    (MarketSource::Orca(markets), Venue::Orca)
+                }
+                VenueKind::Fixture | VenueKind::CoinGecko => {
+                    let url = market_url(&need("WORKER_URL")?, kind)?;
+                    let plan = Plan::from_vars(Some("pro"), Some(&token))?.with_base(url.as_str());
+                    let budget = Arc::new(Budget::from_env(PlanKind::Pro)?);
+                    let tokens: u32 = env("BROKER_MAX_TOKENS").and_then(|v| v.parse().ok()).unwrap_or(2);
+                    // Refuses to start when polling this many tokens would outrun the month's quota.
+                    budget.plan(&broker_agent::runner::polls(tokens))?;
+                    let (client, network) = (Client::new(plan, budget)?, "solana".to_string());
+                    let market = if kind == VenueKind::Fixture {
+                        tracing::warn!("BROKER_VENUE=fixture: synthetic prices from /v1/fixtures, for local tests only");
+                        MarketSource::Fixture { client, network }
+                    } else {
+                        MarketSource::CoinGecko { client, network }
+                    };
+                    (market, jupiter()?)
+                }
+            };
             let model = match LanguageModel::from_env() {
                 Some(model) => Some(Arc::new(model?)),
                 None => {
@@ -189,24 +229,20 @@ async fn main() -> Result<()> {
                     tracing::error!("api: {error:#}");
                 }
             });
-            let (market, decimals, pools) = Seller::new_caches();
+            let (measured, decimals, pools) = Seller::new_caches();
             Seller {
                 chain,
                 l1,
                 rollup,
                 wallet,
                 reporter,
-                coingecko: Client::new(plan, budget)?,
-                network: "solana".into(),
-                jupiter: match (env("JUPITER_API_URL"), env("JUPITER_API_KEY")) {
-                    (None, None) => None,
-                    (url, key) => Some(Jupiter::new(url.as_deref().unwrap_or("https://api.jup.ag/swap/v2"), key.as_deref())?),
-                },
+                market,
+                venue,
                 model,
                 log,
                 swap_program: config.swap_program,
                 reveal_secs,
-                market,
+                measured,
                 decimals,
                 pools,
             }
@@ -248,7 +284,11 @@ async fn main() -> Result<()> {
 #[test]
 fn single_ledger_never_uses_the_live_proxy() {
     let origin = "http://127.0.0.1:18791/";
-    assert_eq!(market_url(origin, false).unwrap().path(), "/v1/fixtures");
-    assert_eq!(market_url(origin, true).unwrap().path(), "/v1/cg");
-    assert_eq!(market_url("https://worker.test/v1/cg?x=1", false).unwrap().as_str(), "https://worker.test/v1/fixtures");
+    // The only kinds a single ledger can have are orca and fixture.
+    assert!(venue_kind(None, false).is_err());
+    let fixture = venue_kind(Some("fixture"), false).unwrap();
+    assert_eq!(market_url(origin, fixture).unwrap().path(), "/v1/fixtures");
+    assert!(market_url(origin, venue_kind(Some("orca"), false).unwrap()).is_err());
+    assert_eq!(market_url(origin, venue_kind(None, true).unwrap()).unwrap().path(), "/v1/cg");
+    assert_eq!(market_url("https://worker.test/v1/cg?x=1", fixture).unwrap().as_str(), "https://worker.test/v1/fixtures");
 }

@@ -20,7 +20,7 @@ jobs:
           repository: ${{ github.repository_owner }}/rollup-kit
           ssh-key: ${{ secrets.ROLLUP_KIT_SSH_KEY }}
           persist-credentials: false
-          ref: be1a8d137b97467d72805eb9e292a1bfe6c7ac2d
+          ref: 653b91a022e0a3da1eba3ff4c58be076f8f50b1f
           path: rollup-kit
       - uses: actions-rust-lang/setup-rust-toolchain@v1
 
@@ -71,7 +71,7 @@ jobs:
           repository: ${{ github.repository_owner }}/rollup-kit
           ssh-key: ${{ secrets.ROLLUP_KIT_SSH_KEY }}
           persist-credentials: false
-          ref: be1a8d137b97467d72805eb9e292a1bfe6c7ac2d
+          ref: 653b91a022e0a3da1eba3ff4c58be076f8f50b1f
           path: rollup-kit
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
@@ -94,7 +94,7 @@ jobs:
           repository: ${{ github.repository_owner }}/rollup-kit
           ssh-key: ${{ secrets.ROLLUP_KIT_SSH_KEY }}
           persist-credentials: false
-          ref: be1a8d137b97467d72805eb9e292a1bfe6c7ac2d
+          ref: 653b91a022e0a3da1eba3ff4c58be076f8f50b1f
           path: rollup-kit
       - uses: pnpm/action-setup@v4
         with:

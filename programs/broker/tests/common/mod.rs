@@ -145,6 +145,12 @@ pub struct World {
     pub validator: [u8; 32],
     /// The `bid_lock` the next `list_block` asks for; 0: bids lock their cost.
     pub bid_lock: u64,
+    /// The token being sold: [`MINT`] unless a test brings its own.
+    pub mint: Address,
+    /// The quote token the config is initialised with: [`USDC`] by default.
+    pub usdc: Address,
+    /// The swap program the config is initialised with: [`SWAP`] by default.
+    pub swap: Address,
 }
 
 impl World {
@@ -167,6 +173,9 @@ impl World {
             agent,
             validator: LOCAL,
             bid_lock: 0,
+            mint: MINT,
+            usdc: USDC,
+            swap: SWAP,
         }
     }
 
@@ -199,11 +208,23 @@ impl World {
     }
 
     pub fn init_data(validator: [u8; 32], reporter: &Address, mode: u8, reveal_secs: u32) -> Vec<u8> {
+        Self::init_data_for(validator, reporter, &USDC, &SWAP, mode, reveal_secs)
+    }
+
+    /// `init_config`'s data with the quote token and the swap program named.
+    pub fn init_data_for(
+        validator: [u8; 32],
+        reporter: &Address,
+        usdc: &Address,
+        swap: &Address,
+        mode: u8,
+        reveal_secs: u32,
+    ) -> Vec<u8> {
         let mut data = vec![INIT_CONFIG];
         data.extend_from_slice(&validator);
         data.extend_from_slice(reporter.as_ref());
-        data.extend_from_slice(USDC.as_ref());
-        data.extend_from_slice(SWAP.as_ref());
+        data.extend_from_slice(usdc.as_ref());
+        data.extend_from_slice(swap.as_ref());
         data.push(mode);
         data.extend_from_slice(&reveal_secs.to_le_bytes());
         data
@@ -216,7 +237,8 @@ impl World {
 
     pub fn init(&mut self, validator: [u8; 32], mode: u8, reveal_secs: u32) -> Sent {
         self.validator = validator;
-        let data = Self::init_data(validator, &self.reporter.pubkey(), mode, reveal_secs);
+        let data =
+            Self::init_data_for(validator, &self.reporter.pubkey(), &self.usdc, &self.swap, mode, reveal_secs);
         let mut accounts = self.init_accounts();
         if self.rollup() {
             accounts.extend(self.env.delegation_tail(&payer_pda()));
@@ -279,8 +301,8 @@ impl World {
     /// account, both at their associated addresses.
     pub fn wallet(&mut self, seed: u8, tokens: u64, usdc: u64) -> Keypair {
         let keypair = self.env.funded(Keypair::new_from_array([seed; 32]));
-        self.env.mint_to(&MINT, &keypair.pubkey(), tokens);
-        self.env.mint_to(&USDC, &keypair.pubkey(), usdc);
+        self.env.mint_to(&self.mint, &keypair.pubkey(), tokens);
+        self.env.mint_to(&self.usdc, &keypair.pubkey(), usdc);
         keypair
     }
 
@@ -305,11 +327,11 @@ impl World {
     }
 
     pub fn tokens(&self, owner: &Address) -> u64 {
-        self.env.token_balance(&self.env.ata(owner, &MINT))
+        self.env.token_balance(&self.env.ata(owner, &self.mint))
     }
 
     pub fn usdc(&self, owner: &Address) -> u64 {
-        self.env.token_balance(&self.env.ata(owner, &USDC))
+        self.env.token_balance(&self.env.ata(owner, &self.usdc))
     }
 
     pub fn create_mandate_ix(&self, owner: &Address, id: u64, terms: Terms) -> Instruction {
@@ -326,11 +348,11 @@ impl World {
             ws(*owner),
             r(config()),
             w(m),
-            r(MINT),
-            r(USDC),
-            w(vault(&m, &MINT)),
-            w(vault(&m, &USDC)),
-            w(self.env.ata(owner, &MINT)),
+            r(self.mint),
+            r(self.usdc),
+            w(vault(&m, &self.mint)),
+            w(vault(&m, &self.usdc)),
+            w(self.env.ata(owner, &self.mint)),
             r(TOKEN_PROGRAM),
             r(SYSTEM),
         ];
@@ -363,10 +385,10 @@ impl World {
             rs(*caller),
             w(*mandate),
             w(owner),
-            w(vault(mandate, &MINT)),
-            w(vault(mandate, &USDC)),
-            w(self.env.ata(&owner, &MINT)),
-            w(self.env.ata(&owner, &USDC)),
+            w(vault(mandate, &self.mint)),
+            w(vault(mandate, &self.usdc)),
+            w(self.env.ata(&owner, &self.mint)),
+            w(self.env.ata(&owner, &self.usdc)),
             r(TOKEN_PROGRAM),
         ];
         self.env.ix(vec![CLOSE_MANDATE], accounts)
@@ -390,12 +412,12 @@ impl World {
             w(*mandate),
             w(l),
             w(book(&l)),
-            w(vault(mandate, &MINT)),
+            w(vault(mandate, &self.mint)),
             w(block_t(&l)),
             w(proceeds(&l)),
             w(escrow(&l)),
-            r(MINT),
-            r(USDC),
+            r(self.mint),
+            r(self.usdc),
             r(TOKEN_PROGRAM),
             r(SYSTEM),
         ];
@@ -530,7 +552,7 @@ impl World {
             r(config()),
             r(*listing),
             w(book(listing)),
-            w(self.env.ata(bidder, &USDC)),
+            w(self.env.ata(bidder, &self.usdc)),
             w(escrow(listing)),
             r(TOKEN_PROGRAM),
         ];
@@ -603,8 +625,8 @@ impl World {
             w(block_t(listing)),
             w(proceeds(listing)),
             w(escrow(listing)),
-            w(self.env.ata(&winner, &MINT)),
-            w(self.env.ata(&winner, &USDC)),
+            w(self.env.ata(&winner, &self.mint)),
+            w(self.env.ata(&winner, &self.usdc)),
             r(TOKEN_PROGRAM),
         ];
         accounts.extend(self.commit_tail(state.delegated != 0));
@@ -621,7 +643,7 @@ impl World {
         let accounts = vec![
             w(book(listing)),
             w(escrow(listing)),
-            w(self.env.ata(bidder, &USDC)),
+            w(self.env.ata(bidder, &self.usdc)),
             r(TOKEN_PROGRAM),
         ];
         self.env.ix(data, accounts)
@@ -635,8 +657,8 @@ impl World {
         let accounts = vec![
             w(*mandate),
             w(*listing),
-            w(vault(mandate, &MINT)),
-            w(vault(mandate, &USDC)),
+            w(vault(mandate, &self.mint)),
+            w(vault(mandate, &self.usdc)),
             w(block_t(listing)),
             w(proceeds(listing)),
             w(self.agent.pubkey()),
@@ -672,7 +694,7 @@ impl World {
     }
 
     pub fn close_book(&mut self, mandate: &Address, listing: &Address) -> Sent {
-        let ix = self.close_book_ix(mandate, listing, &vault(mandate, &USDC));
+        let ix = self.close_book_ix(mandate, listing, &vault(mandate, &self.usdc));
         self.env.send_payer(ix)
     }
 
@@ -712,8 +734,8 @@ impl World {
             rs(*agent),
             r(config()),
             w(*mandate),
-            w(vault(mandate, &MINT)),
-            w(vault(mandate, &USDC)),
+            w(vault(mandate, &self.mint)),
+            w(vault(mandate, &self.usdc)),
             r(*program),
         ];
         accounts.extend(route);

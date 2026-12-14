@@ -1,0 +1,54 @@
+{
+  "note": "Written by programs/broker/tests/runtime_orca.rs from a slice_swap that succeeded in LiteSVM against the Whirlpool program and pool state captured from devnet. Do not edit: GENERATE_FIXTURES=1 rewrites it.",
+  "slot": 532937029,
+  "block_time": 1797240547,
+  "whirlpool_program": "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc",
+  "pool": "EgxU92G34jw6QDG9RuTX9StFg1PmHuDqkRKAE5kVEiZ4",
+  "state": {
+    "tick_spacing": 64,
+    "fee_rate": 2000,
+    "liquidity": "462352901949196",
+    "sqrt_price": "58444913245378251",
+    "tick": -115097,
+    "mint_a": "Jd4M8bfJG3sAkd82RsGWyEXoaBXQP7njFzBwEaCTuDa",
+    "vault_a": "GedZgiHw8dJpR6Fyt1PNgSwYznEyh18qgZvobuxYxMQ3",
+    "mint_b": "BRjpCHtyQLNCo8gqRUr8jtdAj5AjPYQaoqbvcZiHok1k",
+    "vault_b": "4KDudC7XagDiZZbd9Xzabcy5yZMC8bvz7c8q7Bb9vXTa"
+  },
+  "measure": {
+    "mint": "Jd4M8bfJG3sAkd82RsGWyEXoaBXQP7njFzBwEaCTuDa",
+    "usdc_mint": "BRjpCHtyQLNCo8gqRUr8jtdAj5AjPYQaoqbvcZiHok1k",
+    "r_token": "145930675235764844",
+    "r_usdc": "1464875055196",
+    "mid_px": "10038",
+    "fee_bps": 20
+  },
+  "slice": {
+    "mandate": "9tx4seFJySyuKkR9TyJJYdrvejBnJWVDSwBSKFCxXFxk",
+    "vault_t": "CcCP2aNrbXoAi6sEkn6PEUVK181ZjJqqTwp54AchCv8N",
+    "vault_usdc": "FHfmixRbBUzBxan4wTunkEBNXh6EwdCemiVDXWjZi6QU",
+    "qty": "50000000000",
+    "min_px": "9536",
+    "slippage_bps": 100,
+    "threshold": "495893",
+    "a_to_b": true,
+    "tick_arrays": ["9H4aVdyXbnnmbSJLjYahvZzrgdHyWVMq8i1v1fD7jqBt", "B6n4APQbms1BdY5Ev1V9hjgz3NC94f7ws8qG9e3bpedE", "9AQxHkiVJqoXRUvP9FpoXUcZ1HCEHpJHp8eZVRocK7Wx"],
+    "oracle": "3dWJWYaTPMoADQvVihAc8hFu4nYXsEtBAGQwPMBXau1t",
+    "route": [
+      {"pubkey": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", "writable": false, "signer": false},
+      {"pubkey": "9tx4seFJySyuKkR9TyJJYdrvejBnJWVDSwBSKFCxXFxk", "writable": false, "signer": false},
+      {"pubkey": "EgxU92G34jw6QDG9RuTX9StFg1PmHuDqkRKAE5kVEiZ4", "writable": true, "signer": false},
+      {"pubkey": "CcCP2aNrbXoAi6sEkn6PEUVK181ZjJqqTwp54AchCv8N", "writable": true, "signer": false},
+      {"pubkey": "GedZgiHw8dJpR6Fyt1PNgSwYznEyh18qgZvobuxYxMQ3", "writable": true, "signer": false},
+      {"pubkey": "FHfmixRbBUzBxan4wTunkEBNXh6EwdCemiVDXWjZi6QU", "writable": true, "signer": false},
+      {"pubkey": "4KDudC7XagDiZZbd9Xzabcy5yZMC8bvz7c8q7Bb9vXTa", "writable": true, "signer": false},
+      {"pubkey": "9H4aVdyXbnnmbSJLjYahvZzrgdHyWVMq8i1v1fD7jqBt", "writable": true, "signer": false},
+      {"pubkey": "B6n4APQbms1BdY5Ev1V9hjgz3NC94f7ws8qG9e3bpedE", "writable": true, "signer": false},
+      {"pubkey": "9AQxHkiVJqoXRUvP9FpoXUcZ1HCEHpJHp8eZVRocK7Wx", "writable": true, "signer": false},
+      {"pubkey": "3dWJWYaTPMoADQvVihAc8hFu4nYXsEtBAGQwPMBXau1t", "writable": false, "signer": false}
+    ],
+    "data": "f8c69e91e17587c800743ba40b0000001591070000000000503b01000100000000000000000000000101",
+    "out": "500903",
+    "constant_product_out": "500903"
+  }
+}

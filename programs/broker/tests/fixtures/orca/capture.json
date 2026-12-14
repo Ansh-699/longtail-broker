@@ -1,0 +1,85 @@
+{
+  "rpc": "https://api.devnet.solana.com",
+  "slot": 532937029,
+  "block_time": 1797240547,
+  "pool": "EgxU92G34jw6QDG9RuTX9StFg1PmHuDqkRKAE5kVEiZ4",
+  "accounts": [
+    {
+      "role": "pool",
+      "address": "EgxU92G34jw6QDG9RuTX9StFg1PmHuDqkRKAE5kVEiZ4",
+      "exists": true,
+      "owner": "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc",
+      "lamports": 5435760,
+      "bytes": 653,
+      "sha256": "6f26c6360ac68b54372029e0eb1725f865a856d56b7653cca5d41c4d7632a7f7"
+    },
+    {
+      "role": "mint_a",
+      "address": "Jd4M8bfJG3sAkd82RsGWyEXoaBXQP7njFzBwEaCTuDa",
+      "exists": true,
+      "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+      "lamports": 1461600,
+      "bytes": 82,
+      "sha256": "c85921648f802335170c3c89684aaa04fd1700dd196e2c9a7240365b855def6f"
+    },
+    {
+      "role": "vault_a",
+      "address": "GedZgiHw8dJpR6Fyt1PNgSwYznEyh18qgZvobuxYxMQ3",
+      "exists": true,
+      "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+      "lamports": 2039280,
+      "bytes": 165,
+      "sha256": "cb83760df2002ac70b9d82f13aecdb86fc674391dd036f6be12c10b35fc3b9f3"
+    },
+    {
+      "role": "mint_b",
+      "address": "BRjpCHtyQLNCo8gqRUr8jtdAj5AjPYQaoqbvcZiHok1k",
+      "exists": true,
+      "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+      "lamports": 8211461600,
+      "bytes": 82,
+      "sha256": "b47146ec3b8502e75b10c69ef69e9834770047ad586a33404d2b5032e7f56600"
+    },
+    {
+      "role": "vault_b",
+      "address": "4KDudC7XagDiZZbd9Xzabcy5yZMC8bvz7c8q7Bb9vXTa",
+      "exists": true,
+      "owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+      "lamports": 2039280,
+      "bytes": 165,
+      "sha256": "d5e863300a9c8f93e3835dd6bbeeeb93be9ecffb04ed4d324c01718ed6ac3da9"
+    },
+    {
+      "role": "tick_array_0",
+      "address": "9H4aVdyXbnnmbSJLjYahvZzrgdHyWVMq8i1v1fD7jqBt",
+      "exists": true,
+      "owner": "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc",
+      "lamports": 70407360,
+      "bytes": 9988,
+      "sha256": "4c07452d58a85d9d10f2b7d34632cdeb996fde4188fc8024693cb26b8d13a5a6"
+    },
+    {
+      "role": "tick_array_1",
+      "address": "B6n4APQbms1BdY5Ev1V9hjgz3NC94f7ws8qG9e3bpedE",
+      "exists": true,
+      "owner": "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc",
+      "lamports": 70407360,
+      "bytes": 9988,
+      "sha256": "6c4deb6a2a949d9ab967f5d315e4d6911d61b134cb7624dade5b9ae58f4a0e98"
+    },
+    {
+      "role": "tick_array_2",
+      "address": "9AQxHkiVJqoXRUvP9FpoXUcZ1HCEHpJHp8eZVRocK7Wx",
+      "exists": true,
+      "owner": "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc",
+      "lamports": 70407360,
+      "bytes": 9988,
+      "sha256": "0fbe2d3e3db549b2b5460bada163e5bc08258a510ccdab82533f415d32d32988"
+    },
+    {
+      "role": "oracle",
+      "address": "3dWJWYaTPMoADQvVihAc8hFu4nYXsEtBAGQwPMBXau1t",
+      "exists": false
+    }
+  ]
+}

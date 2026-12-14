@@ -2,10 +2,16 @@
 //! agent, read the chain, measure the market, ask [`seller::decide`] for the
 //! one next step, send it and log it.
 //!
+//! Where the market is read and where slices go is configuration
+//! ([`MarketSource`], [`Venue`]): on devnet both are Orca's Whirlpool pools,
+//! read and swapped on chain ([`orca`]); on a rollup the market is CoinGecko
+//! and the venue Jupiter; the local test scripts use synthetic fixtures.
+//!
 //! **Unverified**: the loop has never run against a cluster, CoinGecko's
 //! onchain endpoints, Jupiter or Privy. The decisions it executes and the
-//! instructions it sends are tested in `seller.rs`, `rules.rs` and
-//! `chain.rs`.
+//! instructions it sends are tested in `seller.rs`, `rules.rs`, `chain.rs`
+//! and `orca.rs`; the Whirlpool route is the one the program's LiteSVM test
+//! runs against the real Whirlpool program.
 
 use std::{sync::Arc, time::Duration};
 
@@ -28,7 +34,8 @@ use crate::{
     jupiter::{self, Jupiter},
     llm::{self, LanguageModel},
     log::{Log, NewDecision},
-    net, privy::Wallet,
+    net, orca,
+    privy::Wallet,
     rules,
     seller::{decide, Action, Market, View},
 };
@@ -52,6 +59,55 @@ pub fn polls(tokens: u32) -> [Poll; 3] {
 const COMPUTE_UNITS: u32 = 400_000;
 const SLIPPAGE_BPS: u16 = 100;
 
+/// Where the seller reads a token's price, depth and net buying.
+pub enum MarketSource {
+    /// The Whirlpool pool configured for the token, read on chain
+    /// (`BROKER_VENUE=orca`, `BROKER_MARKETS_JSON`).
+    Orca(Vec<orca::Market>),
+    /// CoinGecko's onchain endpoints through the Worker (`/v1/cg`), for
+    /// `network`: a rollup only, where the reference board is not kept.
+    CoinGecko { client: Client, network: String },
+    /// The local test server's synthetic prices in CoinGecko's shape
+    /// (`/v1/fixtures`, `BROKER_VENUE=fixture`).
+    Fixture { client: Client, network: String },
+}
+
+/// Where a slice is sold.
+pub enum Venue {
+    /// One Whirlpool `swap` in the token's configured pool.
+    Orca,
+    /// A Jupiter quote and swap instruction (mainnet; the local fixture
+    /// server speaks the same API).
+    Jupiter(Jupiter),
+    /// Nowhere: the seller auctions and never slices.
+    None,
+}
+
+/// What `BROKER_VENUE` selects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VenueKind {
+    Orca,
+    Fixture,
+    CoinGecko,
+}
+
+/// `BROKER_VENUE` as the seller reads it. On a single ledger it must be
+/// set: the reference board there is permanent, so nothing is guessed about
+/// where its prices come from. On a rollup, unset means CoinGecko and
+/// Jupiter as before.
+pub fn venue_kind(value: Option<&str>, rollup: bool) -> Result<VenueKind> {
+    match (value.map(str::trim), rollup) {
+        (Some("orca"), _) => Ok(VenueKind::Orca),
+        (Some("fixture"), _) => Ok(VenueKind::Fixture),
+        (Some(other), _) => bail!("BROKER_VENUE is {other:?}: orca or fixture"),
+        (None, true) => Ok(VenueKind::CoinGecko),
+        (None, false) => bail!(
+            "BROKER_VENUE is not set. On a single ledger the seller needs it: orca (Whirlpool pools from \
+             BROKER_MARKETS_JSON) or fixture (the local test server's synthetic prices)"
+        ),
+    }
+}
+
 pub struct Seller {
     pub chain: Chain,
     pub l1: Arc<Rpc>,
@@ -62,15 +118,14 @@ pub struct Seller {
     /// (in the private rollup each key logs in to the door for itself).
     /// `None`: another process does.
     pub reporter: Option<(Wallet, Arc<Rpc>)>,
-    pub coingecko: Client,
-    /// CoinGecko's name for the chain, `solana`.
-    pub network: String,
-    pub jupiter: Option<Jupiter>,
+    pub market: MarketSource,
+    pub venue: Venue,
     pub model: Option<Arc<LanguageModel>>,
     pub log: Arc<Log>,
     pub swap_program: Pubkey,
     pub reveal_secs: u32,
-    pub market: Cache<Pubkey, (Measurement, u64)>,
+    /// The last measurement of each token, for [`MARKET_TTL`].
+    pub measured: Cache<Pubkey, (Measurement, u64)>,
     pub decimals: Cache<Pubkey, u32>,
     /// The pools to ask `pools/multi` for, per token.
     pub pools: Cache<Pubkey, Vec<String>>,
@@ -103,7 +158,7 @@ impl Seller {
 
     pub async fn tick(&self) -> Result<()> {
         self.log.purge(now_s() as i64)?;
-        self.market.purge();
+        self.measured.purge();
         self.pools.purge();
         self.decimals.purge();
         let agent = self.wallet.pubkey();
@@ -128,18 +183,42 @@ impl Seller {
         Ok(decimals)
     }
 
-    /// The token's pools and its net buying, at most 30 seconds old: the
-    /// pool list, the composition of the deepest candidates, and the trades
-    /// of the deepest one.
+    /// The token's market and its net buying, at most 30 seconds old.
     async fn measure(&self, mint: &Pubkey) -> Result<(Measurement, u64)> {
-        if let Some(cached) = self.market.get(mint) {
+        if let Some(cached) = self.measured.get(mint) {
             return Ok(cached);
         }
+        let found = match &self.market {
+            MarketSource::Orca(markets) => {
+                let market = orca::market_of(markets, mint)?;
+                let state = self.pool_state(&market.pool).await?;
+                let measurement = orca::measure(&state, mint, &self.chain.usdc_mint)?;
+                let net_buy = orca::net_buy_qty(&self.l1, &market.pool, &state, mint, now_s() as i64).await?;
+                (measurement, net_buy)
+            }
+            MarketSource::CoinGecko { client, network } | MarketSource::Fixture { client, network } => {
+                self.measure_listed(client, network, mint).await?
+            }
+        };
+        self.measured.insert(*mint, found);
+        Ok(found)
+    }
+
+    /// A Whirlpool pool as the chain holds it now.
+    async fn pool_state(&self, pool: &Pubkey) -> Result<orca::PoolState> {
+        let data = self.l1.account(pool).await?.ok_or_else(|| anyhow!("no account at pool {}", b58(pool)))?;
+        orca::decode(&data)
+    }
+
+    /// CoinGecko's view (or the fixture server's, in its shape): the pool
+    /// list, the composition of the deepest candidates, and the trades of
+    /// the deepest one.
+    async fn measure_listed(&self, coingecko: &Client, network: &str, mint: &Pubkey) -> Result<(Measurement, u64)> {
         let (address, decimals) = (b58(mint), self.token_decimals(mint).await?);
         let addresses = match self.pools.get(mint) {
             Some(addresses) => addresses,
             None => {
-                let listed = self.coingecko.onchain_token_pools(&self.network, &address, 1, &[]).await?;
+                let listed = coingecko.onchain_token_pools(network, &address, 1, &[]).await?;
                 let addresses: Vec<String> = depth::candidates(&listed).into_iter().map(String::from).collect();
                 self.pools.insert(*mint, addresses.clone());
                 addresses
@@ -149,19 +228,15 @@ impl Seller {
             bail!("CoinGecko lists no pool of this token");
         }
         let addresses: Vec<&str> = addresses.iter().map(String::as_str).collect();
-        let pools = self
-            .coingecko
-            .onchain_pools_multi(&self.network, &addresses, &[("include_composition", "true")])
-            .await?;
+        let pools = coingecko.onchain_pools_multi(network, &addresses, &[("include_composition", "true")]).await?;
         let measurement = depth::measure(&pools, &address, decimals).ok_or_else(|| anyhow!("no pool has both sides"))?;
         // The flow of the deepest pool stands for the token's.
         let deepest = pools
             .iter()
             .max_by(|a, b| a.reserve_usd.unwrap_or(0.0).total_cmp(&b.reserve_usd.unwrap_or(0.0)))
             .ok_or_else(|| anyhow!("no pools"))?;
-        let trades = self.coingecko.onchain_pool_trades(&self.network, &deepest.address, &[]).await?;
+        let trades = coingecko.onchain_pool_trades(network, &deepest.address, &[]).await?;
         let net_buy = depth::net_buy_qty(&trades, &address, decimals, now_s() as i64);
-        self.market.insert(*mint, (measurement, net_buy));
         Ok((measurement, net_buy))
     }
 
@@ -506,9 +581,28 @@ impl Seller {
             }
             Action::Slice { qty } => {
                 let (measurement, net_buy) = market.ok_or_else(|| anyhow!("no market data"))?;
-                let jupiter = self.jupiter.as_ref().ok_or_else(|| anyhow!("no swap route is configured"))?;
-                let quote = jupiter.quote(&m.mint, &c.usdc_mint, qty, SLIPPAGE_BPS, key).await?;
-                let min_out = jupiter::quote_min_out(&quote).ok_or_else(|| anyhow!("the quote has no amount"))?;
+                // The least the venue promises for the slice, and what it
+                // takes to build the route once the rules accept that.
+                let (min_out, quoted) = match &self.venue {
+                    Venue::None => bail!("no swap route is configured"),
+                    Venue::Jupiter(jupiter) => {
+                        let quote = jupiter.quote(&m.mint, &c.usdc_mint, qty, SLIPPAGE_BPS, key).await?;
+                        let min_out = jupiter::quote_min_out(&quote).ok_or_else(|| anyhow!("the quote has no amount"))?;
+                        (min_out, Quoted::Jupiter(quote))
+                    }
+                    Venue::Orca => {
+                        let MarketSource::Orca(markets) = &self.market else {
+                            bail!("the Orca venue needs the Orca market source");
+                        };
+                        // Read again, so the quote, the tick arrays and the
+                        // swap all describe the pool as it is now.
+                        let pool = orca::market_of(markets, &m.mint)?.pool;
+                        let state = self.pool_state(&pool).await?;
+                        let fresh = orca::measure(&state, &m.mint, &c.usdc_mint)?;
+                        let min_out = orca::after_slippage(orca::quote(&fresh.pool, qty)?);
+                        (min_out, Quoted::Orca { pool, state })
+                    }
+                };
                 let mut facts = vec![
                     ("slice", tokens(qty)),
                     ("net buying in the last 5 minutes", tokens(net_buy)),
@@ -517,6 +611,10 @@ impl Seller {
                     ("impact limit in bps", rules::MAX_IMPACT_BPS.to_string()),
                     ("quote after slippage", format!("{min_out} USDC atoms")),
                 ];
+                if let Quoted::Orca { pool, .. } = &quoted {
+                    facts.push(("venue", orca::VENUE_NAME.to_string()));
+                    facts.push(("pool", b58(pool)));
+                }
                 if let Err(skip) = rules::check_quote(qty, min_out, m.min_px) {
                     return Ok(Outcome {
                         kind: "wait",
@@ -527,8 +625,19 @@ impl Seller {
                     });
                 }
                 let (vault_t, vault_usdc) = (c.vault(key, &m.mint), c.vault(key, &c.usdc_mint));
-                let swap = jupiter.swap_instruction(&quote, key).await?;
-                let route = jupiter::route(&swap, key, &m.mint, &c.usdc_mint, &vault_t, &vault_usdc)?;
+                let route = match (&self.venue, quoted) {
+                    (Venue::Jupiter(jupiter), Quoted::Jupiter(quote)) => {
+                        let swap = jupiter.swap_instruction(&quote, key).await?;
+                        jupiter::route(&swap, key, &m.mint, &c.usdc_mint, &vault_t, &vault_usdc)?
+                    }
+                    (_, Quoted::Orca { pool, state }) => {
+                        let arrays = orca::live_tick_arrays(&self.l1, &pool, &state, state.sells_a(&m.mint)?).await?;
+                        let threshold = orca::threshold(min_out, qty, m.min_px);
+                        facts.push(("least the swap may pay", format!("{threshold} USDC atoms")));
+                        orca::route(&pool, &state, &m.mint, key, &vault_t, &vault_usdc, &arrays, qty, threshold)?
+                    }
+                    _ => bail!("the quote does not belong to the configured venue"),
+                };
                 if route.program != self.swap_program {
                     bail!("the route goes through a program the config does not allow");
                 }
@@ -556,6 +665,12 @@ impl Seller {
     }
 }
 
+/// A venue's answer for a slice, kept until the rules accept its price.
+enum Quoted {
+    Jupiter(Value),
+    Orca { pool: Pubkey, state: orca::PoolState },
+}
+
 /// The listing is in the private rollup: ephemeral token custody.
 fn private(l: &Listing) -> bool {
     l.custody == custody_kind::EPHEMERAL
@@ -574,6 +689,22 @@ pub async fn open_locks(rpc: &Rpc, chain: &Chain, listing: &Pubkey) -> Result<Ve
 mod tests {
     use super::*;
     use feed_kit::budget::Budget;
+
+    #[test]
+    fn a_single_ledger_must_name_its_venue() {
+        assert_eq!(venue_kind(Some("orca"), false).unwrap(), VenueKind::Orca);
+        assert_eq!(venue_kind(Some("orca"), true).unwrap(), VenueKind::Orca);
+        assert_eq!(venue_kind(Some(" fixture\n"), false).unwrap(), VenueKind::Fixture);
+        assert_eq!(venue_kind(None, true).unwrap(), VenueKind::CoinGecko);
+        // Unset on a single ledger: the seller does not start, and says what to set.
+        let refused = venue_kind(None, false).unwrap_err().to_string();
+        assert!(refused.contains("BROKER_VENUE is not set") && refused.contains("orca") && refused.contains("fixture"));
+        // Nothing is guessed from a value it does not know, CoinGecko included.
+        for unknown in ["jupiter", "coingecko", "Orca", "mock", ""] {
+            assert!(venue_kind(Some(unknown), false).is_err(), "{unknown}");
+            assert!(venue_kind(Some(unknown), true).is_err(), "{unknown}");
+        }
+    }
 
     #[test]
     fn the_polling_plan_fits_the_paid_plan_for_two_tokens_and_no_more() {
