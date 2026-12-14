@@ -225,11 +225,12 @@ Tools: Rust stable; the Agave toolchain (`ci.yml` installs the release pinned in
 
 ```sh
 git clone https://github.com/Ansh-699/longtail-rollup-kit.git rollup-kit
+git -C rollup-kit checkout 653b91a022e0a3da1eba3ff4c58be076f8f50b1f
 git clone https://github.com/Ansh-699/longtail-broker.git broker
 cd broker
 ```
 
-Both are source snapshots. Broker's path dependencies point at `../rollup-kit`, and this tree needs the kit as of 14 Dec 2026 (feed-kit with key files and simulated sends): revision `653b91a`, which CI pins and the hosted agent binary was built against. At 18:29 UTC on 14 Dec 2026 the two public snapshots still held the tree of 13 Dec (Broker's head `6757c26`, the kit's `393ccc8`), which is the earlier simulation and not what is deployed.
+Both are source snapshots, each with a history of its own. Broker's path dependencies point at `../rollup-kit`, and this tree needs the kit as of 14 Dec 2026 (feed-kit with key files and simulated sends): the revision checked out above, which is the one CI pins.
 
 ```sh
 export PATH="$HOME/.local/share/solana/install/active_release/bin:$PATH"
