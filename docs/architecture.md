@@ -17,7 +17,7 @@ House agent (Rust; house key) --> Solana: place_bid, reveal_bid
 Faucet (the house process; faucet key) --> Solana: one starter kit transaction per address
 ```
 
-This is the single-ledger devnet instance: `Config.validator` is all zeros and no MagicBlock call is made. As of 14 Dec 2026 it is built and tested locally and not deployed (README, "Deployed state"). The routes are in `worker/CONTRACT.md` and `agent/API.md`.
+This is the single-ledger devnet instance: `Config.validator` is all zeros and no MagicBlock call is made. It has run on devnet since 14 Dec 2026: the program `7GCzW4qVR6PHfD5h7SeNJN7qcseaVPBnc12ER7FPM55D`, the two agents on a VM and the Worker on `broker.ansht.in` (README, "Deployed state"). The routes are in `worker/CONTRACT.md` and `agent/API.md`.
 
 The program also has a rollup mode with private bids on a MagicBlock private rollup ("Modes and custody" below). Deployable builds refuse it. Wherever this document says "mainnet" it means the base Solana ledger as opposed to the rollup; for the hosted instance that ledger is devnet. In rollup mode the picture differs in three places: the agent sends `delegate_listing` on the base ledger and `post_ref`, `open_auction` and `settle` to the rollup, a Hydra crank or anyone sends `clear`, and the reporter key tops up the program's fee payer.
 
@@ -138,24 +138,24 @@ In rollup mode (the private rollup: only the `per` build takes a validator) ever
 
 ## What has run where
 
-As of 14 Dec 2026. Counts and dates are in the README, "What is verified and what is not".
+As of 14 Dec 2026, after the bring-up of that day. Counts and dates are in the README, "What is verified and what is not", and the transactions in its "The journey on devnet".
 
 | | LiteSVM | local validator | devnet | a deployed service |
 | --- | --- | --- | --- | --- |
-| Program, single ledger | every instruction, refusals, the property test, the mutation runs of 11 Dec | whole mandates with a mock swap venue (client script; agent binary) | the 13 Dec rehearsal: test mints of its own, a mock swap program, prices set by the script | the second instance (devUSDC, Whirlpool): not deployed |
-| `slice_swap` through Orca | the Whirlpool program and a pool captured from devnet on 14 Dec | no | no: only a wallet's own Whirlpool swap was simulated, read-only | no |
+| Program, single ledger | every instruction, refusals, the property test, the mutation runs of 11 Dec | whole mandates with a mock swap venue (client script; agent binary) | the 13 Dec rehearsal on the first instance: test mints of its own, a mock swap program, prices set by the script. The second instance (devUSDC, Whirlpool), deployed 14 Dec: one whole sale, 17 transactions on one mandate | the second instance is the one the hosted agents and the site use |
+| `slice_swap` through Orca | the Whirlpool program and a pool captured from devnet on 14 Dec | no | one slice of 0.201988162 devSAMO in Orca's devSAMO/devUSDC pool, 14 Dec. No second slice, no devTMAC | that slice was sent by the hosted seller agent |
 | Program, rollup mode, SPL custody | delegation against the real delegation program; commits against a mock Magic program | no | no | no |
 | Program, `per` build, private path | listing, delegation, seal, crank, bids, settlement, withdrawal, close, retries and release forms against recorders; the ephemeral token and delegation programs MagicBlock ships for the deposit and delegation | a local private rollup of MagicBlock's validators: the whole sale, with and without the crank, and driven by the agent | no, and not the TEE endpoint | disabled in deployable builds |
-| TypeScript client | byte-for-byte fixtures, SPL and private path; the Orca route against the program test's record | 26 transactions | the Orca client by read-only simulation; the setup script's `--check` | the setup and journey scripts' `--send`: never run |
-| Agent: seller, house, faucet | pure rules and builders; the Orca reader and route on the captured pool | unattended runs with made-up market data (11 and 13 Dec, before the hosted-run changes) | read-only Orca reads (`live_orca.rs`) | not deployed |
+| TypeScript client | byte-for-byte fixtures, SPL and private path; the Orca route against the program test's record | 26 transactions | the Orca client by read-only simulation; the setup script's `--check`; on 14 Dec the setup script's `--send` (nine transactions) and the journey script's `--send` (once) | the journey script read the hosted agents' status, report, decisions and trail through the site. It sent its transactions to the RPC endpoints, not through the site's `/rpc` |
+| Agent: seller, house, faucet | pure rules and builders; the Orca reader and route on the captured pool | unattended runs with made-up market data (11 and 13 Dec, before the hosted-run changes) | read-only Orca reads (`live_orca.rs`) | build `ab4ae4b` as two systemd units since about 14:55 UTC on 14 Dec. The seller worked one mandate from listing to slice, and the house bid, revealed and was refunded. The faucet has sent no kit. One defect seen: the seller logged the slice's proceeds as 0 |
 | Agent integrations | Jupiter and model response checks; the Privy signer against a local HTTP server | | the CoinGecko reader against the real API (12 Dec) | no call to Jupiter, Privy or a model provider has been made |
-| Worker | handler tests with the outside world injected | | | the Worker on `broker.ansht.in` is the earlier one, with the browser simulation; this one is not deployed |
-| Web app | view-model tests; attribution check | | | a static build walked in headless Chrome against canned replies, with signed create, cancel and close; not deployed; no real wallet extension |
+| Worker | handler tests with the outside world injected | | | on `broker.ansht.in` since about 15:00 UTC on 14 Dec (version `4e894756-efea-4e3d-a8a2-8e30417d5103`). `verify.mjs` passed 9 of 9 from outside: its reads, its refusals and its proxied routes. It has not forwarded a signed Broker transaction |
+| Web app | view-model tests; attribution check | | | served by that Worker. Its four pages loaded in headless Chrome with no wallet on 14 Dec (the README's screenshots). A static build was walked against canned replies with signed create, cancel and close. No wallet has signed on the live site, and no real wallet extension has been used anywhere |
 
 ## Open
 
-1. The hosted devnet instance itself: deploy the second program, run `devnet-setup.mjs --send`, start the two services, deploy the Worker and run `real-journey.mjs --send` twice (runbook, "Hosted devnet instance").
-2. A run with a real wallet extension on devnet, a bid form on the site, and a language model behind the form draft and the explanations. None is in this build.
+1. On the hosted devnet instance: the slice's proceeds as the agent logs them (it logged 0 for a swap that paid 0.002023 devUSDC, which hides the report page's price comparison); a mandate created from the site by a person with a real wallet extension, which would also be the first transaction through the site's `/rpc`; a starter kit from the faucet; a second run of `real-journey.mjs --send`; a script that sends `set_config`, so that the pause flag can be used (runbook, "Hosted devnet instance").
+2. A bid form on the site, and a language model behind the form draft and the explanations. Neither is in this build.
 3. A Whirlpool pool on a local validator, so that Chrome can again be tested against a validator with the Rust agents.
 
 The private path, and code the devnet instance does not use:

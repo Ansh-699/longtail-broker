@@ -12,13 +12,15 @@ The Worker runs only for `/rpc` and `/v1/*` (`run_worker_first` in `wrangler.jso
 
 Everything on the hosted site is devnet. The tokens are test tokens; devUSDC is Orca's devnet test dollar, not Circle USDC. `/v1/market` is mainnet data shown for reference and is not used for pricing or execution.
 
+The Worker has served the devnet site since about 15:00 UTC on 14 Dec 2026. The version, the checks that passed and what is still not verified are in the root [README](../../README.md#deployed-state), "Deployed state", and nowhere else.
+
 ## Configuration
 
 Plain values, in `wrangler.json` under `vars`:
 
 | Name | Value |
 | --- | --- |
-| `BROKER_PROGRAM_ID` | The hosted Broker program. **Empty in the repository until the program exists: set it before building.** While empty, `/rpc` refuses every transaction and `getProgramAccounts` |
+| `BROKER_PROGRAM_ID` | The hosted Broker program on Solana devnet, `7GCzW4qVR6PHfD5h7SeNJN7qcseaVPBnc12ER7FPM55D`, in the repository since 14 Dec 2026. For another instance, set its address here before building. With an empty value `prepare.mjs` does not build, and `/rpc` refuses every transaction and `getProgramAccounts` |
 | `BROKER_API_URL` | The seller agent, `https://api.ansht.in/broker` |
 | `BROKER_HOUSE_API_URL` | The house agent and its faucet, `https://api.ansht.in/broker/house` |
 | `SOLANA_RPC_URL` | `https://rpc.magicblock.app/devnet` |
@@ -28,7 +30,7 @@ Secrets, set once with `wrangler secret put <NAME> --config deploy/cloudflare/wr
 
 | Name | Value |
 | --- | --- |
-| `SERVICE_TOKEN` | The same value as the VM's `WORKER_SERVICE_TOKEN`. Without it the faucet answers 503 and the agents' token routes answer 502 |
+| `SERVICE_TOKEN` | The same value as the VM's `WORKER_SERVICE_TOKEN`. Set on the deployed Worker since 14 Dec 2026 (its token routes, such as `/v1/activity`, answer 200). Without it the faucet answers 503 and the agents' token routes answer 502 |
 | `COINGECKO_API_KEY` | For `/v1/market`. Already set on the deployed Worker; without it `/v1/market` answers 503 and nothing else changes |
 
 Bindings: KV `WATCH` (the heartbeat rows, key `agent-heartbeat-v1`), and three per-IP rate limits, `RPC_LIMIT` (300 a minute), `API_LIMIT` (120) and `FAUCET_LIMIT` (2). Rate-limit namespaces `2101` to `2103` belong to this Worker: another Worker on the account that reuses an id shares its counter. The limits are approximate and per Cloudflare location; the strict faucet caps (one kit per address, per hour, per day) are in the house agent.

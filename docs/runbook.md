@@ -1,6 +1,8 @@
 # Broker: runbook
 
-How to bring Broker up, keep it running and recover it. As of 14 Dec 2026 the hosted devnet instance below has not been brought up: no step of it has run with `--send`, on the VM or as a workflow. What has run is said under each step. The setup script and the journey script print a plan until given `--send`. The seller service can send transactions as soon as it starts.
+How to bring Broker up, keep it running and recover it. The hosted devnet instance below was brought up on 14 Dec 2026, between 14:38 and 15:21 UTC. What each step did that day is said under it, and the README's "Deployed state" has the addresses. The setup script and the journey script print a plan until given `--send`. The seller service can send transactions as soon as it starts.
+
+To stop the hosted instance: `sudo systemctl disable --now longtail-broker-seller longtail-broker-buyer` on the VM. There is no other stop switch. The program has a pause flag, and no script sends the `set_config` that sets it.
 
 **Use disposable test tokens only.** Private listing custody can freeze on the current ephemeral token program. The README ("The private rollup path") describes the affected states and the limits of recovery.
 
@@ -70,9 +72,9 @@ The hosted devnet instance is the next section, step by step. For a local run in
 
 ## Hosted devnet instance (Orca Whirlpools)
 
-The hosted instance is a second program on Solana devnet whose quote token is devUSDC (`BRjpCHtyQLNCo8gqRUr8jtdAj5AjPYQaoqbvcZiHok1k`, Orca's devnet test dollar, not Circle USDC) and whose swap program is Orca's Whirlpool program. Single ledger, commit and reveal. The five steps below are in order. As of 14 Dec 2026 none of them has been run with `--send`, on the VM or as a workflow: what was run is said under each.
+The hosted instance is a second program on Solana devnet whose quote token is devUSDC (`BRjpCHtyQLNCo8gqRUr8jtdAj5AjPYQaoqbvcZiHok1k`, Orca's devnet test dollar, not Circle USDC) and whose swap program is Orca's Whirlpool program. Single ledger, commit and reveal. The five steps below are in order. All five ran on 14 Dec 2026: what happened is said under each.
 
-### 1. The program, built in CI for its address
+### 1. The program, built for its address
 
 ```sh
 gh workflow run program.yml -f program_id=<address>
@@ -80,11 +82,18 @@ gh run download <run id> -n broker-program -D <directory>
 (cd <directory> && sha256sum -c broker.so.sha256 && cat BUILD)
 ```
 
-`.github/workflows/program.yml` builds `broker.so` for that address with the pinned Agave toolchain, as `ci.yml`'s `program` job does, and uploads it with its SHA-256 and `BUILD` (commit, address, byte size, toolchain). It deploys nothing and holds no key: deploying is done by hand with the program's keypair.
+`.github/workflows/program.yml` builds `broker.so` for that address and uploads it with its SHA-256 and `BUILD` (commit, address, byte size, toolchain). It installs the Agave release named by `DEPLOY_AGAVE_VERSION` in `toolchain/runtime.env` (4.4.1: cargo-build-sbf 4.5.0, platform-tools v1.57), not the release `ci.yml` tests with, and it fails unless the ELF is SBPF v3 (`e_machine` 247, `e_flags` 3). It deploys nothing and holds no key: deploying is done by hand with the program's keypair.
 
 Before the upload it runs the unit tests and the LiteSVM suites of a single-ledger build against that binary at that address (`runtime_auction`, `runtime_mandate`, `runtime_orca`, `runtime_property`, `runtime_slice`), then `scripts/check-custody.sh`, which takes the address from the job's `BROKER_PROGRAM_ID` and checks that the default build, the `per` build and the `per` build with the local test opt-in each treat private custody as they must at that address. Two suites are left out because a build for a real address fails them by design, with `NeedsPrivateBuild` (0x701B): `runtime_rollup` (it initialises in rollup mode) and `abi_fixtures` (it also compares a file written for the placeholder address). The uploaded binary's own refusal of a validator is checked by `runtime_mandate`.
 
-Run locally with the machine's toolchain (cargo-build-sbf 4.5.0, not the pinned one) and the address `11111111111111111111111111111112`: those five suites and the unit tests pass (98 tests), `abi_fixtures` (2) and `runtime_rollup` (17) fail as described. `check-custody.sh` passes at its default address and at one given in `BROKER_PROGRAM_ID` (three builds, 19 tests each, 14 Dec 2026). The workflow itself has not run.
+Run locally with the machine's toolchain (cargo-build-sbf 4.5.0, not the pinned one) and the address `11111111111111111111111111111112`: those five suites and the unit tests pass (98 tests), `abi_fixtures` (2) and `runtime_rollup` (17) fail as described. `check-custody.sh` passes at its default address and at one given in `BROKER_PROGRAM_ID` (three builds, 19 tests each, 14 Dec 2026).
+
+What happened on 14 Dec 2026:
+
+* The workflow first ran at commit `92cb03f` (run 49275849607, 11:28 UTC) with the pinned toolchain, cargo-build-sbf 4.1.0 and platform-tools v1.54. It passed and uploaded a binary of 115,312 bytes.
+* Devnet refused that binary at deployment: "sbpf_version required by the executable which are not enabled". Its ELF has `e_machine` 263 and `e_flags` 0. The upload buffer was closed and its 297,373,875 lamports came back to the deployer ([transaction](https://explorer.solana.com/tx/34VojJuJstG7T1aFoMeS9GbvYEaxcxfPG9krBBipmGX9iHZLmEwd7zVbMW8nprk8c7YvcCNwt7y1dEYUyo1JkVDQ?cluster=devnet), 14:39:20 UTC).
+* The program that is on devnet was built on the deployer's machine with cargo-build-sbf 4.5.0 and platform-tools v1.57: 104,320 bytes, SHA-256 `96441753fa0e916e299f6711f3210b583ccc2a2da4c50c6e03d6d36f845f9d0a`. It was deployed at 14:38:53 UTC ([transaction](https://explorer.solana.com/tx/4dsq3sB3GdxN4teLdFdxXpvaiYhQcZeoL3EBqVnJqTfv23LYdu28Ey6D9u11FWWsWuu5Xo7H7zM1g1xyoxXqrxrG?cluster=devnet)). Its upgrade authority is `A5sV4PkkVM4gm3rejACvKFgxEMmj8ouGsffSKT5qYVc8`.
+* The workflow was then moved to that toolchain (commit `1d6a99e`). Run 49318140757 passed at 15:14 UTC, and its `broker.so` is byte for byte the deployed program (`cmp` against the deployed bytes at about 15:40 UTC). So the next deployment can take the workflow's artifact.
 
 ### 2. Setup on devnet: `scripts/devnet-setup.mjs`
 
@@ -110,7 +119,7 @@ node scripts/devnet-setup.mjs --program <id> --keypair <upgrade authority key fi
 * `--fund` from the program's upgrade authority is refused unless `--from-admin` is given: the journey's funder is a key of its own, and the admin funds it once.
 * The amounts above are the plan's, with two changes. The first purchase is 0.55 SOL, not 0.5: by the pool's estimate on 14 Dec 2026, 0.5 SOL buys about 11.20 devUSDC, which after the 4 spent on devSAMO and the 7.2 handed out leaves 0.004, less than the purchase's own 1% bound; 0.55 SOL buys about 12.32. And the house is given devUSDC and no token: in this pass it only bids, and what its wallet holds counts against `HOUSE_INVENTORY_CAP`. The 4 devUSDC buy about 398 devSAMO, of which 158 are handed out.
 
-Run so far: the plan, and `--check` against devnet on 14 Dec 2026 with the old program's address (the config mismatch is reported; with that one check bypassed in a scratch copy, both markets answer "route accepted" and the buy and fund transactions are built and shown). `--send` has not been run.
+Run on 14 Dec 2026 with `--send`, in the four invocations above, from 14:40 to 14:47 UTC, against `7GCzW4qVR6PHfD5h7SeNJN7qcseaVPBnc12ER7FPM55D`: `init_config` and `init_ref`, 0.55 SOL for 12.323223 devUSDC, 4 devUSDC for 397.681471829 devSAMO, and the five fundings with the amounts shown. Nine transactions, none repeated. `docs/cost.md`, "Funding the devnet instance", links each one and says what it cost. Before that day the script had run only as a plan and with `--check` against the old program's address.
 
 ### 3. Hosted services on the VM
 
@@ -132,7 +141,7 @@ sudo bash <directory>/install.sh <directory>
 | Public paths | `Caddyfile.broker` inside the existing `api.ansht.in` block: `/broker/house/*` to 8804, `/broker/*` to 8803 |
 
 * **Keys per unit.** The key files are root's. systemd hands each unit its own two with `LoadCredential=` (the seller: agent and reporter; the buyer: house and faucet). Neither service can read the other's keys, and no key or key path is in the env file.
-* **Credentials are copied before the start.** The agent refuses a key file that group or others can read (`Keypair::from_file`: `mode & 0o077`). On the VM systemd hands a credential over as mode 0440 owned by root, with an ACL entry for the service user. That was probed there on 14 Dec 2026 (systemd 255) with `sudo systemd-run --wait --pipe --quiet -p User=longtail -p LoadCredential=probe:/etc/hostname sh -c 'stat -c "%a %U" "$CREDENTIALS_DIRECTORY/probe"'`, which printed `440 root`. So each unit copies its two credentials into its private `/tmp` with mode 0600 (`ExecStartPre=/usr/bin/install -m 0600 ...`, `PrivateTmp=true`) and points `<ROLE>_KEYPAIR_FILE` at the copies. The better fix is for feed-kit to accept a file under `$CREDENTIALS_DIRECTORY`; the copy goes when it does. The services themselves have not been started on the VM.
+* **Credentials are copied before the start.** The agent refuses a key file that group or others can read (`Keypair::from_file`: `mode & 0o077`). On the VM systemd hands a credential over as mode 0440 owned by root, with an ACL entry for the service user. That was probed there on 14 Dec 2026 (systemd 255) with `sudo systemd-run --wait --pipe --quiet -p User=longtail -p LoadCredential=probe:/etc/hostname sh -c 'stat -c "%a %U" "$CREDENTIALS_DIRECTORY/probe"'`, which printed `440 root`. So each unit copies its two credentials into its private `/tmp` with mode 0600 (`ExecStartPre=/usr/bin/install -m 0600 ...`, `PrivateTmp=true`) and points `<ROLE>_KEYPAIR_FILE` at the copies. The better fix is for feed-kit to accept a file under `$CREDENTIALS_DIRECTORY`; the copy goes when it does. Both units were started this way on the VM at about 14:55 UTC on 14 Dec 2026, from build `ab4ae4b`. Each `/status` names the two addresses of its own key files (agent and reporter on the seller, house and faucet on the buyer), and the seller and the house signed the journey's transactions with those keys.
 * **Both databases must survive restarts.** The buyer's holds the openings of the house's sealed bids: a bid whose opening is lost cannot be revealed and cannot win.
 * **Minimum mandate size.** `SELLER_MIN_MANDATE_USDC_ATOMS` is 30000 in `broker.env.example`. At the service's default (50000) a starter kit's 5 devSAMO, about 50,200 atoms at the pool's price on 14 Dec 2026, is refused as soon as its floor is more than 0.4% under that price, and so is the journey's mandate (47,680 atoms).
 * **Health.** `curl -fsS http://127.0.0.1:8803/status` and `:8804/status` on the VM; `https://api.ansht.in/broker/healthz` and `/broker/house/healthz` answer `ok` through Caddy. `agent/API.md` has every route and field.
@@ -144,7 +153,7 @@ Checked here: `bash -n install.sh`, its refusals without root (a wrong checksum,
 
 [`deploy/cloudflare/README.md`](../deploy/cloudflare/README.md) has the commands: set `BROKER_PROGRAM_ID` in `wrangler.json`, set the two secrets, run `prepare.mjs` with the agent's and the house's addresses (it builds the site for devnet and refuses a build that still carries the simulator's strings), `wrangler deploy`, then `node deploy/cloudflare/verify.mjs https://broker.ansht.in`. `SERVICE_TOKEN` must equal the VM's `WORKER_SERVICE_TOKEN`. After that, `bash scripts/smoke-web.sh https://broker.ansht.in` checks that each of the four pages answers 200 with both CoinGecko attribution links.
 
-Run so far: the Worker's unit tests and the site's local build and browser walk (README, "What is verified"). On 14 Dec 2026 `broker.ansht.in` still served the earlier browser simulation, and `api.ansht.in/broker/healthz` answered 404.
+Run on 14 Dec 2026: the Worker was deployed at about 15:00 UTC as version `4e894756-efea-4e3d-a8a2-8e30417d5103`, with `BROKER_PROGRAM_ID` set to the second program and `SERVICE_TOKEN` set to the VM's value. `verify.mjs` passed 9 of 9 at about 15:05 UTC and `smoke-web.sh` 5 of 5, again at 15:37 UTC. `https://api.ansht.in/broker/healthz` and `/broker/house/healthz` answered `ok` at 15:23 UTC. To go back to the earlier browser simulation: `wrangler rollback 49a48dcd-d7f8-41fd-bc04-92575aa81d41 --name longtail-broker`. That rollback has not been tried.
 
 ### 5. The real journey: `scripts/real-journey.mjs`
 
@@ -154,13 +163,18 @@ node scripts/real-journey.mjs --site https://broker.ansht.in --program <id> --ag
 
 Without `--send` it prints the plan (every step, address and endpoint) and reads nothing. With `--send` it refuses to start unless `--site`, `--program`, `--agent`, `--house` and `--funder` are all on the command line; it never prints the key file's path. Step 0 is read only and checks everything the run needs (the config, both services' `/status`, the agent's minimum mandate size, the funder's balances, and that the funder is not the agent, the reporter, the house, the admin or the upgrade authority): a failure there ends the run before a wallet is made.
 
-It makes four wallets in memory (seller, bidders A and B, market buyer), has the funder send each 0.012 SOL and its tokens, and signs only as those five keys. The seller creates a mandate of 5 devSAMO naming the hosted agent; the script waits for the agent to list and open, has A and B bid sealed and reveal, waits for the house agent's bid and reveal, and for the agent to clear, settle, refund, withdraw and close the book. The market buyer then buys about 2 devSAMO from the pool, the script waits for at least one slice, and the seller closes. Every step is checked on chain, and the report, the decisions and the trail from the site are checked against `getTransaction`. The last step returns every token and lamport to the funder, also when an earlier step failed (a mandate still open is cancelled and closed first). About 13 minutes; the funder needs about 0.06 SOL, 5 devSAMO and 0.1 devUSDC free and gets all of it back but the fees and the rent the mandate account keeps.
+It makes four wallets in memory (seller, bidders A and B, market buyer), has the funder send each 0.012 SOL and its tokens, and signs only as those five keys. The seller creates a mandate of 5 devSAMO naming the hosted agent; the script waits for the agent to list and open, has A and B bid sealed and reveal, waits for the house agent's bid and reveal, and for the agent to clear, settle, refund, withdraw and close the book. The market buyer then buys about 2 devSAMO from the pool, the script waits for at least one slice, and the seller closes. Every step is checked on chain, and the report, the decisions and the trail from the site are checked against `getTransaction`. The last step returns every token and lamport to the funder, also when an earlier step failed (a mandate still open is cancelled and closed first). The run of 14 Dec 2026 took 12 minutes. The funder needs about 0.06 SOL, 5 devSAMO and 0.1 devUSDC free (that run's own check asked for 0.052772375 SOL, 5 devSAMO and 0.098714 devUSDC) and gets all of it back but the fees and the rent the mandate account keeps.
 
 The evidence file is rewritten after every step: the addresses, every signature with its explorer link, each check as pass, fail or skipped, what the parse route answered, and the SOL the funder spent. Exit code 1 when a check fails.
 
 What it shows and what it does not: the market buyer is a wallet of the script, and its purchase is a real trade on the pool, made so that the pool has net buying to slice into. The run shows the slice path executing on a real pool. It does not show the agent answering to a market.
 
-Run so far: the plan, and `clients/broker/test/journey.test.mjs` (the command line, the plan's text, the amounts from the captured pool, and the checks it applies to a slice and to a trail). Its chain readers were pointed at devnet read-only on 14 Dec 2026 (the clock, the pool, and the transactions of the 13 Dec rehearsal's mandate). `--send` has not been run.
+Run once with `--send`, on 14 Dec 2026 from 15:09:14 to 15:21:12 UTC, with `--l1 https://rpc.magicblock.app/devnet --fallback https://api.devnet.solana.com`: exit 0, 61 checks, none failed. The README's "The journey on devnet" has every transaction and what the run found, including two things to look at:
+
+* The agent's first attempt to open the auction failed and its retry 15 seconds later worked. The decision log does not keep the cause.
+* The agent logged the slice's proceeds as 0 although the swap paid 0.002023 devUSDC. It reads the mandate's devUSDC vault right after sending the swap, and that read returned the old balance. Because of it the report page hides the price comparison for that mandate. The journey's checks do not compare a fill's proceeds with the chain, so the run passed.
+
+The script reaches the chain through `--l1` and `--fallback`, not through the site: the site's `/rpc` took no part in the run. A second run has not been made. Before that day the script had run only as a plan, in `clients/broker/test/journey.test.mjs` (the command line, the plan's text, the amounts from the captured pool, and the checks it applies to a slice and to a trail), and with its chain readers pointed at devnet read-only.
 
 ## Watch
 
@@ -199,7 +213,8 @@ In this table "mainnet" means the base Solana ledger as opposed to the rollup. R
 | `withdraw_listing` refuses a private listing that is back on mainnet, or `close_book` on mainnet a book that is | one of the listing's two eatas, or the escrow's, has not landed yet (each undelegation is its own commit) | send it again a second later |
 | An auction sold nothing | no bid at or above the reserve | nothing: the agent relists, up to three auctions per mandate, then slices |
 | The reference cannot be posted ("the pools disagree too much") | rollup mode with the CoinGecko reader: the pools' prices differ by more than 5% | wait; the agent tries again. No auction opens on a reference it cannot post |
-| Something is wrong with the program or a venue | | the admin pauses (`set_config` with `pause = 1`): no new mandates, listings, bids or slices; cancels, clearing, settlement, refunds and payouts go on |
+| Something is wrong with the program or a venue | | stop the two units (`sudo systemctl disable --now longtail-broker-seller longtail-broker-buyer`): nothing new is listed, bid on or sliced by the hosted agents. The program also has a pause flag (`set_config` with `pause = 1`: no new mandates, listings, bids or slices; cancels, clearing, settlement, refunds and payouts go on), but no script sends it. The admin would have to build that instruction with the client (`setConfig` in `clients/broker`). It has not been sent to the hosted instance |
+| The report page says "The agent's figures and the mandate account do not agree yet" and stays that way | the agent logged a slice's proceeds as less than the swap paid (seen on 14 Dec 2026: it read the vault before the RPC showed the swap) | nothing in this build repairs the logged row. The totals on the page are the mandate account's and are right. The fix belongs in the agent: read the proceeds from the confirmed transaction |
 | An owner wants out | | `cancel_mandate`, then `close_mandate` once the block is back; always available, also when paused |
 
 ## Local runs
