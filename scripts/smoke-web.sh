@@ -1,19 +1,27 @@
 #!/usr/bin/env bash
-# Fetches every route of the built app with curl and checks the status and
-# CoinGecko's two attribution links in the served HTML. Run the app against
-# the fixture server first (README, "Verification"):
+# Checks the four pages of the static site: each answers 200 and carries
+# CoinGecko's two attribution links in its HTML, and an unknown page is 404.
 #
-#   bash scripts/smoke-web.sh [http://127.0.0.1:3100]
+#   bash scripts/smoke-web.sh                          # the export on disk, web/out
+#   bash scripts/smoke-web.sh https://broker.ansht.in  # a served site, with curl
+#
+# On disk a page is found the way Cloudflare's assets find it: /new is
+# new.html. Build the export first (web/README.md).
 set -uo pipefail
-base=${1:-http://127.0.0.1:3100}
-mandate=9tx4seFJySyuKkR9TyJJYdrvejBnJWVDSwBSKFCxXFxk   # the fixture's mandate
-mint=8qbHbw2BbbTHBW1sbeqakYXVKRQM8Ne7pLK7m6CVfeR      # the fixture's token
+cd "$(dirname "$0")/.."
+base=${1:-web/out}
 page=$(mktemp)
 trap 'rm -f "$page"' EXIT
 failed=0
-for want in "200 /" "200 /new" "200 /new?mint=$mint" "200 /m/$mandate" "200 /m/$mandate/report" "200 /m/not-an-address" "404 /no-such-page"; do
+for want in "200 /" "200 /new" "200 /m" "200 /m/report" "404 /no-such-page"; do
   status=${want%% *} path=${want#* }
-  code=$(curl -s -o "$page" -w '%{http_code}' "$base$path")
+  if [[ $base == http* ]]; then
+    code=$(curl -s -o "$page" -w '%{http_code}' "$base$path")
+  else
+    file=$base$path.html
+    [ "$path" = / ] && file=$base/index.html
+    if [ -f "$file" ]; then cp "$file" "$page"; code=200; else : > "$page"; code=404; fi
+  fi
   links=0
   grep -q 'href="https://www.coingecko.com/en/api"' "$page" && links=$((links + 1))
   grep -q 'href="https://www.geckoterminal.com"' "$page" && links=$((links + 1))

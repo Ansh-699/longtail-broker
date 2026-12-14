@@ -83,6 +83,61 @@ jobs:
           cargo clippy --all-targets -- -D warnings
           cargo test
 
+  # The binary the VM runs as both services (deploy/vm). ubuntu-24.04 has the
+  # VM's glibc (2.39) and its architecture (x86_64); TLS is rustls and SQLite
+  # is built in, so the binary needs neither OpenSSL nor libsqlite3 there:
+  # the staging step fails if it would. BROKER_BUILD_SHA is what the agent
+  # reports as its build in /status. The artifact is the binary, its checksum
+  # and the files of deploy/vm, flat (docs/runbook.md, "Hosted services on
+  # the VM"). Nothing is compiled on the VM.
+  broker-agent-release:
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_INCREMENTAL: "0"
+      BROKER_BUILD_SHA: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: broker
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/rollup-kit
+          ssh-key: ${{ secrets.ROLLUP_KIT_SSH_KEY }}
+          persist-credentials: false
+          ref: 653b91a022e0a3da1eba3ff4c58be076f8f50b1f
+          path: rollup-kit
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+
+      - name: Build the release binary
+        working-directory: broker/agent
+        run: cargo build --release --locked
+
+      # Without --role the binary names its usage and exits 1.
+      - name: Stage the binary, its checksum and the deploy files
+        working-directory: broker
+        run: |
+          binary=agent/target/release/broker-agent
+          usage="$("$binary" 2>&1 || true)"
+          grep -q 'broker-agent --role' <<<"$usage"
+          if ldd "$binary" | grep -E 'libsqlite3|libssl|libcrypto'; then
+            echo "broker-agent links a library the VM does not have" >&2
+            exit 1
+          fi
+          bash -n deploy/vm/install.sh
+          out="$RUNNER_TEMP/broker-agent-linux-x86_64"
+          mkdir -p "$out"
+          cp "$binary" "$out/"
+          cp deploy/vm/longtail-broker-seller.service deploy/vm/longtail-broker-buyer.service deploy/vm/broker.env.example deploy/vm/Caddyfile.broker deploy/vm/install.sh "$out/"
+          printf 'commit %s\n' "$GITHUB_SHA" > "$out/BUILD"
+          (cd "$out" && sha256sum broker-agent > broker-agent.sha256 && sha256sum -c broker-agent.sha256)
+          ls -l "$out"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: broker-agent-linux-x86_64
+          path: ${{ runner.temp }}/broker-agent-linux-x86_64
+          if-no-files-found: error
+
   typescript:
     runs-on: ubuntu-24.04
     steps:
@@ -104,33 +159,36 @@ jobs:
           node-version: 24
       - run: pnpm install --frozen-lockfile
         working-directory: rollup-kit
-      - name: Client, Worker and web view-model
+      # Both installs first: the root test run includes web/features, whose
+      # sources import packages only web/ installs.
+      - name: Install
         working-directory: broker
         run: |
           pnpm install --frozen-lockfile
+          (cd web && pnpm install --frozen-lockfile)
+      # `pnpm test` at the root runs clients/, worker/ and web/features.
+      - name: Client, Worker and web unit tests; type checks
+        working-directory: broker
+        run: |
           pnpm typecheck
           pnpm test
-      - name: Web app type check
-        working-directory: broker/web
-        run: |
-          pnpm install --frozen-lockfile
-          pnpm typecheck
-      - name: Web app build, served against the fixture server, every route fetched
+          (cd web && pnpm typecheck)
+      # The addresses are those of clients/broker/fixtures/broker.json, which
+      # scripts/browser.mjs answers for with canned replies: placeholders
+      # nobody holds a key for. The export talks only to its own origin, so
+      # the script's one local server is all it needs. No Worker dry run
+      # here: wrangler is not a dependency of this repository.
+      - name: Static export for the local fixture; attribution on every page; headless Chrome walk
         working-directory: broker
         env:
           NEXT_TELEMETRY_DISABLED: "1"
           NEXT_PUBLIC_BROKER_PROGRAM_ID: 7dJANDkWDDN93tYiC5N7sfbWZEUWD1kGgky7vPfhjDaw
-          NEXT_PUBLIC_WORKER_URL: http://127.0.0.1:8788
-          NEXT_PUBLIC_L1_RPC_URL: http://127.0.0.1:8788/rpc
           NEXT_PUBLIC_USDC_MINT: CktRuQ2mttgRGkXJtyksdKHjUdc2C4TgDzyB98oEzy8
           NEXT_PUBLIC_AGENT_ADDRESS: 8SFqwqnq4whPhs8icwHA2hQg3hUoN1qrCLK1SBx3WKwe
-          NEXT_PUBLIC_CLUSTER: localnet
-          NEXT_PUBLIC_SAMPLE_MANDATE: 9tx4seFJySyuKkR9TyJJYdrvejBnJWVDSwBSKFCxXFxk
+          NEXT_PUBLIC_HOUSE_ADDRESS: 6TcyBfPdBt1kjsvDZLzmBFnuMaLWiTaAt4RjUr9VA5YD
+          NEXT_PUBLIC_PRIVY_APP_ID: ""
         run: |
           (cd web && pnpm build --webpack)
-          node scripts/fixture-server.mjs --port 8788 &
-          (cd web && ./node_modules/.bin/next start -p 3100 -H 127.0.0.1 &)
-          for i in $(seq 60); do curl -s -o /dev/null http://127.0.0.1:3100/ && break; sleep 1; done
           bash scripts/smoke-web.sh
           node scripts/browser.mjs
-          ! grep -rlE "COINGECKO_API_KEY|PRIVY_APP_SECRET|PRIVY_AUTHORIZATION_KEY|ANTHROPIC_API_KEY|JUPITER_API_KEY|CLOUDFLARE_AI_TOKEN|SERVICE_TOKEN|KEYPAIR_JSON|pro-api.coingecko.com" web/.next/static
+          ! grep -rlE "COINGECKO_API_KEY|PRIVY_APP_SECRET|PRIVY_AUTHORIZATION_KEY|ANTHROPIC_API_KEY|JUPITER_API_KEY|CLOUDFLARE_AI_TOKEN|SERVICE_TOKEN|KEYPAIR_JSON|pro-api.coingecko.com" web/out

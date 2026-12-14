@@ -18,10 +18,9 @@ name: broker program build
 # in rollup mode, and abi_fixtures, which also compares a file written for
 # the placeholder address. ci.yml runs both on the placeholder build.
 #
-# scripts/check-custody.sh fixes its own non-placeholder address, so it
-# checks the custody policy of the three build configurations at that
-# address. For the address given here the same refusal is checked on the
-# uploaded binary by runtime_mandate
+# scripts/check-custody.sh builds the three configurations for the address
+# given here (it reads BROKER_PROGRAM_ID) and checks the custody policy of
+# each. The same refusal is checked on the uploaded binary by runtime_mandate
 # (a_deployable_build_needs_the_private_build_for_a_rollup).
 
 on:

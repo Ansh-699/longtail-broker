@@ -12,9 +12,11 @@ use serde::Serialize;
 use crate::log::Decision;
 
 /// Stated on the report page, next to the estimate.
-pub const ESTIMATE_NOTE: &str = "The dump estimate assumes constant-product pools. Concentrated \
-liquidity pays more near the current price, so the estimate understates what dumping would have \
-returned and the difference shown is flattering to that extent.";
+pub const ESTIMATE_NOTE: &str = "The dump estimate treats the pool's liquidity at the current \
+price as if it continued across the whole price range. A sale large enough to cross a tick where \
+liquidity changes would have returned less than the estimate where liquidity thins out (3.1% less \
+on the devSAMO pool as captured on 14 Dec 2026) and more where it thickens, so the difference shown \
+is off by that much. Slices are not priced from this estimate: each is quoted by walking the pool's ticks.";
 
 /// The mandate's totals, from its account.
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -178,7 +180,9 @@ mod tests {
             }
         );
         assert_eq!(r.fills[2].qty, 20 * TOKEN, "amounts written as strings count too");
-        assert!(r.note.contains("understates"));
+        // The note says which way the estimate errs and that slices do not use it.
+        assert!(r.note.contains("returned less than the estimate where liquidity thins out"));
+        assert!(r.note.contains("quoted by walking the pool's ticks"));
         // The price line travels as pairs.
         let mut with_line = r.clone();
         with_line.line = vec![(1_000, 10_038), (1_060, 10_040)];

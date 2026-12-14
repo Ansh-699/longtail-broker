@@ -1,14 +1,25 @@
 # Broker: architecture
 
 ```
-Browser (Next.js, Privy embedded wallet) --> mainnet: create / cancel / close mandate
-Rust agent --Privy wallet (Broker and compute budget)--> mainnet: list_block, delegate_listing, slice_swap
-           --> rollup: post_ref, open_auction, settle     SQLite decision log     language model (words only)
-           --> mainnet: top-up of the program's fee payer (rollup mode)       GET /status
-Buyer agents and the house (local keys) --> rollup: place_bid, reveal_bid, claim_refund
-Hydra crank (private rollup, optional) or anyone --> clear
-Worker --> CoinGecko onchain endpoints (holds the key); parse, decisions and report proxied to the agent
+Browser (static Next.js site, a Wallet Standard wallet on devnet)
+   --> its own origin only: POST /rpc and /v1/* on the Worker
+Worker (Cloudflare; holds no key that can sign)
+   /rpc        --> Solana devnet RPC: a short list of reads, and transactions only when they call Broker
+   /v1/*       --> the two agents on the VM: status, markets, activity, decisions, report, trail, faucet
+   /v1/market  --> CoinGecko's onchain API (holds the key): mainnet JUP and PRCL depth, a reference panel only
+   cron        --> both agents' /status every five minutes (the heartbeat)
+Owner's wallet --> Solana: create_mandate, cancel_mandate, close_mandate
+Seller agent (Rust; agent key, reporter key)
+   --> Solana: list_block, post_ref, open_auction, clear, settle, claim_refund, withdraw_listing, close_book
+   --> Solana: slice_swap --the mandate account signs--> Orca's Whirlpool program
+   reads the Whirlpool pools on chain     SQLite decision log     GET /status
+House agent (Rust; house key) --> Solana: place_bid, reveal_bid
+Faucet (the house process; faucet key) --> Solana: one starter kit transaction per address
 ```
+
+This is the single-ledger devnet instance: `Config.validator` is all zeros and no MagicBlock call is made. As of 14 Dec 2026 it is built and tested locally and not deployed (README, "Deployed state"). The routes are in `worker/CONTRACT.md` and `agent/API.md`.
+
+The program also has a rollup mode with private bids on a MagicBlock private rollup ("Modes and custody" below). Deployable builds refuse it. Wherever this document says "mainnet" it means the base Solana ledger as opposed to the rollup; for the hosted instance that ledger is devnet. In rollup mode the picture differs in three places: the agent sends `delegate_listing` on the base ledger and `post_ref`, `open_auction` and `settle` to the rollup, a Hydra crank or anyone sends `clear`, and the reporter key tops up the program's fee payer.
 
 ## Accounts
 
@@ -68,7 +79,7 @@ Invariant, tested after every step of the property test: `vault + block out + so
 
 **Build policy.** The placeholder accepts both modes for LiteSVM. A real program ID requires both the `per` feature and a build-time `BROKER_LOCAL_CUSTODY_TESTS=1` for rollup custody. The same check protects initialization, new mandates, listings, delegation and bids after an upgrade. It leaves the existing recovery paths available. A guarded `per` binary can process old private settlements and refunds where the underlying accounts remain accessible. See the [operator guide](runbook.md#private-custody-restrictions).
 
-With `Config.validator` all zeros, one ledger runs every instruction and the reference board persists as an ordinary account. The seller requests synthetic prices from `/v1/fixtures` in this mode. The live Worker does not serve that path. On the rollup, the seller verifies its own and the reporter's RPC identities against the validator before using `/v1/cg`.
+With `Config.validator` all zeros, one ledger runs every instruction and the reference board persists as an ordinary account. The seller needs `BROKER_VENUE` in this mode. `orca` (the hosted instance) reads Orca's Whirlpool pools on chain and slices through the Whirlpool program. `fixture` (the local scripts) reads synthetic prices from a test server's `/v1/fixtures`, which the deployed Worker does not serve. On a rollup, with no venue named, the seller verifies its own and the reporter's RPC identities against the validator and then reads CoinGecko through `WORKER_URL/v1/cg`, a proxy the Worker no longer has: that reader is kept for the private path and reaches nothing in this build.
 
 **Rollup mode** delegates the payer, each listing and its book; the reference board is an ephemeral account; `settle` and `close_book` schedule commits. A delegated payer holding only its rent cannot commit, so it is topped up from mainnet before the first commit (`scripts/init.mjs`) and whenever it runs low (the agent's top-up job).
 
@@ -103,34 +114,51 @@ Bids likewise: `bid_mode::DIRECT` for a sealed book, `bid_mode::COMMIT_REVEAL` f
 | Reporter | post reference values inside the caps; top up the fee payer | touch funds. A wrong reference can only set the reserve too low (never below `min_px`) or too high (the block goes unsold and slices follow) |
 | Bidder | bid, reveal, claim its refund; work out the reserve from the public reference board | learn the reserve from a refusal (a bid below it is accepted and simply loses), take another's refund, bid before the book is sealed in the private rollup |
 | Anyone | clear at the deadline, settle, withdraw, refund others, close an empty book | redirect any payment: destinations are derived from the accounts, not passed in |
-| Language model | suggest a form, an auction length and wording | set any number without a rule checking it, or sign anything |
+| Language model (not configured in this build: the rules write every sentence) | when a key is set, suggest a form, an auction length and wording | set any number without a rule checking it, or sign anything |
+| Worker | forward listed RPC reads and transactions that call Broker; proxy the agents' answers; hold the CoinGecko key and the service token | sign anything; change a proxied answer; forward a transaction that does not call Broker |
+| House agent | bid on the hosted seller's listings at the pool's price for the whole block plus 0.5%, reveal, hold what it wins up to its inventory cap | win below the reserve; see other bids before the deadline (they are hashes) |
+| Faucet | send one starter kit of test tokens per address, within its hourly and daily caps | touch a mandate, a listing or a bid |
 | Admin | pause new exposure, change reporter, swap program, bid mode | stop cancels, clearing, settlement, refunds or payouts; change the validator or the USDC mint |
 
 ## The agent
 
-`seller::decide` is a pure function from what the chain says to one next step; `runner.rs` executes it. `rules.rs` holds every number the agent chooses: slices, presets, and at most three auctions per mandate (an auction that sold nothing is run again while one fits before the expiry). `llm.rs` selects Claude or Workers AI. A model can fill in a draft, suggest an allowed auction length and explain a decision. The seller checks the suggested length against the expiry, validates numeric claims in explanations and uses a rule-based fallback on failure. `log.rs` is the decision log. `privy.rs` restricts transaction instructions to Broker and the compute budget program. It verifies the returned message and Ed25519 signature against the configured wallet. A separate message-signing path accepts only a Query Filtering Service challenge for this wallet within 60 seconds of the current time. When configured, a P-256 authorization key signs the request with an expiry of 60 seconds. `api.rs` serves the Worker (token required) and `GET /status` (the mode and, in rollup mode, the fee payer's rollup balance against its floor).
+`seller::decide` is a pure function from what the chain says to one next step; `runner.rs` executes it. `rules.rs` holds every number the agent chooses: slices, auction lengths, and at most three auctions per mandate (an auction that sold nothing is run again while one fits before the expiry). `log.rs` is the decision log. `api.rs` serves the Worker: `/status`, `/markets`, the decisions, the report and the trail.
 
-Measuring a token (`depth.rs`, live-tested): the token's pool list (asked every five minutes) names the pools (it carries no composition, whatever the query says); `pools/multi` with `include_composition` gives both sides of the ten largest; the five deepest by dollars are seen as one constant-product pool at the pools' own price (weighted by their dollars), with the dollar side as depth. The reference posted is that price, with the pools' disagreement as its confidence.
+Measuring a token on devnet (`orca.rs`): the agent decodes the token's Whirlpool account (653 bytes) and takes the virtual reserves at the current price, `L·2^64/√P` and `L·√P/2^64`, as one constant-product pool with the pool's fee. That gives the reference price it posts, the price for selling the whole block at once, and a slice's impact. Net buying is read from the pool's own transactions of the last 300 seconds: for each, the change in the pool's two vault balances. A slice is not quoted from that estimate, which is too high once a swap crosses a tick where liquidity ends. `walk.rs` ports the Whirlpool program's swap arithmetic and walks the initialized ticks of the three tick arrays the swap names; its tests reproduce what the dumped program paid in LiteSVM for 16 swaps on the captured pool (`agent/tests/fixtures/orca/walk.json`). A slice that would run past those arrays is refused. The swap route for a slice is built from the same account: the mandate as token authority, the pool, the mandate's two vaults, the pool's two vaults, three tick arrays and the oracle address. `programs/broker/tests/runtime_orca.rs` proves that route in LiteSVM against the Whirlpool program and a pool captured from devnet, and the agent's unit tests reproduce its instruction byte for byte from `tests/fixtures/orca/slice.json`.
 
-Slices need a swap venue that takes the mandate's vaults. `jupiter.rs` requests a Swap V2 build, checks the input and output mints and input quantity, rewrites the swap instruction to use the vaults and rejects other required signers. The older two-request flow remains available for the local mock venue. A live Jupiter transaction remains unverified.
+What the hosted agent will spend is bounded, because anyone can name it in a mandate (`caps.rs`): listings out at once, listings per day, a minimum mandate size, and a SOL reserve that only winding down may spend. A step that fails backs off from 15 seconds to 15 minutes per mandate and kind of step (`backoff.rs`), every send is simulated first, and a refund that cannot be paid is logged and skipped so the rest of the book's refunds go on. Before `settle` pays a winner the same transaction creates the winner's two token accounts if they are missing. `trail.rs` builds a mandate's transaction history from chain reads alone, for the report's table.
 
-The agent drives both paths. In rollup mode (the private rollup: only the `per` build takes a validator) every key logs in to the rollup's front door for itself, by signing its challenge (`net.rs`); the seller lists in ephemeral custody with `bid_lock` set to the block at the reference price (`rules::bid_lock`), opens with the clearing crank and clears by hand only 30 s after the deadline, settles, withdraws (paying the winner) and closes the book in its two calls; the buyers bid within the lock and claim their refunds on a book they cannot read. The Privy challenge path has been verified against a local HTTP signer. `scripts/agents-e2e.mjs --private` runs it on a local private rollup.
+The house (`bidder.rs`, `house_api.rs`) bids only on listings of mandates whose agent is `HOUSE_AGENT`, saves each sealed bid's opening encrypted in its SQLite file before it commits, and reveals in the window. The faucet (`faucet.rs`) is the same process: one kit per address, with hourly and daily caps counted in SQLite before anything is sent.
+
+Keys are files only their owner can read, or for tests a value in the environment (`<ROLE>_KEYPAIR_FILE`, `<ROLE>_KEYPAIR_JSON`). `privy.rs` can use a Privy server wallet as the agent key instead: it restricts transaction instructions to Broker and the compute budget program, verifies the returned message and Ed25519 signature against the configured wallet, and accepts only a Query Filtering Service challenge for this wallet within 60 seconds for message signing. It has been verified against a local HTTP signer only.
+
+Kept in the binary and not used by the hosted instance: `llm.rs` (Claude or a model hosted by Cloudflare can fill in a draft, suggest an allowed auction length and explain a decision; the seller checks the length against the expiry, validates numeric claims and falls back to the rule's sentence; no key is set, so the rules write everything); `depth.rs` and the CoinGecko reader for rollup mode (the token's pool list names the pools, `pools/multi` with `include_composition` gives both sides of the ten largest, and the five deepest by dollars are seen as one constant-product pool at the pools' own price; live-tested on 12 Dec 2026); and `jupiter.rs` (a Swap V2 build rewritten to use the vaults; a live Jupiter transaction remains unverified).
+
+In rollup mode (the private rollup: only the `per` build takes a validator) every key logs in to the rollup's front door for itself, by signing its challenge (`net.rs`); the seller lists in ephemeral custody with `bid_lock` set to the block at the reference price (`rules::bid_lock`), opens with the clearing crank and clears by hand only 30 s after the deadline, settles, withdraws (paying the winner) and closes the book in its two calls; the buyers bid within the lock and claim their refunds on a book they cannot read. `scripts/agents-e2e.mjs --private` runs it on a local private rollup.
 
 ## What has run where
 
-| | LiteSVM | local validator | live API | devnet, rollup, mainnet |
+As of 14 Dec 2026. Counts and dates are in the README, "What is verified and what is not".
+
+| | LiteSVM | local validator | devnet | a deployed service |
 | --- | --- | --- | --- | --- |
-| Program, local mode | every instruction, refusals, property test, 65 mutants | whole mandates (client script; agent binary) | | no |
-| Program, rollup mode, SPL custody | delegation against the real delegation program; commits against a mock Magic program | no | | no |
-| Program, `per` build, private path | listing, delegation, seal, crank, bids, settlement, withdrawal, close, retries and release forms against recorders; the ephemeral token and delegation programs MagicBlock ships for the deposit and delegation; 53 mutants | | | local private rollup of MagicBlock's validators: the whole sale, with and without the crank, and driven by the agent. Devnet and the TEE endpoint: no |
-| TypeScript client | byte-for-byte fixtures, SPL and private path | 26 transactions | | the private path's builders on the local private rollup |
-| Agent: seller and buyers | pure rules and builders | unattended run with made-up market data | measurement and trades on BONK's pools | no |
-| Agent: private rollup | builders byte-for-byte against the `per` build's fixture; lock and crank rules | | | the seller and two buyers unattended on a local private rollup (`agents-e2e.mjs --private`) |
-| Agent integrations | house rules, Jupiter and model response checks | local signer verifies P-256 authorization, Ed25519 signatures and login | no external provider calls in these checks | no |
-| Worker | handler tests with the outside world injected | | token, pools, chart through the handler | not deployed |
-| Web app | view-model tests; attribution check | production build, route checks, screenshots and signed browser flow (fixtures) | | not deployed |
+| Program, single ledger | every instruction, refusals, the property test, the mutation runs of 11 Dec | whole mandates with a mock swap venue (client script; agent binary) | the 13 Dec rehearsal: test mints of its own, a mock swap program, prices set by the script | the second instance (devUSDC, Whirlpool): not deployed |
+| `slice_swap` through Orca | the Whirlpool program and a pool captured from devnet on 14 Dec | no | no: only a wallet's own Whirlpool swap was simulated, read-only | no |
+| Program, rollup mode, SPL custody | delegation against the real delegation program; commits against a mock Magic program | no | no | no |
+| Program, `per` build, private path | listing, delegation, seal, crank, bids, settlement, withdrawal, close, retries and release forms against recorders; the ephemeral token and delegation programs MagicBlock ships for the deposit and delegation | a local private rollup of MagicBlock's validators: the whole sale, with and without the crank, and driven by the agent | no, and not the TEE endpoint | disabled in deployable builds |
+| TypeScript client | byte-for-byte fixtures, SPL and private path; the Orca route against the program test's record | 26 transactions | the Orca client by read-only simulation; the setup script's `--check` | the setup and journey scripts' `--send`: never run |
+| Agent: seller, house, faucet | pure rules and builders; the Orca reader and route on the captured pool | unattended runs with made-up market data (11 and 13 Dec, before the hosted-run changes) | read-only Orca reads (`live_orca.rs`) | not deployed |
+| Agent integrations | Jupiter and model response checks; the Privy signer against a local HTTP server | | the CoinGecko reader against the real API (12 Dec) | no call to Jupiter, Privy or a model provider has been made |
+| Worker | handler tests with the outside world injected | | | the Worker on `broker.ansht.in` is the earlier one, with the browser simulation; this one is not deployed |
+| Web app | view-model tests; attribution check | | | a static build walked in headless Chrome against canned replies, with signed create, cancel and close; not deployed; no real wallet extension |
 
 ## Open
+
+1. The hosted devnet instance itself: deploy the second program, run `devnet-setup.mjs --send`, start the two services, deploy the Worker and run `real-journey.mjs --send` twice (runbook, "Hosted devnet instance").
+2. A run with a real wallet extension on devnet, a bid form on the site, and a language model behind the form draft and the explanations. None is in this build.
+3. A Whirlpool pool on a local validator, so that Chrome can again be tested against a validator with the Rust agents.
+
+The private path, and code the devnet instance does not use:
 
 1. The private path on MagicBlock's TEE endpoint (devnet): it ran end to end only on a local private rollup, where the operator's own port is open.
 2. A loser that takes its dollars out of the rollup before claiming its refund cannot be refunded there until it brings an eata back, and the book cannot close until then (the agent's book rent waits; nobody else's money does).
@@ -139,6 +167,6 @@ The agent drives both paths. In rollup mode (the private rollup: only the `per` 
 5. Jupiter through a program-signed route with vault accounts.
 6. Confirm Privy plan support and exercise the configured wallet policy, authorization key, private login and signed transaction through the live provider.
 7. Whether CoinGecko accepts reference values in rollup accounts and a 24 hour decision log for hackathon entries.
-8. `close_mandate`, and in SPL custody `settle`, need the recipient's associated token accounts to exist; the app creates the owner's and bidders create their own. In the private rollup the winner's are needed only on mainnet, when `withdraw_listing` pays it, and anyone may open them.
-9. An outsider can still freeze a private listing, and the mandate with it, through the ephemeral token program, which takes any payer for a permission on, or a delegation of, another owner's eata: in the window after `settle`, and through the escrow's permission (README, "Not verified"). Broker cannot undo either, even an eata delegated back to the rollup's own validator: the rollup keeps its associated account as the first undelegation left it and refuses the release form. This round closed the windows before the rollup has the block.
+8. `close_mandate` needs the owner's associated token accounts to exist; the app creates them. In SPL custody `settle` needs the winner's, which the agent's transaction creates first, and a refund needs the loser's own account for the quote token. In the private rollup the winner's are needed only on mainnet, when `withdraw_listing` pays it, and anyone may open them.
+9. An outsider can still freeze a private listing, and the mandate with it, through the ephemeral token program, which takes any payer for a permission on, or a delegation of, another owner's eata: in the window after `settle`, and through the escrow's permission (README, "The private rollup path"). Broker cannot undo either, even an eata delegated back to the rollup's own validator: the rollup keeps its associated account as the first undelegation left it and refuses the release form. This round closed the windows before the rollup has the block.
 10. A delegated account's own permission can be blocked by funding its address (rollup-kit's open item): Broker keeps nothing secret in a delegated account any more.
