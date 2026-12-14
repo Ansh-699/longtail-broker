@@ -6,7 +6,7 @@ import { useSearchParams } from "next/navigation";
 import { address, isAddress } from "@solana/kit";
 import { ListingStatus, MAX_BIDS, MandateStatus } from "../../../clients/broker/src/index.ts";
 import { CONFIG, cancelInstructions, closeInstructions } from "../../features/chain.ts";
-import { BOOK_NOTE, biddingNote, countdown, decisionTitle, explorerTx, formatQuote, formatQuotePx, formatUnits, saleProgress, statusChip, tick, utc, type Decision } from "../../features/model.ts";
+import { BOOK_NOTE, RECORD_NOTE, biddingNote, chainCorrection, countdown, decisionText, decisionTitle, explorerTx, failureCause, formatQuote, formatQuotePx, formatUnits, mandateActions, saleProgress, statusChip, tick, utc, type Decision, type Report } from "../../features/model.ts";
 import { useAction, useAgentStatus, useDecisions, useMandate, useMarkets, useNow, useReport } from "../../features/use-broker.ts";
 import { useSession } from "../providers.tsx";
 
@@ -23,7 +23,7 @@ function Opened() {
 }
 
 /** The agent's log for the mandate. Its sentences are written by fixed rules, and each says so. */
-function History({ decisions, error }: { decisions: Decision[] | null; error?: string | null }) {
+function History({ decisions, error, token, fills }: { decisions: Decision[] | null; error?: string | null; token: { decimals: number; symbol: string } | null; fills?: Report["fills"] }) {
   return <section>
     <h2>Agent decisions</h2>
     {error && <p className="error" role="status">{error}{decisions ? " Showing the last answer." : " The agent’s log cannot be shown; everything above is read from Solana."}</p>}
@@ -36,8 +36,11 @@ function History({ decisions, error }: { decisions: Decision[] | null; error?: s
             <strong className="grow">{decisionTitle(d.kind)}</strong>
             <time className="muted" dateTime={new Date(d.ts * 1000).toISOString()}>{utc(d.ts)}</time>
           </div>
-          <p><span className="tag">Rule text</span> {d.text}</p>
-          <p className="muted">{d.rule}</p>
+          <p><span className="tag">Rule text</span> {decisionText(d.text, token)}</p>
+          {/* The agent's sentence opens with its rule: the rule is repeated only when it does not. */}
+          {!d.text.startsWith(d.rule) && <p className="muted">{d.rule}</p>}
+          {failureCause(d, true) && <p className="muted">{failureCause(d, true)}</p>}
+          {chainCorrection(d, fills) && <p className="risk">{chainCorrection(d, fills)}</p>}
           <details>
             <summary>Inputs and outcome</summary>
             <pre className="mono">{JSON.stringify({ inputs: d.inputs, outcome: d.output }, null, 2)}</pre>
@@ -46,7 +49,7 @@ function History({ decisions, error }: { decisions: Decision[] | null; error?: s
         </li>
       ))}
     </ol>
-    {!!decisions?.length && <p className="muted">The agent keeps a decision’s inputs for 24 hours.</p>}
+    {!!decisions?.length && <p className="muted">The agent keeps a decision’s inputs for 24 hours. {RECORD_NOTE}</p>}
   </section>;
 }
 
@@ -70,9 +73,10 @@ function MandateView({ id }: { id: string }) {
   const chip = statusChip(mandate, now);
   const tokens = (atoms: bigint) => decimals === null ? "…" : `${formatUnits(atoms, decimals, decimals)} ${symbol}`;
   const price = (px: bigint) => decimals === null ? "…" : formatQuotePx(px, decimals);
-  const isOwner = owner === mandate.owner;
   const expired = BigInt(now) >= mandate.expiry;
   const closed = mandate.status === MandateStatus.Closed;
+  const token = decimals === null ? null : { decimals, symbol };
+  const actions = mandateActions(mandate, owner, now, token);
   const auctionLive = mandate.status === MandateStatus.Listed && listing?.status === ListingStatus.Open;
   const { bar, sold } = saleProgress(mandate, report);
   const working = chip.tone === "idle" || chip.tone === "live";
@@ -89,7 +93,7 @@ function MandateView({ id }: { id: string }) {
       <div className="position">
         <div className="row">
           <div className="grow"><strong>{decimals === null ? "…" : formatUnits(mandate.qtySold, decimals, decimals)}</strong> of {tokens(mandate.qtyTotal)} sold</div>
-          <div><strong>{formatQuote(mandate.proceeds)}</strong> received</div>
+          <div><strong>{formatQuote(mandate.proceeds, 6)}</strong> received</div>
         </div>
         <div className="bar" role="img" aria-label={`${sold}, ${bar.remaining}% remaining`}>
           <div className="auction" style={{ width: `${bar.auction}%` }} />
@@ -130,20 +134,20 @@ function MandateView({ id }: { id: string }) {
           <span className="muted">Token mint</span>
           <p className="mono">{mandate.mint}</p>
           <div className="row">
-            {isOwner && !closed && mandate.status !== MandateStatus.Cancelled && (
+            {actions.cancel && (
               <button className="danger" disabled={action.busy || !!error} onClick={() => action.run(() => cancelInstructions(mandate.owner, key))}>
                 Cancel the mandate
               </button>
             )}
-            {!closed && (isOwner || expired) && mandate.live === 0 && owner && (
+            {actions.close && owner && (
               <button disabled={action.busy || !!error} onClick={() => action.run(() => closeInstructions(owner, key, mandate))}>Close and pay out</button>
             )}
           </div>
-          {mandate.live !== 0 && !closed && <p className="muted">A block is in auction. You can close the mandate once the block returns to the vault.</p>}
+          {actions.notes.map((note) => <p className="muted" key={note}>{note}</p>)}
           {action.error && <p className="error" role="alert">{action.error}</p>}
           {action.signature && <p className="muted">Sent <a href={explorerTx(action.signature, CONFIG.cluster)} target="_blank" rel="noreferrer">{action.signature.slice(0, 12)}…</a></p>}
         </aside>
-        <History decisions={decisions} error={decisionsError} />
+        <History decisions={decisions} error={decisionsError} token={token} fills={report?.fills} />
       </div>
     </>
   );

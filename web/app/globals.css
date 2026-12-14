@@ -372,7 +372,9 @@ table.cards td .error { margin-top: 4px; }
 
 @media (max-width: 800px) {
   .agents { grid-template-columns: minmax(0, 1fr); }
-  table.cards td[data-label]::before { content: attr(data-label); display: inline-block; min-width: 9.5em; padding-right: 8px; color: var(--muted); font-size: 13px; }
+  /* The label has its own column, so a value that wraps stays under the value. */
+  table.cards td[data-label] { position: relative; padding-left: 10em; }
+  table.cards td[data-label]::before { content: attr(data-label); position: absolute; left: 0; color: var(--muted); font-size: 13px; }
 }
 @media (min-width: 601px) and (max-width: 800px) {
   /* Four short columns still fit a tablet: these stay tables until a phone. */
@@ -380,12 +382,12 @@ table.cards td .error { margin-top: 4px; }
   table.tabular thead { display: table-header-group; position: static; clip-path: none; width: auto; height: auto; overflow: visible; }
   table.tabular tbody { display: table-row-group; }
   table.tabular tr { display: table-row; padding: 0; border: 0; }
-  table.tabular td { display: table-cell; padding: 12px 10px; border-bottom: 1px solid var(--line); background: white; }
+  table.tabular td, table.tabular td[data-label] { display: table-cell; padding: 12px 10px; border-bottom: 1px solid var(--line); background: white; }
   table.tabular th { padding-inline: 10px; }
   table.tabular td[data-label]::before { content: none; }
 }
 @media (max-width: 600px) {
   header.site button { min-height: 40px; padding: 8px 14px; font-size: 14px; }
-  table.cards td[data-label]::before { min-width: 7.5em; }
+  table.cards td[data-label] { padding-left: 8.5em; }
   .mandate .row .grow { flex-basis: 100%; }
 }

@@ -1,13 +1,13 @@
 "use client";
 
-import { Suspense, useState } from "react";
+import { Suspense, useEffect, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { address, isAddress } from "@solana/kit";
 import { PX_SCALE, type Mandate } from "../../../../clients/broker/src/index.ts";
-import { comparisonSize, fillsCsv, reconcile } from "../../../features/execution.ts";
+import { comparisonSize, fillsCsv, loggedProceeds, readReport, type Reading } from "../../../features/execution.ts";
 import { CONFIG } from "../../../features/chain.ts";
-import { QUOTE, decisionTitle, explorerTx, formatQuote, formatQuotePx, formatUnits, poolLine, reportFigures, signerLabels, span, trailActions, utc, type Decision, type Report, type Trail } from "../../../features/model.ts";
+import { QUOTE, RECORD_NOTE, chainCorrection, decisionText, decisionTitle, explorerTx, failureCause, formatQuote, formatQuotePx, formatUnits, poolLine, reportFigures, signerLabels, span, trailActions, utc, type Decision, type Report, type Trail } from "../../../features/model.ts";
 import { useDecisions, useHouseStatus, useMandate, useMarkets, useNow, useReport, useTrail } from "../../../features/use-broker.ts";
 
 /** `/m/report?id=<mandate address>`: the price achieved against dumping at once, and every transaction behind it. */
@@ -22,12 +22,12 @@ function Opened() {
   return <ReportView id={id} />;
 }
 
-/** Each fill's price over time, against the pool price the agent measured and the dump estimate. */
-function FillsChart({ report, decimals }: { report: Report; decimals: number }) {
+/** Each fill's price over time, against the pool price the agent measured and the dump estimate. Without `prices` (the logged amounts do not add up) no fill is drawn. */
+function FillsChart({ report, decimals, symbol, prices }: { report: Report; decimals: number; symbol: string; prices: boolean }) {
   const [selected, setSelected] = useState<number | null>(null);
-  const fills = report.fills.filter((f) => BigInt(f.qty) > 0n).map((f) => ({ ...f, px: (BigInt(f.usdc) * PX_SCALE) / BigInt(f.qty) }));
+  const fills = !prices ? [] : report.fills.filter((f) => BigInt(f.qty) > 0n).map((f) => ({ ...f, px: (BigInt(f.usdc) * PX_SCALE) / BigInt(f.qty) }));
   const market = poolLine(report.line);
-  if (fills.length === 0 && market.length === 0) return <p className="muted">No sale and no pool price sample yet.</p>;
+  if (fills.length === 0 && market.length === 0) return <p className="muted">{prices ? "No sale and no pool price sample yet." : "No pool price sample to draw."}</p>;
   const levels = [...fills.map((f) => Number(f.px)), ...market.map(([, px]) => px), ...(report.dump_px === null ? [] : [Number(report.dump_px)])];
   const [low, high] = [Math.min(...levels) * 0.98, Math.max(...levels) * 1.02];
   const times = [...fills.map((f) => f.ts), ...market.map(([time]) => time)];
@@ -66,14 +66,14 @@ function FillsChart({ report, decimals }: { report: Report; decimals: number }) 
       {fill && <line x1={x(fill.ts)} x2={x(fill.ts)} y1="12" y2="170" stroke="var(--ink)" strokeDasharray="3 4" opacity=".55" />}
       {fills.map((f, i) => (
         <circle key={`${f.ts}-${f.tx_sig}-${i}`} stroke="var(--page)" strokeWidth="1.5" cx={x(f.ts)} cy={y(Number(f.px))} r={f.kind === "auction" ? 7 : 4} fill={f.kind === "auction" ? "var(--auction)" : "var(--slices)"}>
-          <title>{`${f.kind}: ${formatUnits(BigInt(f.qty), decimals)} at ${formatQuotePx(f.px, decimals)}`}</title>
+          <title>{`${f.kind}: ${formatUnits(BigInt(f.qty), decimals)} ${symbol} at ${formatQuotePx(f.px, decimals)}`}</title>
         </circle>
       ))}
     </svg>
     {fill && <div className="row inspect">
       <div className="grow" aria-live="polite" aria-atomic="true">
         <span>Fill {index + 1} of {fills.length} · {fill.kind} · {timestamp(fill.ts)}</span>
-        <strong>{formatUnits(BigInt(fill.qty), decimals, decimals)} tokens at {formatQuotePx(fill.px, decimals)}</strong>
+        <strong>{formatUnits(BigInt(fill.qty), decimals, decimals)} {symbol} at {formatQuotePx(fill.px, decimals)}</strong>
       </div>
       <button aria-label="Previous fill" disabled={index === 0} onClick={() => setSelected(index - 1)}>←</button>
       <button aria-label="Next fill" disabled={index === fills.length - 1} onClick={() => setSelected(index + 1)}>→</button>
@@ -81,8 +81,9 @@ function FillsChart({ report, decimals }: { report: Report; decimals: number }) 
   </>;
 }
 
-/** The agent's account of the sale, shown only once its totals agree with the mandate account. */
-function Execution({ id, report, decimals, symbol, partial }: { id: string; report: Report; decimals: number; symbol: string; partial: boolean }) {
+/** The agent's account of the sale, shown only when its totals are the mandate account's. */
+function Execution({ id, report, decimals, symbol, check }: { id: string; report: Report; decimals: number; symbol: string; check: Reading["check"] }) {
+  const disputed = check === "disputed";
   const figures = reportFigures(report, decimals);
   const qty = (n: number | string | bigint) => formatUnits(BigInt(n), decimals, decimals);
   const size = comparisonSize(report);
@@ -124,25 +125,43 @@ function Execution({ id, report, decimals, symbol, partial }: { id: string; repo
     <div className="columns report">
       <section>
         <h2>Execution prices</h2>
-        <div className="chart"><FillsChart report={report} decimals={decimals} /></div>
-        <div className="row legend">
-          <span>Auction</span><span>Slice</span><span>Pool price, as the agent measured it</span>
-        </div>
+        <div className="chart"><FillsChart report={report} decimals={decimals} symbol={symbol} prices={!disputed} /></div>
+        {disputed
+          ? <p className="muted">The line is the pool price as the agent measured it. The fills’ prices are not drawn: their logged amounts do not add up to the account’s proceeds.</p>
+          : <div className="row legend">
+            <span>Auction</span><span>Slice</span><span>Pool price, as the agent measured it</span>
+          </div>}
       </section>
       <aside>
         <h2>Sale breakdown</h2>
         <dl className="terms">
-          <div><dt>Sold</dt><dd>{qty(report.qty_sold)} of {qty(report.qty_total)}</dd></div>
-          <div><dt>At auction</dt><dd>{qty(report.sold_in_auction)}</dd></div>
-          <div><dt>In slices</dt><dd>{qty(report.sold_in_slices)}</dd></div>
-          <div><dt>{QUOTE} received</dt><dd>{formatQuote(BigInt(report.proceeds))}</dd></div>
+          <div><dt>Sold</dt><dd>{qty(report.qty_sold)} of {qty(report.qty_total)} {symbol}</dd></div>
+          <div><dt>At auction</dt><dd>{qty(report.sold_in_auction)} {symbol}</dd></div>
+          <div><dt>In slices</dt><dd>{qty(report.sold_in_slices)} {symbol}</dd></div>
+          <div><dt>{QUOTE} received</dt><dd>{formatQuote(BigInt(report.proceeds), 6)}</dd></div>
         </dl>
-        {partial && <p className="risk">Some fills are missing from the agent’s log. The totals above include every sale recorded by the program.</p>}
+        {check === "partial" && <p className="risk">Some fills are missing from the agent’s log. The totals above include every sale recorded by the program.</p>}
         <button className="wide" onClick={download} disabled={!report.fills.length}>Download {report.fills.length} logged {report.fills.length === 1 ? "fill" : "fills"} (CSV)</button>
       </aside>
     </div>
     <p className="muted">{report.note}</p>
     {report.dump_px === null && <p className="muted">Immediate sale estimates are available for 24 hours after listing.</p>}
+    {!!report.fills.length && <section aria-labelledby="fills">
+      <h2 id="fills" className="section-title">Fills the agent logged</h2>
+      <p className="muted">From the seller agent’s own log: each sale it recorded and the transaction that made it.
+        {report.fills.some((fill) => fill.source) && " An amount marked “chain” is what the agent read from that transaction on Solana; one marked “log” is the figure in its own row."}</p>
+      <table className="cards tabular">
+        <thead><tr><th>Time</th><th>Kind</th><th>Sold</th><th>Received</th><th>Transaction</th></tr></thead>
+        <tbody>{report.fills.map((fill, at) => <tr key={fill.tx_sig ?? at}>
+          <td data-label="Time">{utc(fill.ts)}</td>
+          <td data-label="Kind"><strong>{fill.kind === "auction" ? "Auction" : "Slice"}</strong></td>
+          <td data-label="Sold">{qty(fill.qty)} {symbol}</td>
+          <td data-label="Received">{formatQuote(BigInt(fill.usdc), 6)}{(fill.source === "chain" || fill.source === "log") && <> <span className="tag">{fill.source}</span></>}</td>
+          <td data-label="Transaction">{fill.tx_sig ? <a className="mono" href={explorerTx(fill.tx_sig, CONFIG.cluster)} target="_blank" rel="noreferrer">{fill.tx_sig.slice(0, 8)}…</a> : "–"}</td>
+        </tr>)}</tbody>
+      </table>
+      <p className="muted">These fills add up to {qty(report.fills.reduce((sum, fill) => sum + BigInt(fill.qty), 0n))} {symbol} for {formatQuote(loggedProceeds(report), 6)}. The mandate account on Solana: {qty(report.qty_sold)} {symbol} sold for {formatQuote(BigInt(report.proceeds), 6)}.</p>
+    </section>}
   </>;
 }
 
@@ -150,7 +169,7 @@ function Execution({ id, report, decimals, symbol, partial }: { id: string; repo
 function Totals({ mandate, decimals, symbol }: { mandate: Mandate; decimals: number | null; symbol: string }) {
   return <dl className="terms">
     <div><dt>Sold</dt><dd>{decimals === null ? "…" : `${formatUnits(mandate.qtySold, decimals, decimals)} of ${formatUnits(mandate.qtyTotal, decimals, decimals)} ${symbol}`}</dd></div>
-    <div><dt>{QUOTE} received</dt><dd>{formatQuote(mandate.proceeds)}</dd></div>
+    <div><dt>{QUOTE} received</dt><dd>{formatQuote(mandate.proceeds, 6)}</dd></div>
   </dl>;
 }
 
@@ -177,7 +196,7 @@ function Transactions({ trail, error, mandate, house, now }: { trail: Trail | nu
   </section>;
 }
 
-function Decisions({ decisions, error }: { decisions: Decision[] | null; error: string | null }) {
+function Decisions({ decisions, error, token, fills }: { decisions: Decision[] | null; error: string | null; token: { decimals: number; symbol: string } | null; fills?: Report["fills"] }) {
   const [filter, setFilter] = useState("all");
   const shown = (decisions ?? []).filter((d) => filter === "all" || d.kind === filter);
   return <section>
@@ -197,9 +216,11 @@ function Decisions({ decisions, error }: { decisions: Decision[] | null; error: 
             <td>{utc(d.ts)}</td>
             <td><strong>{decisionTitle(d.kind)}</strong></td>
             <td>{d.rule}
+              {failureCause(d) && <div className="muted">{failureCause(d)}</div>}
               <details>
                 <summary>Inputs and outcome</summary>
-                <p><span className="tag">Rule text</span> {d.text}</p>
+                <p><span className="tag">Rule text</span> {decisionText(d.text, token)}</p>
+                {chainCorrection(d, fills) && <p className="risk">{chainCorrection(d, fills)}</p>}
                 <pre className="mono">{JSON.stringify({ inputs: d.inputs, outcome: d.output }, null, 2)}</pre>
               </details>
             </td>
@@ -208,8 +229,12 @@ function Decisions({ decisions, error }: { decisions: Decision[] | null; error: 
         ))}
       </tbody>
     </table> : !error && <p className="muted">{decisions ? "No decisions to display yet." : "Asking the agent…"}</p>}
+    {!!shown.length && <p className="muted">{RECORD_NOTE}</p>}
   </section>;
 }
+
+/** A disagreement that is still there after this long has outlasted three polls of the report. */
+const PATIENCE_SECONDS = 45;
 
 function ReportView({ id }: { id: string }) {
   const { data: view, error: chainError } = useMandate(address(id));
@@ -219,13 +244,18 @@ function ReportView({ id }: { id: string }) {
   const { data: markets } = useMarkets();
   const { data: house } = useHouseStatus();
   const now = useNow();
+  const [behindSince, setBehindSince] = useState<number | null>(null);
 
-  if (!view) return chainError ? <p className="error" role="alert">{chainError}</p> : <p className="muted" role="status">Reading Solana devnet…</p>;
-  const { mandate } = view;
-  const market = markets?.find((candidate) => candidate.mint === mandate.mint);
+  const mandate = view?.mandate;
+  const market = mandate && markets?.find((candidate) => candidate.mint === mandate.mint);
   const decimals = market?.decimals ?? null;
   const symbol = market?.symbol ?? "tokens";
-  const checked = report && reconcile(report, mandate);
+  const token = decimals === null ? null : { decimals, symbol };
+  const reading = report && mandate && token ? readReport(report, mandate, behindSince !== null && now - behindSince >= PATIENCE_SECONDS, token) : null;
+  const behind = reading?.check === "pending" || reading?.check === "disputed";
+  useEffect(() => setBehindSince((since) => (behind ? since ?? Math.floor(Date.now() / 1000) : null)), [behind]);
+
+  if (!mandate) return chainError ? <p className="error" role="alert">{chainError}</p> : <p className="muted" role="status">Reading Solana devnet…</p>;
   return <>
     <div className="row heading">
       <h1 className="grow">{market?.symbol ?? "Mandate"} report</h1>
@@ -233,15 +263,19 @@ function ReportView({ id }: { id: string }) {
     </div>
     <p className="lead">Venue: Orca Whirlpools on devnet. Amounts are in {QUOTE}, Orca’s devnet test dollar, not Circle USDC. Every token here is a test token.</p>
     {chainError && <p className="error" role="status">{chainError} Showing the last balances read.</p>}
-    {report && decimals !== null && (checked === "matched" || checked === "partial")
-      ? <Execution id={id} report={report} decimals={decimals} symbol={symbol} partial={checked === "partial"} />
+    {report && token && reading?.shown
+      ? <>
+        {reading.note && <p className="risk" role="note">{reading.note}</p>}
+        <Execution id={id} report={report} decimals={token.decimals} symbol={symbol} check={reading.check} />
+      </>
       : <>
-        {reportError && !report ? <p className="error" role="status">{reportError} The agent’s report cannot be shown. The totals below are read from the mandate account on Solana.</p>
-          : report && decimals !== null ? <p role="status">The agent’s figures and the mandate account do not agree yet, so the agent’s report is not shown. Checking again every 15 seconds. The totals below are read from the mandate account on Solana.</p>
+        {reading ? <p className={reading.waiting ? undefined : "risk"} role={reading.waiting ? "status" : "note"}>{reading.note}</p>
+          : reportError && !report ? <p className="error" role="status">{reportError} The agent’s report cannot be shown. The totals below are read from the mandate account on Solana.</p>
+          : markets && !market ? <p className="risk" role="note">This token is not one of the seller agent’s devnet markets, so its amounts cannot be written in whole tokens and no report is drawn.</p>
           : <p className="muted" role="status">Building the report…</p>}
         <Totals mandate={mandate} decimals={decimals} symbol={symbol} />
       </>}
     <Transactions trail={trail} error={trailError} mandate={mandate} house={CONFIG.house ?? house?.addresses?.house?.address ?? null} now={now} />
-    <Decisions decisions={decisions} error={decisionError} />
+    <Decisions decisions={decisions} error={decisionError} token={token} fills={report?.fills} />
   </>;
 }

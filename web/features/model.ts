@@ -212,7 +212,8 @@ export interface Report {
   /** Size of the block quoted at listing. Older agents omit it. */
   dump_qty?: number | string | null;
   difference_bps: number | null;
-  fills: { ts: number; kind: string; qty: number | string; usdc: number | string; tx_sig: string | null }[];
+  /** `source` (newer agents): where `usdc` comes from, `chain` (the fill's own transaction, as the agent read it from Solana) or `log` (the agent's decision row). */
+  fills: { ts: number; kind: string; qty: number | string; usdc: number | string; tx_sig: string | null; source?: string }[];
   /** `[unix seconds, mid_px]`: the pool price the agent measured while the mandate ran. */
   line?: [number, Amount][];
   note: string;
@@ -262,6 +263,119 @@ const TITLES: Record<string, string> = {
 
 /** The title of a decision card; an unknown kind is shown as it is. */
 export const decisionTitle = (kind: string) => TITLES[kind] ?? kind;
+
+/**
+ * A decision's sentence with its amounts in whole units. The agent sends no
+ * list of facts, only the finished sentence (`text`). Its rows up to 14 Dec
+ * 2026 wrote every amount in atoms ("2002 USDC atoms"); its later rows write
+ * whole units themselves, and atoms only while it has not read a mint's
+ * decimals ("7 devUSDC atoms", `Units` in `agent/src/seller.rs`). Those atom
+ * phrases are rewritten here, exactly and without rounding, the way the
+ * agent's own unit sentences read (no thousands separators); a time written
+ * as "unix time N" becomes a UTC time; every other word stays as the agent
+ * wrote it. Token amounts stay in atoms when the token's decimals are not known.
+ */
+export function decisionText(text: string, token: { decimals: number; symbol: string } | null): string {
+  const plain = (formatted: string) => formatted.replaceAll(",", "");
+  const quote = (n: string) => plain(formatQuote(BigInt(n), USDC_DECIMALS));
+  const sol = (n: string) => `${plain(formatUnits(BigInt(n), 9, 9))} SOL`;
+  const QUOTE_NAME = "(?:USDC|devUSDC|quote token)";
+  const TOKEN_NAME = token ? `(?:token|${token.symbol.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})` : "token";
+  const each = (pattern: string) => new RegExp(pattern, "g");
+  return text
+    .replace(each(`\\b(\\d+) ${QUOTE_NAME} atoms per 1e9 ${TOKEN_NAME} atoms`), (all, px: string) => token ? `${plain(formatQuotePx(BigInt(px), token.decimals))} per ${token.symbol}` : all)
+    .replace(each(`\\b(\\d+) ${QUOTE_NAME} atoms at its floor price, under (\\d+)\\b`), (_, worth: string, minimum: string) => `${quote(worth)} at its floor price, under ${quote(minimum)}`)
+    .replace(each(`\\b(\\d+) ${QUOTE_NAME} atoms(?! per 1e9)`), (_, n: string) => quote(n))
+    .replace(each(`\\b(\\d+) ${TOKEN_NAME} atoms`), (all, n: string) => token ? `${plain(formatUnits(BigInt(n), token.decimals, token.decimals))} ${token.symbol}` : all)
+    .replace(/\b(\d+) lamports, at or under its reserve of (\d+)\b/g, (_, held: string, reserve: string) => `${sol(held)}, at or under its reserve of ${sol(reserve)}`)
+    .replace(/\bunix time (\d{9,11})\b/g, (_, seconds: string) => utc(Number(seconds)));
+}
+
+/**
+ * What the page says of why a `failed` step failed. The agent's rows from 14
+ * Dec 2026 on carry the first line of the error in `output.error` and say it
+ * in their sentence ("because ..."); earlier rows carry nothing. With
+ * `sentenceShown` (the row's sentence is on screen beside this line) a cause
+ * the sentence already gives is not said twice. `null` when there is nothing
+ * to add, and for any other kind of row.
+ */
+export function failureCause(decision: Pick<Decision, "kind" | "output" | "text">, sentenceShown = false): string | null {
+  if (decision.kind !== "failed") return null;
+  const error = (decision.output as { error?: unknown } | null)?.error;
+  const cause = typeof error === "string" ? error.split("\n")[0].trim() : "";
+  if (cause) return sentenceShown && decision.text.includes(cause) ? null : `Cause: ${cause}`;
+  // A row whose output was dropped after 24 hours keeps its sentence, and the sentence its cause.
+  return /\. because /.test(decision.text) ? null : "Cause not recorded.";
+}
+
+/**
+ * The line under a slice's row when the row's own figure is not what the
+ * chain says: the report's fill for the same transaction carries the amount
+ * the agent later read from that transaction (`source: "chain"`), and the
+ * row was logged with another amount or with none. The first slice on the
+ * hosted site was logged with 0. `null` when they agree or nothing was read
+ * from the chain.
+ */
+export function chainCorrection(decision: Pick<Decision, "kind" | "output" | "tx_sig">, fills: Report["fills"] | undefined): string | null {
+  if (decision.kind !== "slice" || !decision.tx_sig) return null;
+  const fill = fills?.find((candidate) => candidate.tx_sig === decision.tx_sig && candidate.source === "chain");
+  const paid = fill ? atoms(fill.usdc) : null;
+  const logged = atoms((decision.output as { usdc?: unknown } | null)?.usdc);
+  if (paid === null || paid === logged) return null;
+  return `On Solana this slice’s transaction paid the vault ${formatQuote(paid, USDC_DECIMALS)}: the agent read that from the transaction afterwards. Its row was logged ${logged === null ? "without an amount" : `with ${formatQuote(logged, USDC_DECIMALS)}`}, and the chain’s figure is the one that counts.`;
+}
+
+/** Said once under a list of decisions. True of rows the agent wrote in atoms and of rows it wrote in whole tokens. */
+export const RECORD_NOTE = "Each sentence shows its amounts in whole tokens; where the agent wrote one in atoms, this page converted it exactly. “Inputs and outcome” is the agent’s stored record, in atoms.";
+
+export interface MandateActions {
+  cancel: boolean;
+  close: boolean;
+  /** What each offered button does to the tokens and the proceeds, and why a button is not offered. */
+  notes: string[];
+}
+
+/**
+ * The buttons the mandate page offers `viewer` (a wallet address, or `null`
+ * when none is connected), by the program's own rules (`programs/broker/src/mandate.rs`).
+ *
+ * `close_mandate`: the owner at any time, any wallet once the mandate has
+ * expired; never while a block is out at auction; never twice. It pays both
+ * vaults to the owner. `cancel_mandate`: the owner, in any state but closed.
+ * The program accepts a cancel that changes nothing, so it is offered only
+ * where it stops something: tokens are unsold, the mandate is not already
+ * cancelled, and it has not expired (an expired mandate lists and slices
+ * nothing, and its running auction clears as unsold, exactly as a cancelled
+ * one's does: `clear` in `auction.rs`).
+ */
+export function mandateActions(mandate: Pick<Mandate, "status" | "owner" | "expiry" | "live" | "qtyTotal" | "qtySold" | "proceeds">, viewer: string | null, nowSeconds: number, token: { decimals: number; symbol: string } | null): MandateActions {
+  if (mandate.status === MandateStatus.Closed) return { cancel: false, close: false, notes: ["Closed: the vault was paid out to the owner’s wallet. Nothing is left to cancel or close."] };
+  const owner = viewer === mandate.owner;
+  const expired = BigInt(nowSeconds) >= mandate.expiry;
+  const out = mandate.live !== 0;
+  const unsold = mandate.qtyTotal > mandate.qtySold ? mandate.qtyTotal - mandate.qtySold : 0n;
+  const cancelled = mandate.status === MandateStatus.Cancelled;
+  const stoppable = !cancelled && unsold > 0n && !expired;
+  const cancel = owner && stoppable;
+  const close = viewer !== null && (owner || expired) && !out;
+  const proceeds = `${formatQuote(mandate.proceeds, USDC_DECIMALS)} of proceeds`;
+  const left = token ? `${formatUnits(unsold, token.decimals, token.decimals)} ${token.symbol} unsold` : "the unsold tokens";
+  const payout = unsold === 0n ? `the ${proceeds}` : `${left} and ${proceeds}`;
+  const notes: string[] = [];
+  if (cancelled) notes.push("Cancelled: the agent lists and slices nothing more.");
+  else if (unsold === 0n) notes.push("The whole block is sold, so there is nothing to cancel.");
+  else if (expired) notes.push("Expired: the agent lists and slices nothing more, and an auction still running clears as unsold. There is nothing left to cancel.");
+  if (cancel) notes.push("“Cancel the mandate” stops the sale: the agent lists and slices nothing more, and an auction still running clears as unsold. The unsold tokens and the proceeds stay in the mandate’s vault until the mandate is closed.");
+  if (close) notes.push(owner
+    ? `“Close and pay out” sends ${payout} from the mandate’s vault to your wallet and ends the mandate. It cannot be reopened.`
+    : `Any wallet may close an expired mandate. “Close and pay out” sends ${payout} to the owner’s wallet, not to yours, and ends the mandate.`);
+  else if (out) notes.push("A block is out at auction, so the mandate cannot be closed yet. It can be once the block is back in the vault.");
+  else if (viewer === null) notes.push(expired
+    ? `Any connected wallet may close an expired mandate. Closing pays ${payout} to the owner’s wallet.`
+    : `Connect the owner’s wallet to ${stoppable ? "cancel or close" : "close"}. Closing pays ${payout} to the owner’s wallet.`);
+  else notes.push(`This wallet is not the owner’s. Only the owner can ${stoppable ? "cancel or close" : "close"} before the mandate expires; after that any wallet may close it, and the owner is paid.`);
+  return { cancel, close, notes };
+}
 
 /** A transaction on the explorer for the cluster in use. */
 export const explorerTx = (signature: string, cluster: string) => `https://explorer.solana.com/tx/${encodeURIComponent(signature)}${cluster === "mainnet" ? "" : `?cluster=${encodeURIComponent(cluster)}`}`;

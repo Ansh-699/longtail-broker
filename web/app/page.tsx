@@ -30,7 +30,7 @@ function Sale({ row: { address, mandate }, market, now }: { row: MandateRow; mar
       </div>
       <div className="row muted">
         <span className="grow">{sold} · Remaining {bar.remaining}%</span>
-        <span>{formatQuote(mandate.proceeds)} received</span>
+        <span>{formatQuote(mandate.proceeds, 6)} received</span>
         {chip.tone !== "done" && chip.tone !== "stopped" && <span>Expires in {countdown(mandate.expiry, now)}</span>}
       </div>
     </Link>

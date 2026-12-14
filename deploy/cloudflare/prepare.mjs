@@ -43,8 +43,12 @@ cpSync(out, "public", { recursive: true });
 cpSync(web + "/app/type/OFL.txt", "public/Montserrat-OFL.txt");
 cpSync("LICENSE", "public/LICENSE");
 // Static files never pass through the Worker, so their headers are set here.
+// The only two sources outside the site's own origin are Cloudflare Web
+// Analytics: the zone adds its beacon script to every page, and a policy
+// that blocks it logs an error in the console of every visitor. Why, and what
+// to check after a deployment: README.md, "Content security policy".
 writeFileSync("public/_headers", `/*
-  Content-Security-Policy: default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'
+  Content-Security-Policy: default-src 'none'; script-src 'self' 'unsafe-inline' https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' https://cloudflareinsights.com; frame-ancestors 'none'; base-uri 'none'; form-action 'none'
   X-Content-Type-Options: nosniff
   Referrer-Policy: no-referrer
 /_next/static/*

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { BidMode, Custody, MandateStatus } from "../../clients/broker/src/index.ts";
-import { BOOK_NOTE, atoms, biddingNote, countdown, decisionTitle, dumpNow, explorerAddress, explorerTx, formatPx, formatQuote, formatQuotePx, formatUnits, formatUsdc, inputFromParsed, minPxFromPrice, parseUnits, poolLine, progress, readForm, reportFigures, saleProgress, statusChip, type Report } from "./model.ts";
+import { BOOK_NOTE, atoms, biddingNote, chainCorrection, countdown, decisionText, decisionTitle, dumpNow, explorerAddress, explorerTx, failureCause, formatPx, formatQuote, formatQuotePx, formatUnits, formatUsdc, inputFromParsed, mandateActions, minPxFromPrice, parseUnits, poolLine, progress, readForm, reportFigures, saleProgress, statusChip, type Report } from "./model.ts";
 
 const TOKEN = 1_000_000_000n;
 const USD = 1_000_000n;
@@ -211,5 +211,147 @@ describe("depth and the report", () => {
     expect(explorerTx("5sig", "devnet")).toBe("https://explorer.solana.com/tx/5sig?cluster=devnet");
     expect(explorerTx("5sig", "mainnet")).toBe("https://explorer.solana.com/tx/5sig");
     expect(explorerTx("a/b?c", "devnet")).toBe("https://explorer.solana.com/tx/a%2Fb%3Fc?cluster=devnet");
+  });
+});
+
+describe("what a decision row says", () => {
+  const devSAMO = { decimals: 9, symbol: "devSAMO" };
+  const RULE = "Slice: a tenth of net buying, capped by the owner's maximum, only under 50 bps of impact and at or above the minimum price.";
+
+  it("writes the amounts of the agent's sentence in whole tokens with their symbol, exactly", () => {
+    // The sentences of the first mandate on the hosted devnet site, as the agent stored them.
+    expect(decisionText(`${RULE} slice 201988162 token atoms; net buying in the last 5 minutes 2019881621 token atoms; share of net buying sold 10%; price impact in bps 1; impact limit in bps 50; quote after slippage 2002 USDC atoms; venue Orca Whirlpools; pool EgxU92G34jw6QDG9RuTX9StFg1PmHuDqkRKAE5kVEiZ4; least the swap may pay 2002 USDC atoms; received 2023 USDC atoms.`, devSAMO))
+      .toBe(`${RULE} slice 0.201988162 devSAMO; net buying in the last 5 minutes 2.019881621 devSAMO; share of net buying sold 10%; price impact in bps 1; impact limit in bps 50; quote after slippage 0.002002 devUSDC; venue Orca Whirlpools; pool EgxU92G34jw6QDG9RuTX9StFg1PmHuDqkRKAE5kVEiZ4; least the swap may pay 0.002002 devUSDC; received 0.002023 devUSDC.`);
+    expect(decisionText("List the whole remainder as one block in a sealed-bid auction. block 5000000000 token atoms; pool depth 145930277554293015 token atoms; estimated price if dumped at once 10018 USDC atoms per 1e9 token atoms; auction lengths in minutes 5, 15 or 60; chosen auction length in minutes 5.", devSAMO))
+      .toBe("List the whole remainder as one block in a sealed-bid auction. block 5 devSAMO; pool depth 145930277.554293015 devSAMO; estimated price if dumped at once 0.010018 devUSDC per devSAMO; auction lengths in minutes 5, 15 or 60; chosen auction length in minutes 5.");
+    expect(decisionText("Done: nothing is left for the agent to do on this mandate. sold 3201988162 token atoms; of 5000000000 token atoms; proceeds 32740 USDC atoms.", devSAMO))
+      .toBe("Done: nothing is left for the agent to do on this mandate. sold 3.201988162 devSAMO; of 5 devSAMO; proceeds 0.03274 devUSDC.");
+    expect(decisionText("Wait: no rule allows a step now. because the auction takes bids and reveals until unix time 1797261489.", devSAMO))
+      .toBe("Wait: no rule allows a step now. because the auction takes bids and reveals until 2026-12-14 15:18 UTC.");
+    // The two waits whose second figure has no unit of its own.
+    expect(decisionText("because the mandate is below the hosted agent's minimum size: 44840 USDC atoms at its floor price, under 50000.", devSAMO))
+      .toBe("because the mandate is below the hosted agent's minimum size: 0.04484 devUSDC at its floor price, under 0.05 devUSDC.");
+    expect(decisionText("because the agent holds 50000000 lamports, at or under its reserve of 50000000, which pays only for winding down what is already listed.", devSAMO))
+      .toBe("because the agent holds 0.05 SOL, at or under its reserve of 0.05 SOL, which pays only for winding down what is already listed.");
+  });
+
+  it("leaves alone what is already in units, and a token amount whose decimals are unknown", () => {
+    // The agent's sentences from 14 Dec 2026 on (`Units` in agent/src/seller.rs) are in whole units already.
+    const units = "Slice. slice 0.201988162 devSAMO; pool depth 145930277.554293015 devSAMO; estimated price if dumped at once 0.010018 devUSDC per devSAMO; received 0.002023 devUSDC; tried again in 15 seconds; bidder 2WePn8tovbga6M6djyqACjGqXAP8sbdkTv4XX4PPMTkA.";
+    expect(decisionText(units, devSAMO)).toBe(units);
+    // What it writes while it has not read a mint's decimals: atoms under the token's own name, or under none.
+    expect(decisionText("block 5000000000 devSAMO atoms; estimated price if dumped at once 10018 devUSDC atoms per 1e9 devSAMO atoms; received 7 devUSDC atoms; the route would pay 7 quote token atoms; of 5 token atoms at 9 quote token atoms per 1e9 token atoms.", devSAMO))
+      .toBe("block 5 devSAMO; estimated price if dumped at once 0.010018 devUSDC per devSAMO; received 0.000007 devUSDC; the route would pay 0.000007 devUSDC; of 0.000000005 devSAMO at 0.000009 devUSDC per devSAMO.");
+    expect(decisionText("block 5000000000 token atoms; estimated price if dumped at once 10018 USDC atoms per 1e9 token atoms; received 30717 USDC atoms.", null))
+      .toBe("block 5000000000 token atoms; estimated price if dumped at once 10018 USDC atoms per 1e9 token atoms; received 0.030717 devUSDC.");
+    // A number that is not a time is not turned into one.
+    expect(decisionText("until unix time 99999999999999999999.", devSAMO)).toBe("until unix time 99999999999999999999.");
+  });
+
+  it("shows a failed step's cause when the row carries one, and says so when it does not", () => {
+    const RETRY = "The step could not be completed; it is tried again after a wait that doubles each time.";
+    // The journey's row: written before the agent recorded causes.
+    const old = { kind: "failed", output: { attempted: { action: "open" }, retry_in: 15 }, text: `${RETRY} tried again in 15 seconds.` };
+    expect(failureCause(old)).toBe("Cause not recorded.");
+    expect(failureCause(old, true)).toBe("Cause not recorded.");
+    expect(failureCause({ ...old, output: { error: "  " } })).toBe("Cause not recorded.");
+    expect(failureCause({ ...old, output: null })).toBe("Cause not recorded.");
+    expect(failureCause({ ...old, output: { purged: true } })).toBe("Cause not recorded.");
+    // A row that carries one: its first line, and not twice where the sentence that already says it is on screen.
+    const cause = "the RPC refused the transaction: custom program error 0x7011";
+    const row = { kind: "failed", output: { attempted: { action: "open" }, retry_in: 15, error: `${cause}\n    at submit` }, text: `${RETRY} because ${cause}; tried again in 15 seconds.` };
+    expect(failureCause(row)).toBe(`Cause: ${cause}`);
+    expect(failureCause(row, true)).toBeNull();
+    expect(failureCause({ ...row, text: old.text }, true)).toBe(`Cause: ${cause}`);
+    // A day later the output is gone and the sentence still says why: "not recorded" would be untrue.
+    expect(failureCause({ ...row, output: { purged: true } })).toBeNull();
+    expect(failureCause({ kind: "slice", output: { error: "x" }, text: "" })).toBeNull();
+  });
+});
+
+describe("a slice whose row and transaction disagree", () => {
+  // The journey's slice: the row logged 0, its transaction paid the vault 2,023 atoms.
+  const row = { kind: "slice", tx_sig: "4cvcsiEL1rxr", output: { action: "slice", qty: 201_988_162, usdc: 0 } };
+  const fill = { ts: 1_797_261_570, kind: "slice", qty: 201_988_162, usdc: 2_023, tx_sig: "4cvcsiEL1rxr", source: "chain" };
+
+  it("says what the chain paid and what the row said, only when the amount was read from the chain", () => {
+    expect(chainCorrection(row, [fill])).toBe("On Solana this slice’s transaction paid the vault 0.002023 devUSDC: the agent read that from the transaction afterwards. Its row was logged with 0 devUSDC, and the chain’s figure is the one that counts.");
+    // The agent could not read the transaction in time and logged no amount.
+    expect(chainCorrection({ ...row, output: { action: "slice", qty: 201_988_162, usdc: null } }, [fill])).toBe("On Solana this slice’s transaction paid the vault 0.002023 devUSDC: the agent read that from the transaction afterwards. Its row was logged without an amount, and the chain’s figure is the one that counts.");
+    // Nothing to add: they agree, the amount is the log's own, another transaction, no report, another kind of row.
+    expect(chainCorrection({ ...row, output: { usdc: "2023" } }, [fill])).toBeNull();
+    expect(chainCorrection(row, [{ ...fill, source: "log" }])).toBeNull();
+    expect(chainCorrection(row, [{ ...fill, source: undefined }])).toBeNull();
+    expect(chainCorrection(row, [{ ...fill, tx_sig: "another" }])).toBeNull();
+    expect(chainCorrection(row, undefined)).toBeNull();
+    expect(chainCorrection({ ...row, tx_sig: null }, [{ ...fill, tx_sig: null }])).toBeNull();
+    expect(chainCorrection({ ...row, kind: "withdraw" }, [fill])).toBeNull();
+  });
+});
+
+describe("the buttons a mandate offers", () => {
+  const devSAMO = { decimals: 9, symbol: "devSAMO" };
+  const OWNER = "Owner1111", STRANGER = "Stranger1";
+  const mandate = (status: number, change: { sold?: bigint; live?: number } = {}) =>
+    ({ status, owner: OWNER as never, expiry: BigInt(NOW + 3600), live: change.live ?? 0, qtyTotal: 5n * TOKEN, qtySold: change.sold ?? 0n, proceeds: (change.sold ?? 0n) / 100_000n });
+  const offered = (m: ReturnType<typeof mandate>, viewer: string | null, now = NOW) => { const { cancel, close } = mandateActions(m, viewer, now, devSAMO); return { cancel, close }; };
+
+  it("open with tokens unsold: the owner may cancel, and close when no block is out", () => {
+    expect(offered(mandate(MandateStatus.Open), OWNER)).toEqual({ cancel: true, close: true });
+    // In auction: the block is out of the vault, so the program refuses a close (ListingLive).
+    expect(offered(mandate(MandateStatus.Listed, { live: 1 }), OWNER)).toEqual({ cancel: true, close: false });
+    expect(mandateActions(mandate(MandateStatus.Listed, { live: 1 }), OWNER, NOW, devSAMO).notes).toEqual([
+      "“Cancel the mandate” stops the sale: the agent lists and slices nothing more, and an auction still running clears as unsold. The unsold tokens and the proceeds stay in the mandate’s vault until the mandate is closed.",
+      "A block is out at auction, so the mandate cannot be closed yet. It can be once the block is back in the vault.",
+    ]);
+    // Anyone else, and nobody: the program wants the owner's signature until the mandate expires.
+    for (const viewer of [STRANGER, null]) for (const status of [MandateStatus.Open, MandateStatus.Listed, MandateStatus.Working]) expect(offered(mandate(status), viewer)).toEqual({ cancel: false, close: false });
+    expect(mandateActions(mandate(MandateStatus.Open), null, NOW, devSAMO).notes).toEqual(["Connect the owner’s wallet to cancel or close. Closing pays 5 devSAMO unsold and 0 devUSDC of proceeds to the owner’s wallet."]);
+  });
+
+  it("working: cancel and close, and the close note says what leaves the vault", () => {
+    const working = mandate(MandateStatus.Working, { sold: 3n * TOKEN });
+    expect(offered(working, OWNER)).toEqual({ cancel: true, close: true });
+    expect(mandateActions(working, OWNER, NOW, devSAMO).notes[1]).toBe("“Close and pay out” sends 2 devSAMO unsold and 0.03 devUSDC of proceeds from the mandate’s vault to your wallet and ends the mandate. It cannot be reopened.");
+    // Without the token's decimals the amount is not written in atoms.
+    expect(mandateActions(working, OWNER, NOW, null).notes[1]).toContain("sends the unsold tokens and 0.03 devUSDC of proceeds");
+  });
+
+  it("fully sold: nothing is left to cancel, only the proceeds to take", () => {
+    const sold = mandate(MandateStatus.Working, { sold: 5n * TOKEN });
+    expect(offered(sold, OWNER)).toEqual({ cancel: false, close: true });
+    expect(mandateActions(sold, OWNER, NOW, devSAMO).notes).toEqual([
+      "The whole block is sold, so there is nothing to cancel.",
+      "“Close and pay out” sends the 0.05 devUSDC of proceeds from the mandate’s vault to your wallet and ends the mandate. It cannot be reopened.",
+    ]);
+    expect(mandateActions(sold, null, NOW, devSAMO).notes[1]).toBe("Connect the owner’s wallet to close. Closing pays the 0.05 devUSDC of proceeds to the owner’s wallet.");
+    // Sold in the auction and not yet back in the vault.
+    expect(offered(mandate(MandateStatus.Listed, { sold: 5n * TOKEN, live: 1 }), OWNER)).toEqual({ cancel: false, close: false });
+  });
+
+  it("cancelled: not offered twice; close once every block is back", () => {
+    expect(offered(mandate(MandateStatus.Cancelled), OWNER)).toEqual({ cancel: false, close: true });
+    expect(offered(mandate(MandateStatus.Cancelled, { live: 1 }), OWNER)).toEqual({ cancel: false, close: false });
+    expect(offered(mandate(MandateStatus.Cancelled), STRANGER)).toEqual({ cancel: false, close: false });
+    expect(mandateActions(mandate(MandateStatus.Cancelled), OWNER, NOW, devSAMO).notes[0]).toBe("Cancelled: the agent lists and slices nothing more.");
+  });
+
+  it("expired: nothing left to cancel, and any wallet may close for the owner", () => {
+    const expired = mandate(MandateStatus.Working, { sold: 3n * TOKEN });
+    expect(offered(expired, OWNER, NOW + 3600)).toEqual({ cancel: false, close: true });
+    expect(offered(expired, STRANGER, NOW + 3600)).toEqual({ cancel: false, close: true });
+    expect(offered(expired, STRANGER, NOW + 3599)).toEqual({ cancel: false, close: false });
+    expect(offered(expired, null, NOW + 3600)).toEqual({ cancel: false, close: false });
+    expect(offered(mandate(MandateStatus.Listed, { live: 1 }), OWNER, NOW + 3600)).toEqual({ cancel: false, close: false });
+    expect(mandateActions(expired, STRANGER, NOW + 3600, devSAMO).notes).toEqual([
+      "Expired: the agent lists and slices nothing more, and an auction still running clears as unsold. There is nothing left to cancel.",
+      "Any wallet may close an expired mandate. “Close and pay out” sends 2 devSAMO unsold and 0.03 devUSDC of proceeds to the owner’s wallet, not to yours, and ends the mandate.",
+    ]);
+  });
+
+  it("closed: nothing is offered to anyone", () => {
+    for (const viewer of [OWNER, STRANGER, null]) for (const now of [NOW, NOW + 99_999]) {
+      expect(mandateActions(mandate(MandateStatus.Closed, { sold: 5n * TOKEN }), viewer, now, devSAMO)).toEqual({ cancel: false, close: false, notes: ["Closed: the vault was paid out to the owner’s wallet. Nothing is left to cancel or close."] });
+    }
   });
 });

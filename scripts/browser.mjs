@@ -13,8 +13,12 @@
 // What it covers: the overview with a live, a silent and an unreachable
 // agent; the seller form refusing while the agent is silent; the starter
 // kit; create, cancel and close signed through the Wallet Standard by a key
-// made for this run (each signature is verified here); a mandate page with
-// decisions; a report with its trail.
+// made for this run (each signature is verified here), with the buttons each
+// state offers; a mandate page with decisions, their amounts in whole tokens
+// and a failed step's cause; a report with its trail in three states: it
+// agrees with the mandate account, it is behind an open mandate (and stays
+// behind past a few polls, on a fake clock), its fills do not add up on a
+// closed one.
 // What it cannot cover: a real wallet extension, and Solana devnet itself.
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
@@ -55,7 +59,7 @@ const DAY = 86_400;
 const L = fixture.layouts;
 
 /** What the canned services answer, changed between scenes. */
-const world = { seller: "live", auction: "settled", funded: false, kits: 1, own: null, sent: [] };
+const world = { seller: "live", auction: "settled", report: "agrees", funded: false, kits: 1, own: null, sent: [] };
 
 /** A sample's bytes with some fields set (offsets from the fixture's own layouts). */
 function sample(name, layout, { times = {}, bytes = {}, amounts = {}, counts = {} } = {}) {
@@ -89,7 +93,9 @@ function accounts() {
     // The sample mandate sold 400 at auction and 50 in a slice. While its auction is open it has sold nothing yet.
     [MANDATE]: held(sample("mandate", "Mandate", {
       times: { expiry: now() + 3 * DAY, created_at: now() - DAY, last_slice_at: now() - 2 * 3600 },
-      ...(open ? { bytes: { status: MandateStatus.Listed, live: 1 }, amounts: { qty_sold: 0, proceeds: 0 } } : {}),
+      ...(open ? { bytes: { status: MandateStatus.Listed, live: 1 }, amounts: { qty_sold: 0, proceeds: 0 } }
+        // The report whose fills do not add up belongs to a mandate its owner has closed.
+        : world.report === "disputed" ? { bytes: { status: MandateStatus.Closed } } : {}),
     })),
     [LISTING]: held(open
       ? sample("listingOpen", "Listing", { times: { deadline: now() + 240, reveal_until: now() + 300 }, bytes: { mode: 1 } })
@@ -195,17 +201,26 @@ function heartbeat() {
   return { interval_seconds: 300, rows, seller_down_since: down ? rows[down - 1].at : null, house_down_since: null };
 }
 
+// "disputed": the slice's proceeds logged as 0, as the hosted agent did on 14 Dec 2026.
 const fills = () => [
-  { ts: now() - 6 * 3600, kind: "auction", qty: "400000000000", usdc: "480000000", tx_sig: sig("Settle") },
-  { ts: now() - 2 * 3600, kind: "slice", qty: "50000000000", usdc: "45000000", tx_sig: sig("Slice") },
+  { ts: now() - 6 * 3600, kind: "auction", qty: "400000000000", usdc: "480000000", tx_sig: sig("Settle"), source: "log" },
+  { ts: now() - 2 * 3600, kind: "slice", qty: "50000000000", ...(world.report === "disputed" ? { usdc: "0", source: "log" } : { usdc: "45000000", source: "chain" }), tx_sig: sig("Slice") },
 ];
+const RETRY = "The step could not be completed; it is tried again after a wait that doubles each time";
+const SLICE = "Slice: a tenth of net buying, capped by the owner's maximum, only under 50 bps of impact and at or above the minimum price";
+const REFUSED = "the RPC refused the transaction: custom program error 0x1771";
 const decision = (id, ago, kind, rule, text, inputs, output, tx_sig = null) => ({ id, mandate: MANDATE, ts: now() - ago, kind, inputs, rule, output, tx_sig, text });
 const decisions = () => [
   decision(1, 7 * 3600, "list", "List the whole remainder as one block in a sealed-bid auction", "The pool would pay about 958 devUSDC for 1,000 tokens at once, so the whole block goes to a 60 minute sealed-bid auction instead.", { mid_px: 1_180_000, dump_px: 958_653 }, { action: "list", block_qty: 1_000_000_000_000, minutes: 60 }, sig("List")),
-  decision(2, 7 * 3600 - 60, "open", "Open the auction; the program sets the reserve to the higher of the owner's minimum and the dump price", "Bids are taken for the next hour.", {}, { action: "open", listing: LISTING }, sig("Open")),
+  // A failed step as the agent logged it before it recorded causes, then one that carries its cause.
+  decision(7, 7 * 3600 - 30, "failed", RETRY, `${RETRY}. tried again in 15 seconds.`, {}, { attempted: { action: "open" }, retry_in: 15 }),
+  // Amounts in atoms and a time in unix seconds, as the agent's stored sentences have them.
+  decision(2, 7 * 3600 - 60, "open", "Open the auction; the program sets the reserve to the higher of the owner's minimum and the dump price", "Open the auction; the program sets the reserve to the higher of the owner's minimum and the dump price. block 1000000000000 token atoms; bids close at unix time 1797261309.", {}, { action: "open", listing: LISTING }, sig("Open")),
   decision(3, 6 * 3600, "clear", "Clear the auction: the highest bid at or above the reserve wins", "One bid cleared the reserve: 400 tokens at 1.20.", {}, { action: "clear", listing: LISTING }, sig("Clear")),
   decision(4, 6 * 3600 - 30, "settle", "Settle: tokens to the winner and its payment to the listing", "The winner was paid its tokens and the listing its 480 devUSDC.", {}, { action: "settle", listing: LISTING, winner: BIDDER }, sig("Settle")),
-  decision(5, 2 * 3600, "slice", "Slice: a tenth of net buying, capped by the owner's maximum, only under 50 bps of impact and at or above the minimum price", "Buyers took about 500 tokens in five minutes, so 50 were sold into that, for 45 devUSDC.", { net_buy_qty: 500_000_000_000 }, { action: "slice", qty: 50_000_000_000, usdc: 45_000_000 }, sig("Slice")),
+  decision(8, 3 * 3600, "failed", RETRY, `${RETRY}. because ${REFUSED}; tried again in 15 seconds.`, {}, { attempted: { action: "slice" }, retry_in: 15, error: REFUSED }),
+  // The slice as the hosted agent logged its first one: proceeds 0. The report's fill for the same transaction has the amount from the chain.
+  decision(5, 2 * 3600, "slice", SLICE, `${SLICE}. slice 50000000000 token atoms; net buying in the last 5 minutes 500000000000 token atoms; share of net buying sold 10%; price impact in bps 5; impact limit in bps 50; quote after slippage 44550000 USDC atoms; least the swap may pay 44550000 USDC atoms; received 0 USDC atoms.`, { net_buy_qty: 500_000_000_000 }, { action: "slice", qty: 50_000_000_000, usdc: 0 }, sig("Slice")),
   decision(6, 600, "wait", "Wait: no rule allows a step now", "Nobody is buying on balance, so there is nothing to sell into.", {}, { action: "wait", why: { why: "no_slice" } }),
 ];
 /** Twelve steps that sent a transaction and three that did not: the overview lists the latest ten of the twelve. */
@@ -214,6 +229,8 @@ const activity = () => Array.from({ length: 15 }, (_, i) =>
 const report = () => ({
   qty_total: "1000000000000", qty_sold: "450000000000", proceeds: "525000000", sold_in_auction: "400000000000", sold_in_slices: "50000000000",
   achieved_px: "1166666", dump_px: "958653", dump_qty: 1_000_000_000_000, difference_bps: 2169, fills: fills(),
+  // "behind": built before the slice landed, while the mandate account already counts it.
+  ...(world.report === "behind" ? { qty_sold: "400000000000", proceeds: "480000000", sold_in_slices: 0, achieved_px: 1_200_000, difference_bps: 2517, fills: fills().slice(0, 1) } : {}),
   line: Array.from({ length: 24 }, (_, i) => [now() - (24 - i) * 1200, Math.round(1_180_000 + 40_000 * Math.sin(i / 3))]),
   note: "The dump estimate assumes one constant-product pool at the price measured when the block was listed.",
 });
@@ -266,7 +283,7 @@ function api(method, url, body) {
     : settled ? trail() : { mandate: id, read_at: now(), truncated: false, pending: own ? 0 : 3, trail: own ? [] : trail().trail.slice(0, 1) });
 }
 
-const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".txt": "text/plain", ".json": "application/json", ".otf": "font/otf", ".woff2": "font/woff2", ".svg": "image/svg+xml" };
+const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".txt": "text/plain", ".json": "application/json", ".otf": "font/otf", ".woff2": "font/woff2", ".svg": "image/svg+xml", ".ico": "image/x-icon" };
 /** A file of the export, found the way Cloudflare's assets find it: the path, `<path>.html`, `<path>/index.html`. */
 function asset(pathname) {
   const clean = normalize(decodeURIComponent(pathname)).replace(/^([/\\]|\.\.)+/, "");
@@ -333,6 +350,10 @@ try {
       assert(scroll <= inner, `${name} at ${width}px is ${scroll}px wide`);
       const body = await page.evaluate(() => document.body.innerText);
       assert(!/\bAI\b|simulat|rehears|\bFIXT\b/i.test(body), `${name} uses a word this build may not: ${body.match(/\bAI\b|simulat\w*|rehears\w*|\bFIXT\b/i)?.[0]}`);
+      // An amount is in whole tokens under the token's own name: never a count of atoms, never "USDC" for the test dollar
+      // (the two places that may say USDC are "not Circle USDC" and the mainnet reference pair).
+      assert(!/\d (?:[A-Za-z]+ ){0,2}atoms\b/.test(body), `${name} shows raw atoms: ${body.match(/\d+ (?:[A-Za-z]+ ){0,2}atoms\b/)?.[0]}`);
+      assert(!/(?<!Circle )(?<!\/)\bUSDC\b/.test(body), `${name} calls the test dollar USDC: ${body.match(/.{0,40}(?<!Circle )(?<!\/)\bUSDC\b/)?.[0]}`);
       assert.deepEqual(errors, [], `${name} at ${width}px`);
       assert.deepEqual(failures.map(String), [], `${name} at ${width}px`);
       if (shots) await page.screenshot({ path: join(shots, `${name}-${width}.png`), fullPage: true, animations: "disabled" });
@@ -413,10 +434,26 @@ try {
     await text(/Auction 40% · Slices 5%/);
     await text("Sold a slice", { exact: true });
     await text("525 devUSDC", { exact: true });
-    await page.locator(".events li").nth(5).waitFor();
-    assert.equal(await page.locator(".events li").count(), 6);
-    assert.equal(await page.locator(".events .tag", { hasText: "Rule text" }).count(), 6);
+    await page.locator(".events li").nth(7).waitFor();
+    assert.equal(await page.locator(".events li").count(), 8);
+    assert.equal(await page.locator(".events .tag", { hasText: "Rule text" }).count(), 8);
     assert.equal(await page.locator(".events a[href^='https://explorer.solana.com/tx/']").count(), 5);
+    // The agent's stored sentence is in atoms; the page writes whole tokens with their symbols, and the rule once.
+    const slice = await page.locator(".events li", { hasText: "Sold a slice" }).innerText();
+    assert(slice.includes("slice 50 devTEST; net buying in the last 5 minutes 500 devTEST;"), slice);
+    assert(slice.includes("quote after slippage 44.55 devUSDC; least the swap may pay 44.55 devUSDC; received 0 devUSDC."), slice);
+    // The row was logged with 0; its transaction paid 45. The page says both and which one counts.
+    assert(slice.includes("On Solana this slice’s transaction paid the vault 45 devUSDC: the agent read that from the transaction afterwards. Its row was logged with 0 devUSDC, and the chain’s figure is the one that counts."), slice);
+    assert.equal(await page.locator(".events li .risk").count(), 1);
+    assert.equal(slice.split(SLICE).length - 1, 1, "the rule is not printed a second time under its own sentence");
+    await text("block 1000 devTEST; bids close at 2026-12-14 15:15 UTC.", { exact: false });
+    // A failed step: the cause when the row carries one (its sentence says it, so once), and that there is none when it does not.
+    assert.equal(await page.locator(".events li", { hasText: "Cause not recorded." }).count(), 1);
+    assert.equal(await page.locator(".events li", { hasText: `because ${REFUSED}; tried again in 15 seconds.` }).count(), 1);
+    assert.equal(await page.getByText(`Cause: ${REFUSED}`).count(), 0);
+    // The connected wallet is not the owner, the mandate has not expired: no button, and the reason.
+    await text("This wallet is not the owner’s. Only the owner can cancel or close before the mandate expires; after that any wallet may close it, and the owner is paid.");
+    assert.equal(await page.getByRole("button", { name: /Cancel the mandate|Close and pay out/ }).count(), 0);
     await scene("mandate");
 
     // Its report: the figures, the chart with the pool price line, the trail read from Solana, the file.
@@ -439,13 +476,60 @@ try {
     assert.equal(await page.locator("table.trail a[href^='https://explorer.solana.com/tx/'][href$='?cluster=devnet']").count(), 15);
     assert.equal(await page.locator("table.trail tr", { hasText: "Failed on chain" }).count(), 1);
     await text("No Broker instruction (a token transfer)");
-    assert.equal(await page.locator("table.decisions tbody tr").count(), 6);
+    assert.equal(await page.locator("table.decisions tbody tr").count(), 8);
+    // In the table a row's sentence is folded away, so a failed step's cause is in the row itself.
+    assert.equal(await page.locator("table.decisions tr", { hasText: `Cause: ${REFUSED}` }).count(), 1);
+    assert.equal(await page.locator("table.decisions tr", { hasText: "Cause not recorded." }).count(), 1);
+    // The report agrees with the mandate account: no standing note, and the logged fills add up to the account's totals.
+    assert.equal(await page.locator("p.risk[role='note']").count(), 0);
+    assert.equal(await page.getByText("Checking again").count(), 0);
+    assert.equal(await page.locator("section[aria-labelledby='fills'] tbody tr").count(), 2);
+    // Each amount says where the agent took it from: its own row, or the fill's transaction on Solana.
+    assert.deepEqual(await page.locator("section[aria-labelledby='fills'] td[data-label='Received']").allInnerTexts().then((cells) => cells.map((cell) => cell.toLowerCase().replace(/\s+/g, " "))), ["480 devusdc log", "45 devusdc chain"]);
+    await text("These fills add up to 450 devTEST for 525 devUSDC. The mandate account on Solana: 450 devTEST sold for 525 devUSDC.");
     const [download] = await Promise.all([page.waitForEvent("download"), page.getByRole("button", { name: "Download 2 logged fills (CSV)" }).click()]);
     const csv = readFileSync(await download.path(), "utf8").split("\r\n");
     assert.equal(csv[0], "time_utc,kind,tokens,devusdc,transaction");
     assert.equal(csv.length, 4);
     assert(csv[1].endsWith(`,auction,400,480,${sig("Settle")}`), csv[1]);
     await scene("report");
+
+    // The same sale on a mandate its owner has closed, with the slice's proceeds logged as 0: the report is still
+    // drawn from the account's totals, says which two figures disagree and by how much, and promises nothing.
+    world.report = "disputed";
+    await page.goto(`${site}/m/report?id=${MANDATE}`);
+    await text("The mandate account on Solana has received 525 devUSDC. The fills in the seller agent’s log add up to 480 devUSDC, which is 45 devUSDC less. The chain’s figure is the one that counts: the totals and the price comparison on this page come from the mandate account. The fills are listed as the agent logged them, and their prices are left off the chart.");
+    await text("+21.69%");
+    await text("450 devTEST sold", { exact: true });
+    await page.locator("svg polyline").waitFor({ state: "attached" });
+    assert.equal(await page.locator("svg circle").count(), 0, "no fill price is drawn from amounts that do not add up");
+    assert.equal(await page.locator("section[aria-labelledby='fills'] tbody tr").count(), 2);
+    assert.deepEqual(await page.locator("section[aria-labelledby='fills'] td[data-label='Received']").allInnerTexts().then((cells) => cells.map((cell) => cell.toLowerCase().replace(/\s+/g, " "))), ["480 devusdc log", "0 devusdc log"]);
+    await text("These fills add up to 450 devTEST for 480 devUSDC. The mandate account on Solana: 450 devTEST sold for 525 devUSDC.");
+    await page.locator("table.trail tbody tr").nth(14).waitFor();
+    assert.equal(await page.getByText("Checking again").count(), 0);
+    await scene("report-disputed");
+    // Its mandate page: closed, so no button for anyone, and it says so.
+    await page.goto(`${site}/m?id=${MANDATE}`);
+    await text("Closed: the vault was paid out to the owner’s wallet. Nothing is left to cancel or close.");
+    assert.equal(await page.getByRole("button", { name: /Cancel the mandate|Close and pay out/ }).count(), 0);
+
+    // An open mandate whose report was built before the last slice: held back, with both sets of totals and a promise
+    // to check again. The promise ends: 50 seconds on (a fake clock), the page says which figures count instead.
+    world.report = "behind";
+    await page.clock.install();
+    await page.goto(`${site}/m/report?id=${MANDATE}`);
+    await page.getByRole("status").filter({ hasText: "The seller agent’s report and the mandate account give different totals. The report: 400 of 1,000 devTEST sold for 480 devUSDC. The account on Solana: 450 of 1,000 devTEST sold for 525 devUSDC. The mandate is still being worked and the report can be a step behind, so it is not shown yet. Checking again every 15 seconds. The totals below are read from the mandate account on Solana." }).waitFor();
+    await text("450 of 1,000 devTEST", { exact: true });
+    assert.equal(await page.locator(".figures").count(), 0);
+    await page.locator("table.trail tbody tr").nth(14).waitFor();
+    await scene("report-behind");
+    await page.clock.fastForward(50_000);
+    await page.getByRole("note").filter({ hasText: "The chain’s figures are the ones that count. The agent’s price comparison was worked out from its own totals, so it is not shown." }).waitFor();
+    assert.equal(await page.getByText("Checking again").count(), 0);
+    assert.equal(await page.locator(".figures").count(), 0);
+    await scene("report-outlasted");
+    world.report = "agrees";
 
     await context.close();
   }
@@ -510,10 +594,18 @@ try {
   assert.equal(world.own.minPx, 1_121_000n);
   await text("Waiting for the agent", { exact: true });
   await text("The agent has logged nothing for this mandate yet.");
+  // Open, nothing sold, the owner connected: both buttons, each with what it does to the tokens and the proceeds.
+  await text("“Cancel the mandate” stops the sale: the agent lists and slices nothing more, and an auction still running clears as unsold. The unsold tokens and the proceeds stay in the mandate’s vault until the mandate is closed.");
+  await text("“Close and pay out” sends 5 devTEST unsold and 0 devUSDC of proceeds from the mandate’s vault to your wallet and ends the mandate. It cannot be reopened.");
   await page.getByRole("button", { name: "Cancel the mandate" }).click();
   await text("Cancelled", { exact: true });
+  // Cancelled: not offered again; closing is what is left.
+  await text("Cancelled: the agent lists and slices nothing more.");
+  assert.equal(await page.getByRole("button", { name: "Cancel the mandate" }).count(), 0);
   await page.getByRole("button", { name: "Close and pay out" }).click();
   await text("Closed", { exact: true });
+  await text("Closed: the vault was paid out to the owner’s wallet. Nothing is left to cancel or close.");
+  assert.equal(await page.getByRole("button", { name: /Cancel the mandate|Close and pay out/ }).count(), 0);
   assert.deepEqual(world.sent, [Opcode.CREATE_MANDATE, Opcode.CANCEL_MANDATE, Opcode.CLOSE_MANDATE]);
 
   // The overview lists that wallet's mandate, read from the program's accounts.

@@ -123,7 +123,7 @@ function MandateForm({ markets }: { markets: Market[] }) {
             ? <DepthChart depth={pool.depth} qty={quantity} decimals={pool.decimals} devnet />
             : <h2>{pool ? "Enter a quantity to estimate a sale" : "No current pool measurement"}</h2>}
           {pool
-            ? <p>Pool price {formatQuotePx(BigInt(pool.depth.midPx), pool.decimals)}. Virtual depth {tokens(BigInt(pool.depth.rToken))} against {formatQuote(BigInt(pool.depth.rUsdc), 0)}. Net buying in the last five minutes: {tokens(pool.flow)}. Measured by the agent {span(now - pool.measuredAt)} ago.</p>
+            ? <p>Pool price {formatQuotePx(BigInt(pool.depth.midPx), pool.decimals)}. Virtual depth {formatUnits(BigInt(pool.depth.rToken), pool.decimals, 0)} {market.symbol} against {formatQuote(BigInt(pool.depth.rUsdc), 0)}. Net buying in the last five minutes: {tokens(pool.flow)}. Measured by the agent {span(now - pool.measuredAt)} ago.</p>
             : <p role="status">{measured as string} Estimates and signing wait for a fresh one.</p>}
         </div>
         {pool && quantity && dump && <p className="muted">Dumping {tokens(quantity)} at once would return about {formatQuote(dump.usdc)}: a constant-product estimate on the pool’s virtual reserves at its current price, the same numbers the agent’s rules use.</p>}
@@ -131,7 +131,7 @@ function MandateForm({ markets }: { markets: Market[] }) {
         {values && nominal === null && <p className="error">The total at your price floor exceeds the {QUOTE} limit. Reduce the quantity or price.</p>}
         {values && nominal !== null && decimals !== null && <dl className="terms">
           <div><dt>Floor per token</dt><dd>{formatQuotePx(values.minPx, decimals, 15)}</dd></div>
-          <div><dt>Full sale at floor</dt><dd>{formatQuote(nominal)}</dd></div>
+          <div><dt>Full sale at floor</dt><dd>{formatQuote(nominal, 6)}</dd></div>
           <div><dt>Slice cap</dt><dd>{values.maxSliceQty ? `${tokens(values.maxSliceQty)} every ${values.minGap}s` : "Auction only"}</dd></div>
         </dl>}
         {pool && values && values.minPx > BigInt(pool.depth.midPx) && <p className="risk">Your minimum is above the pool price. Some or all tokens may remain unsold.</p>}

@@ -6,10 +6,28 @@ Next.js app router pages, exported as static files. The pages run on Solana devn
 | --- | --- | --- |
 | Overview `/` | `app/page.tsx` | the connected wallet's mandates; the seller and house agents (last tick, balances, the Worker's heartbeat with a "down since" line); the devnet markets with pool links; open auctions read from the program's accounts; the latest ten agent transactions; the mainnet reference panel |
 | New mandate `/new` | `app/new/page.tsx` | a token chosen from the agent's markets (`/new?mint=<address>` preselects one), pool price, virtual depth, five-minute net buying, the dump estimate and the slice preflight from the same measurement, the starter kit for an empty wallet, one Sign button |
-| Mandate `/m?id=<address>` | `app/m/page.tsx` | totals, the live auction as a countdown with its bid count, the agent's decisions (each labelled "Rule text"), Cancel and Close |
-| Report `/m/report?id=<address>` | `app/m/report/page.tsx` | achieved price against the dump estimate, each fill against the pool price line, the table "Every transaction, read from Solana", the fills as CSV |
+| Mandate `/m?id=<address>` | `app/m/page.tsx` | totals, the live auction as a countdown with its bid count, the agent's decisions (each labelled "Rule text", a failed step with its cause or "Cause not recorded."), and the buttons the program would accept in the mandate's state, each with what it does to the tokens and the proceeds |
+| Report `/m/report?id=<address>` | `app/m/report/page.tsx` | achieved price against the dump estimate, each fill against the pool price line, the fills the agent logged, the table "Every transaction, read from Solana", the fills as CSV |
 
-`features/chain.ts` reads the program through `/rpc` and the agents through `/v1`, and builds the three transactions an owner signs. `features/model.ts` is everything the pages say, as pure functions. `features/execution.ts` checks the agent's report against the mandate account before it is shown. `features/wallets.ts` finds Wallet Standard wallets. `features/use-broker.ts` are the polling hooks.
+`features/chain.ts` reads the program through `/rpc` and the agents through `/v1`, and builds the three transactions an owner signs. `features/model.ts` is everything the pages say, as pure functions. `features/execution.ts` checks the agent's report against the mandate account before it is shown (below). `features/wallets.ts` finds Wallet Standard wallets. `features/use-broker.ts` are the polling hooks.
+
+## The report and the mandate account
+
+The mandate account on Solana is the figure that counts. `reconcile` compares the agent's report with it and `readReport` decides what the page shows:
+
+| The report | The page |
+| --- | --- |
+| agrees with the account | the report |
+| lacks a fill for some of what was sold | the report, with "Some fills are missing from the agent's log" |
+| gives other totals than the account, or its fills' devUSDC do not add up to the account's proceeds, while the mandate is open | the account's totals only, both figures, and "Checking again every 15 seconds": the report can be a step behind |
+| the same after 45 seconds (three polls), or on a closed mandate | no promise. Totals that differ: the account's totals only, with both sets of totals. Fills that do not add up: the report drawn from the account's totals, with the two figures and their difference, the fills listed as logged and no fill price on the chart |
+| contradicts itself (a malformed figure, a price that does not follow from its totals) | the account's totals only, and that the report is not shown |
+
+The price comparison rests on the account's totals and the estimate made at listing, never on the fills, which is why fills that do not add up do not hide it.
+
+## Buttons on a mandate
+
+`mandateActions` in `features/model.ts`, by the program's rules (`programs/broker/src/mandate.rs`): close is for the owner at any time and for any wallet once the mandate has expired, never while a block is out at auction and never twice. The program accepts a cancel in every state but closed; the page offers it only where it stops something (tokens unsold, not cancelled already, not expired). A fully sold, cancelled, expired or closed mandate has no Cancel button and says why.
 
 ## What the app refuses
 
@@ -20,7 +38,7 @@ Next.js app router pages, exported as static files. The pages run on Solana devn
 
 ## Wording
 
-Amounts are written in devUSDC, Orca's devnet test dollar, never with a dollar sign; the dollar sign appears only in the mainnet reference panel, which is marked "Mainnet data from CoinGecko. Not used for execution." Every sentence from the agent is labelled "Rule text": no model writes any text in this build, and the sentence-to-form draft is not in it. Bidding from the site is not in it either: the mandate page says so.
+Amounts are written in devUSDC, Orca's devnet test dollar, never with a dollar sign; the dollar sign appears only in the mainnet reference panel, which is marked "Mainnet data from CoinGecko. Not used for execution." Every sentence from the agent is labelled "Rule text": no model writes any text in this build, and the sentence-to-form draft is not in it. Amounts are in whole tokens with the token's symbol, never in atoms. The agent's sentences written before 14 Dec 2026 count in atoms ("2002 USDC atoms"); `decisionText` rewrites those phrases exactly for display and leaves every other word alone, and the stored record under "Inputs and outcome" stays as the agent wrote it. A slice whose row was logged with another amount than its transaction paid (the report's fill for that transaction, marked `chain`) gets a line under it with both figures. Bidding from the site is not in it either: the mandate page says so.
 
 ## Build values
 

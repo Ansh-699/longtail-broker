@@ -49,6 +49,20 @@ node deploy/cloudflare/prepare.mjs
 
 `prepare.mjs` reads the program from `wrangler.json`, builds the web app for devnet (`next build`, static export to `web/out`), copies it to `deploy/cloudflare/public` with the `_headers` file, and fails (removing that folder) if a page is missing, if no built file names the program, or if any file still contains `rehearsal`, `Simulate a sale` or `FIXT`. `NEXT_PUBLIC_USDC_MINT` defaults to devUSDC. The build needs no key and no network.
 
+## Content security policy
+
+`prepare.mjs` writes one policy into `public/_headers`, for every static file:
+
+```
+default-src 'none'; script-src 'self' 'unsafe-inline' https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' https://cloudflareinsights.com; frame-ancestors 'none'; base-uri 'none'; form-action 'none'
+```
+
+Everything is the site's own origin except two sources, both for Cloudflare Web Analytics. It is switched on for the zone, so Cloudflare adds its beacon script (`https://static.cloudflareinsights.com/beacon.min.js/...`) to every page it serves. Up to the version deployed on 14 Dec 2026 the policy blocked that script, and every page logged a policy error in the browser's console. The policy now allows that one script origin and the beacon's reporting endpoint, `https://cloudflareinsights.com`, and nothing wider: no other script host, no frame, no outside font or image, and none of Privy's hosts. `'unsafe-inline'` is there for the inline scripts and styles of Next's static export.
+
+Not yet seen on the deployed site: this policy was written and packaged locally, and no deployment has carried it. Cloudflare's documentation says a beacon that Cloudflare injects itself reports to the site's own `/cdn-cgi/rum`, which `'self'` covers, and that `cloudflareinsights.com` is the endpoint of a beacon embedded by hand. Both are allowed so the beacon cannot fail either way. After the next deployment, open a page with the console and the network tab: the console should show no policy error, and if the beacon posts only to `/cdn-cgi/rum`, remove `https://cloudflareinsights.com` from `connect-src`.
+
+The other way to a clean console is to switch Web Analytics off for the zone in the Cloudflare dashboard. Then remove both sources.
+
 ## Deploy and verify
 
 ```sh
