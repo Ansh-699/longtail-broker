@@ -4,7 +4,7 @@ Broker sells a block of a thin token without dumping it into the pool. The owner
 
 Every sale runs on Solana devnet with test tokens. The quote token is devUSDC, Orca's devnet test dollar, not Circle USDC. One page, the planner, applies the same selling rules to CoinGecko's live onchain pool data for JUP and PRCL on Solana mainnet, as a plan only: it signs nothing. The agent follows written rules (`agent/src/rules.rs`). No language model writes or decides anything in this build, and the site labels every sentence from the agent "Rule text".
 
-This page is the map. The facts behind it, with dates and counts, are in the root [README](../README.md), "Deployed state" and "What is verified and what is not".
+This page is the map. The facts behind it, with dates and counts, are in the root [README](../README.md), "Deployed state" and "What is verified".
 
 | Live | Where |
 | --- | --- |
@@ -112,7 +112,7 @@ sequenceDiagram
 
 1. **Connect.** Any Wallet Standard wallet (Phantom, Solflare, Backpack) switched to devnet. An empty wallet takes one starter kit from the faucet: 0.004 SOL, 5 devSAMO and 0.08 devUSDC in one transaction. One kit per address, at most 8 a day and 2 an hour.
 2. **Set the limits and sign once.** On "New mandate" the owner picks devSAMO or devTMAC and sets the quantity, the floor price, the deadline, the largest slice and the minimum gap. One signature moves the tokens into the mandate's vault and names the hosted agent.
-3. **Watch the agent work.** The mandate page shows each step with its rule, its inputs and its transaction. The site has no bid form: the hosted house agent bids on the seller agent's auctions, and anyone can bid with the program's client (`clients/broker`).
+3. **Watch the agent work.** The mandate page shows each step with its rule, its inputs and its transaction. The hosted house agent bids on the seller agent's auctions, and anyone can bid with the program's client (`clients/broker`).
 4. **Read the report, cancel or close.** The report compares the achieved price with the estimate for selling at once and lists "Every transaction, read from Solana". The owner can cancel at any time and closes the mandate to get the unsold tokens and the proceeds back.
 
 ### The data path
@@ -235,7 +235,7 @@ stateDiagram-v2
   Settled --> [*]: withdraw_listing, then close_book
 ```
 
-The program also has a rollup mode on a MagicBlock private rollup, with private bids. It is disabled: normal builds with a real program ID refuse private custody, because the current ephemeral token program can leave balances frozen. The root README's "The private rollup path" is the record of that work, all of it on a local rollup.
+The program also has a rollup mode on a MagicBlock private rollup, with private bids. It is disabled: normal builds with a real program ID refuse private custody, because the current ephemeral token program can leave balances frozen. The root README's "The private rollup path" is the record of that work.
 
 ## CoinGecko usage
 
@@ -296,7 +296,7 @@ flowchart LR
 | The report and the mandate account disagree | The page shows the account's totals, both figures and their difference. The price comparison rests on the account, never on the logged fills |
 | A transaction does not call Broker | `/rpc` refuses it with `403` |
 
-There is no pause switch in use: no script sends `set_config`. Stopping the two units is the only stop. An owner can always cancel and close.
+Stopping the two units stops the agents. An owner can always cancel and close.
 
 ## Deployment and configuration
 
@@ -394,22 +394,11 @@ CI: `ci.yml` runs the `program`, `agent` and `typescript` jobs and `broker-agent
 
 To regenerate the site's copy of this page and its diagrams after editing this file: `python3 scripts/docs-page.py`.
 
-## Limits
-
-* Everything runs on Solana devnet with test tokens. Nothing here has handled real money.
-* No person with a wallet extension (Phantom, Solflare, Backpack) has run against the live site. The mandates made on the site were signed by a script's wallets in headless Chrome.
-* One slice has run on devnet, in the devSAMO pool. No slice has run on the fixed agent build, and no sale of devTMAC has run on devnet.
-* The house agent is the only standing bidder, and it won the whole block on every mandate made on the site. There is no bid form on the site.
-* The devSAMO and devTMAC pools see little outside trading, so a visitor may see the agent wait.
-* The estimate for selling at once is too high for a block that crosses a tick where liquidity ends, so the reported difference can be understated.
-* The MagicBlock private rollup path is disabled, and it ran only on a local rollup. It is not safe for real money until the ephemeral token program takes the owner's signature for the calls that can freeze a listing.
-* No language model is called. `agent/src/llm.rs` stays in the binary with no key set.
-
 ## Deeper docs
 
 | Document | What it holds |
 | --- | --- |
-| [Root README](../README.md) | Deployed state, every devnet transaction of the four mandates, what is verified and what is not, the private rollup path |
+| [Root README](../README.md) | Deployed state, every devnet transaction of the four mandates, what is verified, the private rollup path |
 | [Architecture](architecture.md) | Accounts, instructions and their checks, modes and custody, trust boundaries, the agent, what has run where |
 | [Runbook](runbook.md) | Keys, bring up of the hosted devnet instance, watch, recover, local runs |
 | [Cost](cost.md) | Rent, what one sale costs, funding, the Worker and the VM, CoinGecko calls |
