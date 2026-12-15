@@ -1,5 +1,7 @@
 # Broker · Long Tail AI Agents
 
+Docs: [docs/README.md](docs/README.md), the end-to-end docs with diagrams. The site's Docs page, `/docs`, is built from the same file.
+
 Broker sells a block of a thin token without dumping it into the pool. A seller signs one mandate that names a hosted agent and sets four limits: a minimum price, a largest slice, a minimum gap between slices and a deadline. The agent first offers the whole block in a sealed-bid auction. Bids are commitments (hashes) until the deadline and are revealed after it. What the auction does not sell, the agent works through a real exchange on Solana devnet, Orca Whirlpools, in slices. The program checks every slice after the swap: exactly the slice left the vault, at least the minimum price arrived, and nobody gained authority over a vault. Every action is a devnet transaction that a visitor can open in the explorer.
 
 Every sale runs on Solana devnet with test tokens. The quote token is devUSDC, Orca's devnet test dollar, not Circle USDC. One page, the planner at https://broker.ansht.in/plan, applies the same selling rules to CoinGecko's live on-chain pool data for JUP and PRCL on Solana mainnet. It is a plan only: it signs nothing and has no wallet control. The agent follows written rules (`agent/src/rules.rs`). No language model writes or decides anything in this build, and the site labels every sentence from the agent "Rule text".
