@@ -15,3 +15,5 @@ id.json
 *.sqlite
 *.sqlite-*
 __pycache__/
+# Orca's program: capture.py fetch downloads it, and the public copy does not ship it (Orca License)
+programs/broker/tests/fixtures/orca/whirlpool.so
