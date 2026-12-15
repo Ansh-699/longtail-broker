@@ -258,38 +258,49 @@ cd broker
 
 Both are source snapshots, each with a history of its own. Broker's path dependencies point at `../rollup-kit`, and this tree needs the kit as of 14 Dec 2026 (feed-kit with key files and simulated sends): the revision checked out above, which is the one CI pins.
 
+In the block below, the commands after the installs come in four groups, each after a blank line: the program; the client, the Worker and the web view-model; the agent; and the site, against canned replies.
+
+* The install in `../rollup-kit` builds rollup-kit-web's `dist/`. The install in `web` comes to about 1.1 GB of `node_modules`.
+* The global npm install is MagicBlock's validator package. It carries the real delegation program the rollup tests load.
+* `capture.py fetch` downloads Orca's Whirlpool program for the 4 Orca tests if it is absent, with read-only RPC and no key.
+* `bash scripts/check-custody.sh` runs three builds in LiteSVM, with no wallet or cluster.
+* The `ORCA_LIVE=1` test is read-only, on Solana devnet.
+
 ```sh
 export PATH="$HOME/.local/share/solana/install/active_release/bin:$PATH"
 export CARGO_INCREMENTAL=0
 
-(cd ../rollup-kit && pnpm install --frozen-lockfile)   # builds rollup-kit-web's dist/
+(cd ../rollup-kit && pnpm install --frozen-lockfile)
 pnpm install --frozen-lockfile
-(cd web && pnpm install --frozen-lockfile)             # about 1.1 GB of node_modules
-# MagicBlock's validator package carries the real delegation program the rollup tests load
+(cd web && pnpm install --frozen-lockfile)
 npm install --global @magicblock-labs/ephemeral-validator@2.0.3
 
-# The program
 pnpm build:program && pnpm build:mock-swap
-python3 programs/broker/tests/fixtures/orca/capture.py fetch              # Orca's Whirlpool program for the 4 Orca tests, downloaded if absent: read-only RPC, no key
-REQUIRE_REAL_DLP=1 cargo test -p broker --features runtime-tests          # 117
-bash scripts/check-custody.sh                                             # three builds in LiteSVM, no wallet or cluster
+python3 programs/broker/tests/fixtures/orca/capture.py fetch
+REQUIRE_REAL_DLP=1 cargo test -p broker --features runtime-tests
+bash scripts/check-custody.sh
 
-# The client, the Worker and the web view-model
-pnpm test && pnpm typecheck                                               # 161, 1 skipped
+pnpm test && pnpm typecheck
 (cd web && pnpm typecheck)
-ORCA_LIVE=1 pnpm exec vitest run clients/broker/test/orca.test.ts         # read-only, Solana devnet: 12
+ORCA_LIVE=1 pnpm exec vitest run clients/broker/test/orca.test.ts
 
-# The agent
 (cd agent && cargo test && cargo clippy --all-targets -- -D warnings)
 
-# The site, against canned replies
 (cd web && NEXT_TELEMETRY_DISABLED=1 NEXT_PUBLIC_BROKER_PROGRAM_ID=7dJANDkWDDN93tYiC5N7sfbWZEUWD1kGgky7vPfhjDaw \
   NEXT_PUBLIC_USDC_MINT=CktRuQ2mttgRGkXJtyksdKHjUdc2C4TgDzyB98oEzy8 NEXT_PUBLIC_AGENT_ADDRESS=8SFqwqnq4whPhs8icwHA2hQg3hUoN1qrCLK1SBx3WKwe \
   NEXT_PUBLIC_HOUSE_ADDRESS=6TcyBfPdBt1kjsvDZLzmBFnuMaLWiTaAt4RjUr9VA5YD NEXT_PUBLIC_PRIVY_APP_ID= pnpm build --webpack)
-bash scripts/smoke-web.sh                                                 # 6 of 6
-node scripts/browser.mjs                                                  # 45 scenes, then a signed create, cancel and close
+bash scripts/smoke-web.sh
+node scripts/browser.mjs
 pnpm check:secrets
 ```
+
+Expected counts:
+
+* `REQUIRE_REAL_DLP=1 cargo test -p broker --features runtime-tests`: 117.
+* `pnpm test && pnpm typecheck`: 161, 1 skipped.
+* `ORCA_LIVE=1 pnpm exec vitest run clients/broker/test/orca.test.ts`: 12.
+* `bash scripts/smoke-web.sh`: 6 of 6.
+* `node scripts/browser.mjs`: 45 scenes, then a signed create, cancel and close.
 
 The four addresses in the site build are those of `clients/broker/fixtures/broker.json`, which `scripts/browser.mjs` answers for. Nobody holds their keys. Without `BROKER_PROGRAM_ID` the program is built for the placeholder `7dJANDkWDDN93tYiC5N7sfbWZEUWD1kGgky7vPfhjDaw`, which LiteSVM and a local validator load at any address. For a real address use `BROKER_PROGRAM_ID=<base58> pnpm build:program`.
 
@@ -366,38 +377,41 @@ Local tests use generated keys, test mints, synthetic prices and a mock swap ven
 * `scripts/validator-recovery.sh`: one disposable `solana-test-validator`. The Rust buyer is killed after its bid lands and started again before the reveal, the house buyer restarts through an overlapping auction, and the Rust verifier checks every closed mandate. About three minutes.
 * `scripts/devnet-e2e.mjs`, `scripts/agents-e2e.mjs`, `scripts/local-e2e.mjs`: whole mandates on local validators, below.
 
-The counts in the comments below are from 11 to 13 Dec 2026. These runs were not repeated after the agent changed on 14 Dec.
+The counts below are from 11 to 13 Dec 2026. These runs were not repeated after the agent changed on 14 Dec.
 
 ### Local end to end
 
+Start validators only through the kit's launcher: one run at a time on a machine, and a second waits on its lock. A run takes 8.1 GB of disk plus 0.17 GB a minute of `LOCAL_ROLLUP_MINUTES`. Each run below wants a fresh id.
+
+The first lines make throwaway ids and the upgrade authority that `init_config` requires (gitignored). Two runs follow, each after a blank line:
+
+* Local mode (default build) on the launcher's Solana validator.
+* The private path, in a test build with `BROKER_LOCAL_CUSTODY_TESTS=1`. It is for disposable tokens only. Keep this test binary separate from deployment builds.
+
 ```sh
-# Throwaway ids and the upgrade authority init_config requires (gitignored)
 for k in broker mock_swap authority; do solana-keygen new --no-bip39-passphrase --silent -o target/e2e/$k-keypair.json; done
 ID=$(solana-keygen pubkey target/e2e/broker-keypair.json); SWAP=$(solana-keygen pubkey target/e2e/mock_swap-keypair.json)
 AUTH=target/e2e/authority-keypair.json
 cp target/deploy/mock_swap.so target/e2e/
 (cd agent && cargo build)
 export LOCAL_ROLLUP_DIR=<a directory outside the repository>
-# Validators only through the kit's launcher: one run at a time on a machine (a second waits on its lock),
-# 8.1 GB of disk plus 0.17 GB a minute of LOCAL_ROLLUP_MINUTES. Each run below wants a fresh id.
 
-# Local mode (default build) on the launcher's Solana validator
 BROKER_PROGRAM_ID=$ID cargo build-sbf --manifest-path programs/broker/Cargo.toml --features bpf-entrypoint --sbf-out-dir target/e2e
 LOCAL_ROLLUP_MINUTES=12 ../rollup-kit/scripts/local-rollup.sh "$ID=target/e2e/broker.so@$AUTH" "$SWAP=target/e2e/mock_swap.so" -- sh -c "
-  node scripts/devnet-e2e.mjs --program $ID --swap $SWAP --l1 localnet --keypair $AUTH --send"         # 11 of 11
-# (agents-e2e.mjs in local mode the same way, on another id: 13 of 13)
+  node scripts/devnet-e2e.mjs --program $ID --swap $SWAP --l1 localnet --keypair $AUTH --send"
 
-# Disposable tokens only. Keep this test binary separate from deployment builds.
 BROKER_LOCAL_CUSTODY_TESTS=1 BROKER_PROGRAM_ID=$ID cargo build-sbf --manifest-path programs/broker/Cargo.toml --features bpf-entrypoint,per --sbf-out-dir target/e2e
 LOCAL_ROLLUP_PRIVATE=1 LOCAL_ROLLUP_CRANKER=1 LOCAL_ROLLUP_MINUTES=12 ../rollup-kit/scripts/local-rollup.sh "$ID=target/e2e/broker.so@$AUTH" "$SWAP=target/e2e/mock_swap.so" -- \
-  node scripts/local-e2e.mjs --program $ID --swap $SWAP --authority $AUTH --send [--crank]     # 63 of 63, 65 of 65 with --crank
-# --squat: a stranger funds the old fixed addresses first (68 of 68); --strand: it sends the custodian's eata
-# back into the rollup (48 of 49: the release form is refused); --stranger-permission: it puts a permission on
-# the escrow's eata (45 of 45). Each wants a fresh program id
-# The agent driving it (another fresh id):
-#   node scripts/agents-e2e.mjs --private --program $ID --swap $SWAP --l1 localnet --authority $AUTH \
-#     --agent-bin <target dir>/debug/broker-agent --data-dir <empty directory>                    # 11 of 11
+  node scripts/local-e2e.mjs --program $ID --swap $SWAP --authority $AUTH --send [--crank]
 ```
+
+Local mode gave 11 of 11 with `devnet-e2e.mjs`. `agents-e2e.mjs` runs in local mode the same way, on another id: 13 of 13. The private path gave 63 of 63 with `local-e2e.mjs`, and 65 of 65 with `--crank`. Three more flags of `local-e2e.mjs` each want a fresh program id:
+
+* `--squat`: a stranger funds the old fixed addresses first. 68 of 68.
+* `--strand`: a stranger sends the custodian's eata back into the rollup. 48 of 49: the release form is refused.
+* `--stranger-permission`: a stranger puts a permission on the escrow's eata. 45 of 45.
+
+The agent drives the private path through `node scripts/agents-e2e.mjs --private --program $ID --swap $SWAP --l1 localnet --authority $AUTH --agent-bin <target dir>/debug/broker-agent --data-dir <empty directory>`, on another fresh id: 11 of 11.
 
 The `.so` must be built with the id it is loaded at: the program checks its own id. Round 5's runs (11 Dec 2026) went through three launcher sessions, each loading several programs at their own ids (`"<id>=<so>@<authority>"` each).
 
@@ -443,14 +457,21 @@ How the private path differs from the steps in "How it works": the listing and i
 
 MagicBlock pieces used: delegation of the payer, the listing and its book; ephemeral accounts for the reference board and the sealed bids, each at a nonce nobody can know before it exists; commit-and-undelegate with a post-commit action (rollup-kit's, byte-checked against the official crate); the top-up of a delegated fee payer; and with the cargo feature `per` (through `ephemeral-rollups-pinocchio` 0.18.2) a permission with no members that seals the bids, a Hydra crank that clears at the deadline, and the ephemeral SPL token program for the listing's tokens.
 
+The private-rollup build and its suites:
+
 ```sh
-# The private-rollup build and its suites
 cargo build-sbf --manifest-path programs/broker/Cargo.toml --features bpf-entrypoint,per --sbf-out-dir target/deploy-per
 cp target/deploy/mock_swap.so target/deploy-per/
-SBF_OUT_DIR=$PWD/target/deploy-per REQUIRE_REAL_DLP=1 cargo test -p broker --features runtime-tests,per        # 126 on 15 Dec 2026
-python3 scripts/mutate.py            # default build: 68 of 68 killed in a clean copy on 15 Dec 2026 (3 min 58 s)
-python3 scripts/mutate.py --per      # the private path: 52 of 52 killed in a clean copy on 15 Dec 2026 (8 min 57 s)
+SBF_OUT_DIR=$PWD/target/deploy-per REQUIRE_REAL_DLP=1 cargo test -p broker --features runtime-tests,per
+python3 scripts/mutate.py
+python3 scripts/mutate.py --per
 ```
+
+Results on 15 Dec 2026:
+
+* `SBF_OUT_DIR=$PWD/target/deploy-per REQUIRE_REAL_DLP=1 cargo test -p broker --features runtime-tests,per`: 126.
+* `python3 scripts/mutate.py`: the default build, 68 of 68 killed in a clean copy (3 min 58 s).
+* `python3 scripts/mutate.py --per`: the private path, 52 of 52 killed in a clean copy (8 min 57 s).
 
 ### What the local rollup settled
 
