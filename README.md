@@ -1,10 +1,83 @@
-# Broker · Long Tail AI Agents
+<p align="center">
+  <img src="docs/media/banner.jpg" alt="Broker: sell big without dumping" width="860">
+</p>
+
+<h1 align="center">Broker</h1>
+
+<p align="center">
+  <b>CoinGecko Long Tail · AI Agents track</b><br>
+  Sell a block of a thin token without dumping it: sign one mandate, and a hosted agent that follows written rules sells it.<br>
+  Solana devnet with Orca Whirlpools. The planner reads the CoinGecko API. Test tokens with no value.
+</p>
+
+<p align="center">
+  <a href="https://broker.ansht.in"><b>Live app</b> ↗</a> ·
+  <a href="https://broker.ansht.in/plan"><b>Planner</b> ↗</a> ·
+  <a href="https://youtu.be/hPqaRfgelGE"><b>Demo video</b> ↗</a> ·
+  <a href="docs/README.md"><b>Docs</b></a> ·
+  <a href="https://broker.ansht.in/docs">Docs on the site ↗</a> ·
+  <a href="#how-it-works-in-short">How it works</a> ·
+  <a href="#setup">Setup</a> ·
+  <a href="#how-coingecko-api-is-used">CoinGecko</a> ·
+  <a href="#how-solana-is-used">Solana</a>
+</p>
 
 Docs: [docs/README.md](docs/README.md), the end-to-end docs with diagrams. The site's Docs page, `/docs`, is built from the same file.
 
 Broker sells a block of a thin token without dumping it into the pool. A seller signs one mandate that names a hosted agent and sets four limits: a minimum price, a largest slice, a minimum gap between slices and a deadline. The agent first offers the whole block in a sealed-bid auction. Bids are commitments (hashes) until the deadline and are revealed after it. What the auction does not sell, the agent works through a real exchange on Solana devnet, Orca Whirlpools, in slices. The program checks every slice after the swap: exactly the slice left the vault, at least the minimum price arrived, and nobody gained authority over a vault. Every action is a devnet transaction that a visitor can open in the explorer.
 
 Every sale runs on Solana devnet with test tokens. The quote token is devUSDC, Orca's devnet test dollar, not Circle USDC. One page, the planner at https://broker.ansht.in/plan, applies the same selling rules to CoinGecko's live on-chain pool data for JUP and PRCL on Solana mainnet. It is a plan only: it signs nothing and has no wallet control. The agent follows written rules (`agent/src/rules.rs`). No language model writes or decides anything in this build, and the site labels every sentence from the agent "Rule text".
+
+## How it works, in short
+
+1. **Plan.** The planner reads CoinGecko's onchain `pools/multi` for mainnet JUP and PRCL pools. Depth and fee estimate a sale at once, which sets the auction reserve, and five minute net buying sizes the first slice. It signs nothing.
+2. **Mandate.** The seller connects a devnet wallet, sets a floor price, a deadline, the largest slice and a minimum gap, and signs `create_mandate` once. The tokens move into a vault the mandate account owns.
+3. **Auction.** The hosted agent lists the block and opens a sealed bid auction. Bids are hashes with a lock in escrow, revealed after the deadline, and then the agent clears and settles.
+4. **Slices.** Whatever is left is sold in bounded slices through Orca's Whirlpool, and the program checks that exactly the slice left the vault and at least the minimum price arrived.
+5. **Report.** Every decision is logged as Rule text with its inputs and its transaction, and the report compares the price with selling at once. Closing the mandate pays the proceeds to the wallet.
+
+```mermaid
+flowchart LR
+  subgraph Browser["Visitor's browser"]
+    Wallet["Wallet Standard wallet on devnet"]
+    Site["Static Next.js site"]
+  end
+  subgraph CF["Cloudflare Worker longtail-broker"]
+    Assets["Static pages and assets"]
+    RPC["POST /rpc: listed reads, Broker transactions only"]
+    API["/v1/*: proxy to the two agents"]
+    Market["/v1/market: CoinGecko reading for the planner"]
+    Cron["Cron every 5 minutes: heartbeat in KV"]
+  end
+  subgraph VM["VM behind api.ansht.in"]
+    Seller["Seller agent and reporter key"]
+    House["House agent and faucet"]
+  end
+  CG["CoinGecko onchain API, pools/multi"]
+  subgraph Devnet["Solana devnet"]
+    Program["Broker program 7GCzW4qV..."]
+    Orca["Orca Whirlpool program and pools"]
+  end
+  MB["MagicBlock private rollup mode: disabled in deployable builds"]
+  Site --> Assets
+  Site --> API
+  Site --> Market
+  Site --> RPC
+  Wallet -->|"signed create, cancel, close"| RPC
+  RPC --> Program
+  API --> Seller
+  API --> House
+  Cron --> Seller
+  Cron --> House
+  Market --> CG
+  Seller -->|"list, open, clear, settle, slice"| Program
+  House -->|"place_bid, reveal_bid"| Program
+  Seller -->|"reads the pools on chain"| Orca
+  Program -->|"slice_swap CPI"| Orca
+  Program -.->|"not used on devnet"| MB
+```
+
+More diagrams, covering the user journey, the data path, the program and the deployment, are in [the docs hub](docs/README.md) and on the site at https://broker.ansht.in/docs.
 
 ## What a visitor does
 
@@ -252,9 +325,9 @@ Not verified:
 Tools: Rust stable; the Agave toolchain (`ci.yml` installs the release pinned in `toolchain/runtime.env`, and `program.yml` installs Agave 4.4.1, whose cargo-build-sbf 4.5.0 writes the ELF devnet accepts; the counts above are from cargo-build-sbf 4.5.0); Node 24.10 or newer; pnpm 10; Google Chrome for the browser test. The agent builds SQLite in and uses rustls, so it needs neither libsqlite3 nor OpenSSL.
 
 ```sh
-git clone https://github.com/Ansh-699/longtail-rollup-kit.git rollup-kit
+git clone https://github.com/Ansh-699/rollup-kit.git rollup-kit
 git -C rollup-kit checkout 653b91a022e0a3da1eba3ff4c58be076f8f50b1f
-git clone https://github.com/Ansh-699/longtail-broker.git broker
+git clone https://github.com/Ansh-699/broker.git broker
 cd broker
 ```
 
